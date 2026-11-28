@@ -1996,11 +1996,61 @@ static int axBundleForName(const char *q, char *out, size_t cap, const char **na
     return 0;
 }
 
+// 1.8.48：按中文名在「已装应用」里查 bundle。
+// 以前 axBundleForName 只有 15 个硬编码入口，美团/红果这类名字会被当成 bundle 直接丢给系统，
+// 结果就是 accepted=0、连打开都做不到。
+static int axBundleFromInstalled(const char *q, char *out, size_t cap) {
+    if (!q || !*q) return 0;
+    Class lsw = objc_getClass("LSApplicationWorkspace");
+    id ws = lsw ? ((id (*)(id, SEL))objc_msgSend)((id)lsw, sel_registerName("defaultWorkspace")) : nil;
+    if (!ws) return 0;
+    id list = nil;
+    @try {
+        if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(ws, sel_registerName("respondsToSelector:"),
+                                                   sel_registerName("allInstalledApplications"))) {
+            list = ((id (*)(id, SEL))objc_msgSend)(ws, sel_registerName("allInstalledApplications"));
+        }
+    } @catch (NSException *e) { (void)e; list = nil; }
+    if (!list) return 0;
+
+    unsigned long n = ((unsigned long (*)(id, SEL))objc_msgSend)(list, sel_registerName("count"));
+    for (unsigned long i = 0; i < n && i < 400; i++) {
+        id app = ((id (*)(id, SEL, unsigned long))objc_msgSend)(list, sel_registerName("objectAtIndex:"), i);
+        if (!app) continue;
+        id bid = ((id (*)(id, SEL))objc_msgSend)(app, sel_registerName("bundleIdentifier"));
+        char b[128];
+        axCFStrTo(b, sizeof(b), (CFStringRef)bid);
+        if (!b[0]) continue;
+
+        char nm[128];
+        nm[0] = 0;
+        const char *nameSels[] = { "localizedName", "displayName", "itemName", NULL };
+        for (int k = 0; nameSels[k] && !nm[0]; k++) {
+            if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(app, sel_registerName("respondsToSelector:"),
+                                                       sel_registerName(nameSels[k]))) {
+                id dn = ((id (*)(id, SEL))objc_msgSend)(app, sel_registerName(nameSels[k]));
+                axCFStrTo(nm, sizeof(nm), (CFStringRef)dn);
+            }
+        }
+        if (nm[0] && (!strcmp(nm, q) || !strcmp(b, q))) {
+            snprintf(out, cap, "%s", b);
+            SBLogSync("OPEN resolve name=%s bundle=%s", q, b);
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static void axOpenApp(const char *target) {
     char bundle[160] = { 0 };
     const char *procName = target;
-    axBundleForName(target, bundle, sizeof(bundle), &procName);
+    int known = axBundleForName(target, bundle, sizeof(bundle), &procName);
+    if (!known && target && !strchr(target, '.')) {
+        // 不在白名单里就按名字在已装应用里查 bundle（美团、红果这类靠这条）
+        if (axBundleFromInstalled(target, bundle, sizeof bundle)) { known = 1; procName = target; }
+    }
     if (!procName) procName = target;
+    if (!known && !bundle[0]) snprintf(bundle, sizeof bundle, "%s", target);
 
     SBLogSync("OPEN start target=%s bundle=%s proc=%s", target, bundle, procName);
 
