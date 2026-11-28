@@ -813,6 +813,13 @@ static void *sbUiThread(void *p) {
     SBUiJob *j = (SBUiJob *)p;
     char out[1500];
     out[0] = 0;
+    // 1.8.48：动作前先等 Siri 面板从屏幕上收走（最多 2 秒），否则面板挡住 App，
+    // 触摸打在 Siri 上、whereami 也会判成 home，动作全废。
+    if (SBSiriVisible()) {
+        SBLogSync("UI wait siri hide step=%d", j->depth);
+        for (int i = 0; i < 20 && SBSiriVisible(); i++) usleep(100000);
+        SBLogSync("UI siri hidden=%d step=%d", SBSiriVisible() ? 0 : 1, j->depth);
+    }
     SBUiExec(j->json, out, (int)sizeof out);
 
     // 1.8.45：一步一行人话日志，失败直接说原因，不用再翻原始 JSON
