@@ -329,6 +329,191 @@ static int exGesture(const char *verb, double x, double y, double ms, char *out,
 
 // 单条 flow 步骤：首词为动词，其余为参数
 static int exRunStep(const char *step, char *out, int sz);
+static int exRunFlow(const char *stepsCsv, char *out, int sz);
+static void exTraceAdd(const char *s);
+static int exRunElements(char *out, int sz);
+static int exRoutineSave(const char *name, const char *steps);
+static int exRoutineFind(const char *name, char *steps, int sz);
+
+// ---------------- 1.8.47：中文意图解析（说人话就能动手机） ----------------
+// 模型只写一行 do（例如"打开设置，点蓝牙"），这里翻成步骤串。
+static void exTrimTail(char *s) {
+    static const char *tail[] = {"一下", "这个", "那个", "吧", "。", "，", "、", "  "};
+    int again = 1;
+    while (again) {
+        again = 0;
+        size_t n = strlen(s);
+        for (unsigned i = 0; i < sizeof tail / sizeof tail[0]; i++) {
+            size_t tl = strlen(tail[i]);
+            if (n >= tl && !strcmp(s + n - tl, tail[i])) { s[n - tl] = 0; again = 1; break; }
+        }
+    }
+}
+
+static int exMapSeg(const char *seg0, char *step, int sz) {
+    char tmp[256];
+    snprintf(tmp, sizeof tmp, "%s", seg0 ? seg0 : "");
+    char *s = tmp;
+    while (*s == ' ') s++;
+    // 口语虚词前缀
+    static const char *fill[] = {"然后再", "然后", "接着", "再", "帮我", "麻烦", "请", "先"};
+    int again = 1;
+    while (again) {
+        again = 0;
+        for (unsigned i = 0; i < sizeof fill / sizeof fill[0]; i++) {
+            size_t fl = strlen(fill[i]);
+            if (!strncmp(s, fill[i], fl)) { s += fl; while (*s == ' ') s++; again = 1; break; }
+        }
+    }
+    if (!*s) return 0;
+
+#define KW(p) (!strncmp(s, p, strlen(p)))
+#define AFTER(p) (s + strlen(p))
+
+    // 顺序很重要：长词先判
+    if (KW("点两下") || KW("双击")) {
+        const char *r = KW("点两下") ? AFTER("点两下") : AFTER("双击");
+        while (*r == ' ') r++;
+        exTrimTail((char *)r);
+        if (r[0]) snprintf(step, (size_t)sz, "tap %s|tap %s", r, r);
+        else snprintf(step, (size_t)sz, "double");
+        return 1;
+    }
+    if (KW("打开app") || KW("打开App")) { snprintf(step, (size_t)sz, "open %s", AFTER("打开app")); return 1; }
+    if (KW("打开") || KW("启动") || KW("进入")) {
+        const char *r = KW("打开") ? AFTER("打开") : (KW("启动") ? AFTER("启动") : AFTER("进入"));
+        while (*r == ' ') r++;
+        exTrimTail((char *)r);
+        if (!r[0]) return 0;
+        snprintf(step, (size_t)sz, "open %s", r);
+        return 1;
+    }
+    if (KW("长按")) { snprintf(step, (size_t)sz, "long"); return 1; }
+    if (KW("点中间") || KW("点屏幕中间") || KW("中间点")) { snprintf(step, (size_t)sz, "tapcenter"); return 1; }
+    if (KW("点坐标")) return 0;   // 口语不该出现坐标，交给显式动词
+    if (KW("点") || KW("按") || KW("戳") || KW("选择") || KW("选")) {
+        const char *r = KW("点") ? AFTER("点") : (KW("按") ? AFTER("按") : (KW("戳") ? AFTER("戳") : (KW("选择") ? AFTER("选择") : AFTER("选"))));
+        while (*r == ' ') r++;
+        exTrimTail((char *)r);
+        if (!r[0]) return 0;
+        snprintf(step, (size_t)sz, "tap %s", r);
+        return 1;
+    }
+    if (KW("看一眼") || KW("看屏幕") || KW("屏幕上有什么") || KW("看看屏幕上")) { snprintf(step, (size_t)sz, "elements"); return 1; }
+    if (KW("截图") || KW("截个图")) { snprintf(step, (size_t)sz, "shot"); return 1; }
+    if (KW("返回") || KW("退回去") || KW("后退") || KW("退一步")) { snprintf(step, (size_t)sz, "back"); return 1; }
+    if (KW("回桌面") || KW("回主页") || KW("回到桌面") || KW("回首页")) { snprintf(step, (size_t)sz, "home"); return 1; }
+    if (KW("往上滚") || KW("向上滚") || KW("往上翻") || KW("向上翻")) { snprintf(step, (size_t)sz, "scrollup"); return 1; }
+    if (KW("往下滚") || KW("向下滚") || KW("往下翻") || KW("向下翻")) { snprintf(step, (size_t)sz, "scrolldown"); return 1; }
+    if (KW("上滑") || KW("往上滑") || KW("向上滑")) { snprintf(step, (size_t)sz, "up"); return 1; }
+    if (KW("下滑") || KW("往下滑") || KW("向下滑")) { snprintf(step, (size_t)sz, "down"); return 1; }
+    if (KW("左滑") || KW("往左滑")) { snprintf(step, (size_t)sz, "left"); return 1; }
+    if (KW("右滑") || KW("往右滑")) { snprintf(step, (size_t)sz, "right"); return 1; }
+    if (KW("找") || KW("查") || KW("搜索")) {
+        const char *r = KW("找") ? AFTER("找") : (KW("查") ? AFTER("查") : AFTER("搜索"));
+        while (*r == ' ') r++;
+        exTrimTail((char *)r);
+        if (!r[0]) return 0;
+        snprintf(step, (size_t)sz, "find %s", r);
+        return 1;
+    }
+    if (KW("记住") || KW("保存步骤") || KW("保存")) {
+        const char *r = KW("记住") ? AFTER("记住") : (KW("保存步骤") ? AFTER("保存步骤") : AFTER("保存"));
+        while (*r == ' ') r++;
+        exTrimTail((char *)r);
+        if (r[0]) snprintf(step, (size_t)sz, "save %s", r);
+        else snprintf(step, (size_t)sz, "save");
+        return 1;
+    }
+    if (KW("重放") || KW("执行步骤") || KW("跑一遍")) {
+        const char *r = KW("重放") ? AFTER("重放") : (KW("执行步骤") ? AFTER("执行步骤") : AFTER("跑一遍"));
+        while (*r == ' ') r++;
+        exTrimTail((char *)r);
+        if (!r[0]) return 0;
+        snprintf(step, (size_t)sz, "run %s", r);
+        return 1;
+    }
+    if (KW("等一下") || KW("等待")) { snprintf(step, (size_t)sz, "sleep 800"); return 1; }
+#undef KW
+#undef AFTER
+    return 0;
+}
+
+static int exRunDo(const char *sentence, char *out, int sz) {
+    if (!sentence || !*sentence) { exSet(out, sz, "{\"ok\":0,\"err\":\"need-do\"}"); return 0; }
+    // 按中英文标点切段
+    static const char *sep[] = {"，", "。", "；", "、", ",", ";", "!", "！", "?", "？"};
+    char buf[900], steps[1000], unknown[200], saveName[80];
+    snprintf(buf, sizeof buf, "%s", sentence);
+    steps[0] = 0;
+    unknown[0] = 0;
+    saveName[0] = 0;
+    int nsteps = 0;
+    char *cur = buf;
+    while (*cur) {
+        // 找最近的切分点
+        char *cut = NULL;
+        const char *hitSep = NULL;
+        for (unsigned i = 0; i < sizeof sep / sizeof sep[0]; i++) {
+            char *p = strstr(cur, sep[i]);
+            if (p && (!cut || p < cut)) { cut = p; hitSep = sep[i]; }
+        }
+        char seg[256];
+        if (cut) {
+            size_t len = (size_t)(cut - cur);
+            if (len > sizeof seg - 1) len = sizeof seg - 1;
+            memcpy(seg, cur, len);
+            seg[len] = 0;
+            cur = cut + strlen(hitSep);
+        } else {
+            snprintf(seg, sizeof seg, "%s", cur);
+            cur += strlen(cur);
+        }
+        char step[200];
+        step[0] = 0;
+        if (exMapSeg(seg, step, (int)sizeof step) && step[0]) {
+            // 「记住 xxx」不参与执行，等整串跑完再存
+            if (!strncmp(step, "save", 4)) {
+                snprintf(saveName, sizeof saveName, "%s", step[4] == ' ' ? step + 5 : "刚做的事");
+                continue;
+            }
+            size_t st = strlen(steps);
+            size_t need2 = strlen(step) + 2;
+            if (st + need2 < sizeof steps) {
+                if (st) steps[st++] = '|';
+                memcpy(steps + st, step, need2);
+                nsteps++;
+            }
+        } else {
+            // 认不出来的一段，记下来原样报给模型
+            char t[120];
+            snprintf(t, sizeof t, "%s", seg);
+            for (char *q = t; *q; q++) if (*q == '\n') *q = ' ';
+            while (t[0] == ' ') memmove(t, t + 1, strlen(t));
+            if (t[0]) {
+                size_t un = strlen(unknown);
+                if (un + strlen(t) + 4 < sizeof unknown) {
+                    if (un) { memcpy(unknown + un, "、", 3); un += 3; unknown[un] = 0; }
+                    snprintf(unknown + un, sizeof unknown - un, "%s", t);
+                }
+            }
+        }
+    }
+    if (!nsteps) {
+        snprintf(out, (size_t)sz, "{\"ok\":0,\"err\":\"not-understood\",\"do\":\"%.200s\",\"unknown\":\"%.120s\"}", sentence, unknown);
+        return 0;
+    }
+    exRunFlow(steps, out, sz);
+    if (strstr(out, "\"ok\":1")) {
+        // 整串跑完再存步骤（「记住 开蓝牙」这种）
+        if (saveName[0]) exRoutineSave(saveName, steps);
+        char tmp[1000];
+        snprintf(tmp, sizeof tmp, "%s", steps);
+        char *save = NULL;
+        for (char *t = strtok_r(tmp, "|", &save); t; t = strtok_r(NULL, "|", &save)) exTraceAdd(t);
+    }
+    return 0;
+}
 
 // ---------------- 1.8.45：口语动词归一 ----------------
 // 对外只认中国人日常说法（点、上滑、返回、打开…），内部统一映射到执行动词。
@@ -403,6 +588,8 @@ static int exRunStep(const char *step, char *out, int sz) {
 
     if (!strcmp(verb, "where")) return exRunWhere(out, sz);
     if (!strcmp(verb, "home")) return exRunHome(out, sz);
+    // 1.8.47：一句话里也能夹「看一眼」
+    if (!strcmp(verb, "elements")) return exRunElements(out, sz);
     if (!strcmp(verb, "shot")) {
         int rc = SBScreenShotNow(0, 0, 0);
         snprintf(out, (size_t)sz, "{\"ok\":%d}", rc == 0 ? 1 : 0);
@@ -460,6 +647,14 @@ static int exRunStep(const char *step, char *out, int sz) {
         char text[256];
         snprintf(text, sizeof text, "%s", rest);
         return exRunFind(text, "", out, sz);
+    }
+    // 1.8.47：一句话或 flow 里也能「重放 xxx」
+    if (!strcmp(verb, "run")) {
+        char nm[80], st2[1024];
+        snprintf(nm, sizeof nm, "%s", rest);
+        if (nm[0] && exRoutineFind(nm, st2, (int)sizeof st2)) return exRunFlow(st2, out, sz);
+        exSet(out, sz, "{\"ok\":0,\"err\":\"no-routine\"}");
+        return 0;
     }
     exSet(out, sz, "{\"ok\":0,\"err\":\"unknown-step\"}");
     return 0;
@@ -732,10 +927,19 @@ static void exStepsDedupe(const char *in, char *out, int sz) {
 int SBUiExec(const char *json, char *out, int outSz) {
     if (!json || !*json || !out || outSz <= 0) return 0;
     out[0] = 0;
-    char verb[32];
+    char verb[32], text[256], app[96];
+    verb[0] = text[0] = app[0] = 0;
+    // 1.8.47：模型可以只写 {"action":"ui","do":"打开设置，点蓝牙"}，说人话就行
     if (!exJsonStr(json, "verb", verb, sizeof verb) || !verb[0]) {
-        exSet(out, outSz, "{\"ok\":0,\"err\":\"need-verb\"}");
-        return 0;
+        char doText[512];
+        doText[0] = 0;
+        if (exJsonStr(json, "do", doText, sizeof doText) && doText[0]) {
+            snprintf(verb, sizeof verb, "%s", "do");
+            snprintf(text, sizeof text, "%s", doText);
+        } else {
+            exSet(out, outSz, "{\"ok\":0,\"err\":\"need-verb\"}");
+            return 0;
+        }
     }
     // 1.8.45：口语动词归一（点/上滑/返回/打开/记住/重放…），英文别名继续可用
     {
@@ -743,8 +947,6 @@ int SBUiExec(const char *json, char *out, int outSz) {
         exNormVerb(verb, vnorm, (int)sizeof vnorm);
         snprintf(verb, sizeof verb, "%s", vnorm);
     }
-    char text[256], app[96];
-    text[0] = app[0] = 0;
     exJsonStr(json, "text", text, sizeof text);
     exJsonStr(json, "app", app, sizeof app);
     double x = 0, y = 0, x2 = 0, y2 = 0, ms = 500;
@@ -759,6 +961,8 @@ int SBUiExec(const char *json, char *out, int outSz) {
     // 1.8.37：通用「看」——元素清单与 App 清单，与具体 App 无关
     if (!strcmp(verb, "elements")) { exRunElements(out, outSz); return 0; }
     if (!strcmp(verb, "apps")) { exRunApps(out, outSz); return 0; }
+    // 1.8.47：一句话意图
+    if (!strcmp(verb, "do")) { exRunDo(text, out, outSz); return 0; }
     // 1.8.42：调试用——ctx 看上下文状态，ctxreset 模拟「新一句请求」
     if (!strcmp(verb, "ctx")) {
         char c[900];
