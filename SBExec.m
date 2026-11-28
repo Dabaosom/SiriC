@@ -330,6 +330,35 @@ static int exGesture(const char *verb, double x, double y, double ms, char *out,
 // 单条 flow 步骤：首词为动词，其余为参数
 static int exRunStep(const char *step, char *out, int sz);
 
+// ---------------- 1.8.45：口语动词归一 ----------------
+// 对外只认中国人日常说法（点、上滑、返回、打开…），内部统一映射到执行动词。
+// 老的英文动词全部保留为别名，旧步骤串照样能重放。
+static void exNormVerb(const char *v, char *out, int sz) {
+    struct { const char *cn; const char *en; } M[] = {
+        {"看一眼", "elements"}, {"我在哪", "where"}, {"截图", "shot"},
+        {"点两下", "double"}, {"双击", "double"},
+        {"点中间", "tapcenter"}, {"点屏幕中间", "tapcenter"},
+        {"点坐标", "tapxy"},
+        {"点", "tap"}, {"长按", "long"},
+        {"上滑", "up"}, {"下滑", "down"}, {"左滑", "left"}, {"右滑", "right"}, {"滑动", "swipe"},
+        {"往上滚", "scrollup"}, {"往下滚", "scrolldown"},
+        {"向上滚", "scrollup"}, {"向下滚", "scrolldown"},
+        {"返回", "back"}, {"回桌面", "home"}, {"回到桌面", "home"},
+        {"打开", "open"}, {"打开app", "open"},
+        {"找", "find"}, {"查找", "find"},
+        {"记住", "save"}, {"保存步骤", "save"}, {"保存", "save"},
+        {"重放", "run"}, {"执行步骤", "run"}, {"跑一遍", "run"},
+        {"我会哪些", "routines"}, {"会哪些", "routines"},
+        {"等一下", "sleep"}, {"等待", "sleep"},
+    };
+    out[0] = 0;
+    if (!v) return;
+    for (unsigned i = 0; i < sizeof M / sizeof M[0]; i++) {
+        if (!strcmp(v, M[i].cn)) { snprintf(out, (size_t)sz, "%s", M[i].en); return; }
+    }
+    snprintf(out, (size_t)sz, "%s", v);   // 不认识的原样传下去（英文别名走这条路）
+}
+
 static int exRunFlow(const char *stepsCsv, char *out, int sz) {
     if (!stepsCsv || !stepsCsv[0]) { exSet(out, sz, "{\"ok\":0,\"err\":\"need-steps\"}"); return 0; }
     char *copy = strdup(stepsCsv);
@@ -357,14 +386,20 @@ static int exRunFlow(const char *stepsCsv, char *out, int sz) {
 }
 
 static int exRunStep(const char *step, char *out, int sz) {
-    char work[256];
+    char work[256], verb[40], rest[200];
     snprintf(work, sizeof work, "%s", step ? step : "");
-    char *verb = work;
-    while (*verb == ' ') verb++;
-    if (!*verb) { exSet(out, sz, "{\"ok\":0,\"err\":\"empty-step\"}"); return 0; }
-    char *rest = strchr(verb, ' ');
-    if (rest) { *rest++ = 0; while (*rest == ' ') rest++; }
-    else rest = (char *)"";
+    char *p = work;
+    while (*p == ' ') p++;
+    if (!*p) { exSet(out, sz, "{\"ok\":0,\"err\":\"empty-step\"}"); return 0; }
+    char *sp = strchr(p, ' ');
+    if (sp) {
+        *sp = 0;
+        snprintf(rest, sizeof rest, "%s", sp + 1);
+        while (rest[0] == ' ') memmove(rest, rest + 1, strlen(rest));
+    } else rest[0] = 0;
+
+    // 1.8.45：口语动词先归一（点/上滑/返回/打开…），再走下面的执行分支
+    exNormVerb(p, verb, (int)sizeof verb);
 
     if (!strcmp(verb, "where")) return exRunWhere(out, sz);
     if (!strcmp(verb, "home")) return exRunHome(out, sz);
@@ -701,6 +736,12 @@ int SBUiExec(const char *json, char *out, int outSz) {
     if (!exJsonStr(json, "verb", verb, sizeof verb) || !verb[0]) {
         exSet(out, outSz, "{\"ok\":0,\"err\":\"need-verb\"}");
         return 0;
+    }
+    // 1.8.45：口语动词归一（点/上滑/返回/打开/记住/重放…），英文别名继续可用
+    {
+        char vnorm[32];
+        exNormVerb(verb, vnorm, (int)sizeof vnorm);
+        snprintf(verb, sizeof verb, "%s", vnorm);
     }
     char text[256], app[96];
     text[0] = app[0] = 0;
