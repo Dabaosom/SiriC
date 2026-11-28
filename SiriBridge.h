@@ -157,3 +157,4 @@ int SBUiExec(const char *json, char *out, int outSz);
 id  SBRoutineNamesCSV(void);      // 已保存步骤名清单，形如「看无线、发朋友圈」
 void SBUiTraceReset(void);        // 新一轮用户话开始时把本轮动作轨迹降级为上一轮
 int  SBUiContextText(char *buf, int sz);  // 前台App + 本轮已做 + 上一轮，供回灌使用
+int  SBSiriVisible(void);         // 1=Siri 面板还在屏幕上（会挡住屏幕，动作前要等它收）
