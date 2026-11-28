@@ -584,17 +584,19 @@ id SBMessagesFor(id prompt) {
             "{\"action\":\"app\",\"name\":\"App名字\"} / "
             "{\"action\":\"url\",\"value\":\"https://...\"} / "
             "{\"action\":\"remember\",\"text\":\"要记住的事实\"}（用户明确要你记住时用） / "
-            "{\"action\":\"ui\",\"verb\":\"open\",\"app\":\"设置\"}。"
-            "ui 的 verb 可选：open(app) 打开App；find(text,app?) 只查不点、返回命中元素；"
-            "tap(text,app?) 按文案点元素；act(app,text) 按文案点并自证；home 回桌面；"
-            "back 返回上一级；swipe(x,y,x2,y2,ms) 滑动；tapxy(x,y) 点坐标；flow(steps:[\"open 设置\",\"act 设置 无线局域网\"]) 多步整链；shot 截图；where 查当前在哪。"
-            "手势可以直接用语义动词，不用算坐标：up 整屏上滑、down 整屏下滑、left 左滑、right 右滑（返回手势就用 right）；"
-            "scrollup/scrolldown 小步上下滚；tapcenter 点屏幕正中；double 双击；long 长按。"
+            "{\"action\":\"ui\",\"verb\":\"打开\",\"app\":\"设置\"}。"
+            "ui 的 verb 用中文口语，不要用英文动词名。能用的只有这些："
+            "打开 后面跟 app 打开某个App；点 后面跟 text 按文字点；点中间、点两下、长按；"
+            "上滑、下滑、左滑、右滑（要返回上一页就发 返回）；往上滚、往下滚 小步滚；回桌面；"
+            "看一眼 列出当前页面能点的东西；我在哪；截图；找 后面跟 text 只查不点；"
+            "flow 后面跟 steps 数组一次做多步，例如 {\"action\":\"ui\",\"verb\":\"flow\",\"steps\":[\"打开 设置\",\"点 蓝牙\"]}；"
+            "记住 后面跟 name 保存刚做完的步骤；重放 后面跟 name 重放保存过的步骤；我会哪些 列出已保存的名字。"
+            "这些动作全都不需要坐标，直接说人话就行。"
             "每一步执行完你会收到【执行结果】，据此决定下一步或直接回答；能一步做完就只发一步。"
-            "不确定屏幕上有哪些可点的东西时，先发 {\"action\":\"ui\",\"verb\":\"elements\"} 看元素清单，再按清单里的文案点；"
+            "不确定屏幕上有哪些可点的东西时，先发 {\"action\":\"ui\",\"verb\":\"看一眼\"}，再按清单里的文字点；"
             "不认识某个 App 的准确名字时，先发 {\"action\":\"ui\",\"verb\":\"apps\"} 查已装 App 的名字。"
-            "同一件事做完多步后，可以再发 {\"action\":\"ui\",\"verb\":\"save\",\"name\":\"简短步骤名\"} 把本轮步骤存下来（不用写 steps）；"
-            "之后再遇到同样请求，直接 {\"action\":\"ui\",\"verb\":\"run\",\"name\":\"步骤名\"} 重放，不必逐步再看。"
+            "同一件事做完多步后，可以再发 {\"action\":\"ui\",\"verb\":\"记住\",\"name\":\"简短步骤名\"} 把本轮步骤存下来（不用写 steps）；"
+            "之后再遇到同样请求，直接 {\"action\":\"ui\",\"verb\":\"重放\",\"name\":\"步骤名\"}，不必逐步再看。"
             "每条【执行结果】里都带一行「上下文：前台=… 本轮=… 上一轮=…」，这就是你的记忆："
             "据此知道现在停在哪个 App、已经走到哪一步；在同一个 App 里继续操作时接着当前页面做，不要每步都从回桌面、重开 App 开始。"
             "用户分两句说也能存：第一句把操作做完，第二句说“保存刚刚步骤”时，直接发 save（不写 steps，会自动取上一轮的步骤）。"
@@ -611,7 +613,7 @@ id SBMessagesFor(id prompt) {
             id rn = SBRoutineNamesCSV();
             if (rn) {
                 id base0 = full ? full : sysPrompt;
-                id pre = SBStr("。已保存的操作步骤（同类请求直接用 {\"action\":\"ui\",\"verb\":\"run\",\"name\":\"名字\"} 重放，名字要一字不差）：");
+                id pre = SBStr("。已保存的操作步骤（同类请求直接用 {\"action\":\"ui\",\"verb\":\"重放\",\"name\":\"名字\"}，名字要一字不差）：");
                 id r1 = ((id (*)(id, SEL, id))objc_msgSend)(base0, sel_registerName("stringByAppendingString:"), pre);
                 id r2 = r1 ? ((id (*)(id, SEL, id))objc_msgSend)(r1, sel_registerName("stringByAppendingString:"), rn) : nil;
                 if (r2) full = r2;
@@ -810,6 +812,34 @@ static void *sbUiThread(void *p) {
     char out[1500];
     out[0] = 0;
     SBUiExec(j->json, out, (int)sizeof out);
+
+    // 1.8.45：一步一行人话日志，失败直接说原因，不用再翻原始 JSON
+    {
+        char v[32], t[160], ap[64];
+        v[0] = t[0] = ap[0] = 0;
+        sbJsonStr(j->json, "\"verb\"", 6, v, sizeof v);
+        sbJsonStr(j->json, "\"text\"", 6, t, sizeof t);
+        sbJsonStr(j->json, "\"app\"", 5, ap, sizeof ap);
+        int okk = strstr(out, "\"ok\":1") ? 1 : 0;
+        if (okk) {
+            if (t[0]) SBLogSync("第%d步 %s『%s』→ 成功", j->depth, v, t);
+            else if (ap[0]) SBLogSync("第%d步 %s %s → 成功", j->depth, v, ap);
+            else SBLogSync("第%d步 %s → 成功", j->depth, v);
+        } else {
+            const char *why = "失败";
+            if (strstr(out, "not-found")) why = "没找到这个文字";
+            else if (strstr(out, "no-front-app")) why = "当前不在任何App里";
+            else if (strstr(out, "no-pid")) why = "找不到这个App";
+            else if (strstr(out, "need-")) why = "参数不全";
+            else if (strstr(out, "multiple")) why = "有多处同名，没敢点";
+            else if (strstr(out, "not-front")) why = "这个App不在前台";
+            else if (strstr(out, "timeout")) why = "超时";
+            if (t[0]) SBLogSync("第%d步 %s『%s』→ %s", j->depth, v, t, why);
+            else if (ap[0]) SBLogSync("第%d步 %s %s → %s", j->depth, v, ap, why);
+            else SBLogSync("第%d步 %s → %s", j->depth, v, why);
+        }
+    }
+
     SBLogSync("UI done step=%d out=%s", j->depth, out);
 
     const char *q = j->orig ? j->orig : "";
