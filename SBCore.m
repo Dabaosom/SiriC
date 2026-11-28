@@ -186,35 +186,70 @@ static long long sbMs(void) {
     return now - t0;
 }
 
+// 1.8.44：日志行改成「月-日 时:分:秒.毫秒 +进程内毫秒」。
+// 以前只有 +Nms，SpringBoard 一重启就归零，同一个 sb.log 里新旧两段交错，看着很乱。
+static void sbStamp(char *dst, int sz) {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    struct tm tmv;
+    time_t t = tv.tv_sec;
+    localtime_r(&t, &tmv);
+    char hms[40];
+    strftime(hms, sizeof hms, "%m-%d %H:%M:%S", &tmv);
+    snprintf(dst, (size_t)sz, "%s.%03d +%lldms", hms, (int)(tv.tv_usec / 1000), sbMs());
+}
+
+static int g_logBooted = 0;
+
+static void sbBootOnce(void) {
+    if (g_logBooted) return;
+    g_logBooted = 1;
+    char st[64], bl[160];
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    struct tm tmv;
+    time_t t = tv.tv_sec;
+    localtime_r(&t, &tmv);
+    strftime(st, sizeof st, "%m-%d %H:%M:%S", &tmv);
+    snprintf(bl, sizeof bl, "=== BOOT %s ===", st);
+    sbEnqueue(bl);
+}
+
 void SBLogF(const char *fmt, ...) {
-    char body[512], buf[560];
+    char body[512], buf[600], st[80];
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(body, sizeof body, fmt, ap);
     va_end(ap);
-    snprintf(buf, sizeof buf, "+%lldms %s", sbMs(), body);
+    sbBootOnce();
+    sbStamp(st, (int)sizeof st);
+    snprintf(buf, sizeof buf, "%s %s", st, body);
     sbEnqueue(buf);
 }
 
 // 同步日志：1.4.8 起只入队、不发送 —— 任何调用线程（含主线程）都不再被 notify 通道阻塞。
 void SBLogSync(const char *fmt, ...) {
-    char body[512], buf[560];
+    char body[512], buf[600], st[80];
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(body, sizeof body, fmt, ap);
     va_end(ap);
-    snprintf(buf, sizeof buf, "+%lldms %s", sbMs(), body);
+    sbBootOnce();
+    sbStamp(st, (int)sizeof st);
+    snprintf(buf, sizeof buf, "%s %s", st, body);
     sbEnqueue(buf);
 }
 
 // 崩溃取证专用：真的写完才返回（会占住写锁）。只用在 SIG 处理与提交指令前一瞬间。
 void SBLogCrit(const char *fmt, ...) {
-    char body[512], buf[560];
+    char body[512], buf[600], st[80];
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(body, sizeof body, fmt, ap);
     va_end(ap);
-    snprintf(buf, sizeof buf, "+%lldms %s", sbMs(), body);
+    sbBootOnce();
+    sbStamp(st, (int)sizeof st);
+    snprintf(buf, sizeof buf, "%s %s", st, body);
     sbWriteText(buf);
 }
 
@@ -553,6 +588,8 @@ id SBMessagesFor(id prompt) {
             "ui 的 verb 可选：open(app) 打开App；find(text,app?) 只查不点、返回命中元素；"
             "tap(text,app?) 按文案点元素；act(app,text) 按文案点并自证；home 回桌面；"
             "back 返回上一级；swipe(x,y,x2,y2,ms) 滑动；tapxy(x,y) 点坐标；flow(steps:[\"open 设置\",\"act 设置 无线局域网\"]) 多步整链；shot 截图；where 查当前在哪。"
+            "手势可以直接用语义动词，不用算坐标：up 整屏上滑、down 整屏下滑、left 左滑、right 右滑（返回手势就用 right）；"
+            "scrollup/scrolldown 小步上下滚；tapcenter 点屏幕正中；double 双击；long 长按。"
             "每一步执行完你会收到【执行结果】，据此决定下一步或直接回答；能一步做完就只发一步。"
             "不确定屏幕上有哪些可点的东西时，先发 {\"action\":\"ui\",\"verb\":\"elements\"} 看元素清单，再按清单里的文案点；"
             "不认识某个 App 的准确名字时，先发 {\"action\":\"ui\",\"verb\":\"apps\"} 查已装 App 的名字。"
