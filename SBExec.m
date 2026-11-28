@@ -297,6 +297,36 @@ static int exRunHome(char *out, int sz) {
     return 0;
 }
 
+// ---------------- 1.8.44：语义手势（不传坐标也能执行） ----------------
+// 坐标一律用 0~1 归一化，SBTouch 内部按屏幕宽高换算，换机型不用改。
+static int exGesture(const char *verb, double x, double y, double ms, char *out, int sz) {
+    int rc = 0;
+    double dur = ms > 0 ? ms : 0;
+    if (!strcmp(verb, "up"))            rc = SBTouchSwipe(0.5, 0.78, 0.5, 0.28, (int)(dur ? dur : 300));
+    else if (!strcmp(verb, "down"))     rc = SBTouchSwipe(0.5, 0.28, 0.5, 0.78, (int)(dur ? dur : 300));
+    else if (!strcmp(verb, "left"))     rc = SBTouchSwipe(0.85, 0.5, 0.18, 0.5, (int)(dur ? dur : 300));
+    else if (!strcmp(verb, "right"))    rc = SBTouchSwipe(0.15, 0.5, 0.82, 0.5, (int)(dur ? dur : 300));
+    else if (!strcmp(verb, "scrollup")) rc = SBTouchSwipe(0.5, 0.62, 0.5, 0.44, (int)(dur ? dur : 260));
+    else if (!strcmp(verb, "scrolldown")) rc = SBTouchSwipe(0.5, 0.44, 0.5, 0.62, (int)(dur ? dur : 260));
+    else if (!strcmp(verb, "tapcenter")) rc = SBTouchTap(0.5, 0.5);
+    else if (!strcmp(verb, "double")) {
+        double cx = (x > 0 && x <= 1) ? x : 0.5;
+        double cy = (y > 0 && y <= 1) ? y : 0.5;
+        rc = SBTouchTap(cx, cy);
+        exSleepMs(110);
+        rc = SBTouchTap(cx, cy) && rc;
+    } else if (!strcmp(verb, "long")) {
+        double cx = (x > 0 && x <= 1) ? x : 0.5;
+        double cy = (y > 0 && y <= 1) ? y : 0.5;
+        rc = SBTouchLongPress(cx, cy, (int)(dur ? dur : 900));
+    } else {
+        exSet(out, sz, "{\"ok\":0,\"err\":\"unknown-gesture\"}");
+        return 0;
+    }
+    snprintf(out, (size_t)sz, "{\"ok\":%d,\"gesture\":\"%s\"}", rc ? 1 : 0, verb);
+    return 0;
+}
+
 // 单条 flow 步骤：首词为动词，其余为参数
 static int exRunStep(const char *step, char *out, int sz);
 
@@ -352,6 +382,14 @@ static int exRunStep(const char *step, char *out, int sz) {
         exSleepMs(atoi(rest));
         snprintf(out, (size_t)sz, "{\"ok\":1,\"slept\":%d}", atoi(rest));
         return 0;
+    }
+    // 1.8.44：flow / run 里同样支持语义手势
+    if (!strcmp(verb, "up") || !strcmp(verb, "down") || !strcmp(verb, "left") || !strcmp(verb, "right") ||
+        !strcmp(verb, "scrollup") || !strcmp(verb, "scrolldown") || !strcmp(verb, "tapcenter") ||
+        !strcmp(verb, "double") || !strcmp(verb, "long")) {
+        double a = 0, b = 0, m = 0;
+        sscanf(rest, "%lf %lf %lf", &a, &b, &m);
+        return exGesture(verb, a, b, m, out, sz);
     }
     if (!strcmp(verb, "swipe")) {
         double a = 0, b = 0, c = 0, d = 0;
@@ -740,6 +778,15 @@ int SBUiExec(const char *json, char *out, int outSz) {
             return 0;
         }
         exRunFlow(steps, out, outSz);
+        return 0;
+    }
+
+    // 1.8.44：语义手势单独就能执行，不必算坐标
+    if (!strcmp(verb, "up") || !strcmp(verb, "down") || !strcmp(verb, "left") || !strcmp(verb, "right") ||
+        !strcmp(verb, "scrollup") || !strcmp(verb, "scrolldown") || !strcmp(verb, "tapcenter") ||
+        !strcmp(verb, "double") || !strcmp(verb, "long")) {
+        exGesture(verb, x, y, ms, out, outSz);
+        if (strstr(out, "\"ok\":1")) exTraceAdd(verb);
         return 0;
     }
 
