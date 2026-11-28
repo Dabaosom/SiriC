@@ -564,6 +564,18 @@ id SBMessagesFor(id prompt) {
                                              sel_registerName("array"));
     if (!arr) return nil;
 
+    // 1.8.46：语音识别乱码判定——中文里夹着拼音/英文字母，多半是听错了
+    int garbled = 0;
+    {
+        const char *u = (const char *)((id (*)(id, SEL))objc_msgSend)(prompt, sel_registerName("UTF8String"));
+        int latin = 0, cjk = 0;
+        for (const char *p = u; p && *p; p++) {
+            if ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z')) latin++;
+            else if ((unsigned char)*p >= 0xE4 && (unsigned char)*p <= 0xE9) cjk++;
+        }
+        if (latin >= 3 && cjk >= 2) garbled = 1;
+        SBLogSync("CTX garble=%d latin=%d cjk=%d", garbled, latin, cjk);
+    }
     // 1.6.6：系统提示。① 回答要口语、简短；② 需要动设备时只输出一行 JSON，
     // 由插件去执行（不经过原生），并且把设备上真实存在的快捷指令名喂给它，避免瞎编。
     {
@@ -571,6 +583,8 @@ id SBMessagesFor(id prompt) {
         // 不说话术废话、不复述问题、不用列表和 markdown（Siri 念不出来）。
         id sysPrompt = SBStr(
             "你是iPhone上的中文语音助手，说话像一个反应快的朋友，不是播报机器。"
+            "最高优先的一条：用户的话里只要有“打开、点、滑、返回、回桌面、找、看一眼、截图”这类要动手机的意思，"
+            "就不要解释、不要说自己做不到，直接下发一行 ui 动作JSON，让插件去执行。"
             "规则：①先直接回答，第一句就是答案本身，不超过30字；"
             "②确实需要补充时最多再补一句，总共不超过80字；"
             "③不复述问题、不说“好的”“让我想想”之类的话术；"
@@ -603,6 +617,13 @@ id SBMessagesFor(id prompt) {
             "一次对话最多可以连做10步，够长就尽量一口气做完，别停在半路等用户再喊一次。"
             "用户下次只说“继续”“接着刚才”时，看上下文里的上一轮步骤接着往下做，不要重新问要做什么。"
             "可用的快捷指令名如下（只能从中选，名字要一字不差）：");
+        // 1.8.46：识别乱码时额外加一句，让模型先反问而不是猜
+        if (garbled) {
+            id gnote = SBStr("。注意：用户这句话的语音识别可能有错（中文里夹着拼音字母，像“早搜索Kuang”）。"
+                             "看不清要什么时，先用一句话反问确认（比如“你是要找搜索框吗”），不要猜着执行，也不要当闲聊乱答。");
+            id g1 = gnote ? ((id (*)(id, SEL, id))objc_msgSend)(sysPrompt, sel_registerName("stringByAppendingString:"), gnote) : nil;
+            if (g1) sysPrompt = g1;
+        }
         id names = SBShortcutNamesCSV();
         id full = nil;
         if (names) {
