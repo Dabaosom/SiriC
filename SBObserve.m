@@ -22,6 +22,9 @@ static int g_holdGen = 0;   // 1.6.8：区分轮次，防止上一轮的定时�
 static void *(*p_blockCopy)(const void *) = NULL;
 static void *(*g_heldRelease)(const void *) = NULL;
 static int g_swallow = 0;
+static volatile int g_siriVis = 0;   // 1.8.48：Siri 面板是否还在屏幕上
+
+int SBSiriVisible(void) { return g_siriVis; }
 
 // 1.6.25：冷却窗。AI 答案提交后，系统可能晚几百毫秒才下发它自己的 SAUIAddViews
 // （实测第 2 轮：AI 答案 84766ms，系统 SAUIAddViews 84977ms），这段时间必须继续吞。
@@ -107,6 +110,7 @@ static void sbProbeAddViews(id cmd) {
 
 static void sbObsCmd(id self, SEL _cmd, id cmd, id reply) {
     const char *cn = cmd ? class_getName(object_getClass(cmd)) : "(nil)";
+    g_siriVis = 1;
     sbProbeReply(cmd, reply);
     sbProbeAddViews(cmd);
 
@@ -175,12 +179,14 @@ static void sbObsTimeout(id self, SEL _cmd, id reason) {
 
 static void sbObsDisappear(id self, SEL _cmd, BOOL animated) {
     SBLogSync("OBS viewWillDisappear %d pend=%d", (int)animated, SBAIPending() ? 1 : 0);
+    g_siriVis = 0;
     SBTurnOnScreen(NO);   // 1.6.19 窗口已收，不再接受“停”式打断
     if (g_obsDisappear) ((void (*)(id, SEL, BOOL))g_obsDisappear)(self, _cmd, animated);
 }
 
 static void sbObsDidDisappear(id self, SEL _cmd, BOOL animated) {
     SBLogSync("OBS viewDidDisappear %d", (int)animated);
+    g_siriVis = 0;
     if (g_obsDidDisappear) ((void (*)(id, SEL, BOOL))g_obsDidDisappear)(self, _cmd, animated);
 }
 
