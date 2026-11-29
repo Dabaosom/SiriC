@@ -177,18 +177,22 @@ static void sbObsTimeout(id self, SEL _cmd, id reason) {
     if (g_obsTimeout) ((void (*)(id, SEL, id))g_obsTimeout)(self, _cmd, reason);
 }
 
+static id g_siriVC = nil;   // 1.8.69：最近一次被按住不让收的 Siri 界面控制器
+
 static void sbObsDisappear(id self, SEL _cmd, BOOL animated) {
     // 1.8.64：keep_siri 真正接上。任务还在跑（等模型 / 动屏幕 / 交答案）时，
-    // Siri 自己收面板会让回灌答案无处上屏，直接按住不让收；任务结束就正常放行，
-    // 这样面板只在一次完整任务里留着，收尾后用户照常能关。
+    // Siri 自己收面板会让回灌答案无处上屏，直接按住不让收；任务结束就正常放行。
+    // 1.8.69：面板不收了会挡住 App，所以动作期间由 SBCore 调 SBSiriPresentHide 把窗口隐藏。
     int st = SBTaskStateNow();
-    if (SBNetKeepSiri() && st == 1 && SBAIPending()) {
+    if (SBNetKeepSiri() && (SBAIPending() || st != 0)) {
         SBLogSync("OBS disappear suppressed keep=1 pend=%d state=%d", SBAIPending() ? 1 : 0, st);
         g_siriVis = 1;
+        g_siriVC = self;
         return;
     }
     SBLogSync("OBS viewWillDisappear %d pend=%d", (int)animated, SBAIPending() ? 1 : 0);
     g_siriVis = 0;
+    g_siriVC = nil;
     SBTurnOnScreen(NO);   // 1.6.19 窗口已收，不再接受“停”式打断
     if (g_obsDisappear) ((void (*)(id, SEL, BOOL))g_obsDisappear)(self, _cmd, animated);
 }
@@ -218,6 +222,27 @@ void SBObserveInstall(void) {
     Class ui = objc_getClass("AFUISiriViewController");
     sbObsHook(ui, "viewWillDisappear:", (IMP)sbObsDisappear, &g_obsDisappear, "disappear");
     sbObsHook(ui, "viewDidDisappear:", (IMP)sbObsDidDisappear, &g_obsDidDisappear, "diddisappear");
+}
+
+// 1.8.69：动作期间隐藏 / 恢复 Siri 面板窗口（不动会话，只动窗口可见性）
+int SBSiriPresentHide(void) {
+    if (!g_siriVC) return 0;
+    id view = SBMsgC(g_siriVC, "view");
+    if (!view) return 0;
+    id win = SBMsgC(view, "window");
+    if (!win) return 0;
+    ((void (*)(id, SEL, BOOL))objc_msgSend)(win, sel_registerName("setHidden:"), YES);
+    return 1;
+}
+
+int SBSiriPresentShow(void) {
+    if (!g_siriVC) return 0;
+    id view = SBMsgC(g_siriVC, "view");
+    if (!view) return 0;
+    id win = SBMsgC(view, "window");
+    if (!win) return 0;
+    ((void (*)(id, SEL, BOOL))objc_msgSend)(win, sel_registerName("setHidden:"), NO);
+    return 1;
 }
 
 // ---- 只读 selftest：把 AFConnection 的完整方法表摊开 ----
