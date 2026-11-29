@@ -176,4 +176,5 @@ void SBUiTraceReset(void);        // 新一轮用户话开始时把本轮动作�
 int  SBUiContextText(char *buf, int sz);  // 前台App + 本轮已做 + 上一轮，供回灌使用
 int  SBSiriVisible(void);         // 1=Siri 面板还在屏幕上（会挡住屏幕，动作前要等它收）
 int  SBSiriPVCReady(void);        // 1.8.72：是否已抓到 SiriPresentationViewController
+int  SBSiriReopenPanel(void);     // 1.8.74：动作后重新请求 Siri 面板呈现
 int  SBSiriPresentVisibleState(void); // 1.8.72：面板可见状态（只读）
