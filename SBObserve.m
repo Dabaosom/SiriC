@@ -15,6 +15,8 @@ static IMP g_obsCmd = NULL;
 static IMP g_obsTimeout = NULL;
 static IMP g_obsDisappear = NULL;
 static IMP g_obsDidDisappear = NULL;
+static IMP g_obsWillAppear = NULL;    // 1.8.70
+static IMP g_obsDidAppear = NULL;     // 1.8.70
 static IMP g_obsReqEnd = NULL;
 
 static void *g_heldReply = NULL;
@@ -177,7 +179,24 @@ static void sbObsTimeout(id self, SEL _cmd, id reason) {
     if (g_obsTimeout) ((void (*)(id, SEL, id))g_obsTimeout)(self, _cmd, reason);
 }
 
-static id g_siriVC = nil;   // 1.8.69：最近一次被按住不让收的 Siri 界面控制器
+// 1.8.70：面板出现时就把控制器存下来。
+// 1.8.69 只在"拦住消失"那一支里存 g_siriVC，可这一次面板根本没走 viewWillDisappear，
+// 于是 g_siriVC 一直是 nil，UI siri window hidden=0，窗口没被隐藏，触摸全打在面板上。
+static id g_siriVC = nil;   // 1.8.69：最近一次出现的 Siri 界面控制器
+
+static void sbObsWillAppear(id self, SEL _cmd, BOOL animated) {
+    g_siriVC = self;
+    g_siriVis = 1;
+    SBLogSync("OBS viewWillAppear %d", (int)animated);
+    if (g_obsWillAppear) ((void (*)(id, SEL, BOOL))g_obsWillAppear)(self, _cmd, animated);
+}
+
+static void sbObsDidAppear(id self, SEL _cmd, BOOL animated) {
+    g_siriVC = self;
+    g_siriVis = 1;
+    SBLogSync("OBS viewDidAppear %d", (int)animated);
+    if (g_obsDidAppear) ((void (*)(id, SEL, BOOL))g_obsDidAppear)(self, _cmd, animated);
+}
 
 static void sbObsDisappear(id self, SEL _cmd, BOOL animated) {
     // 1.8.64：keep_siri 真正接上。任务还在跑（等模型 / 动屏幕 / 交答案）时，
@@ -222,6 +241,8 @@ void SBObserveInstall(void) {
     Class ui = objc_getClass("AFUISiriViewController");
     sbObsHook(ui, "viewWillDisappear:", (IMP)sbObsDisappear, &g_obsDisappear, "disappear");
     sbObsHook(ui, "viewDidDisappear:", (IMP)sbObsDidDisappear, &g_obsDidDisappear, "diddisappear");
+    sbObsHook(ui, "viewWillAppear:", (IMP)sbObsWillAppear, &g_obsWillAppear, "willappear");
+    sbObsHook(ui, "viewDidAppear:", (IMP)sbObsDidAppear, &g_obsDidAppear, "didappear");
 }
 
 // 1.8.69：动作期间隐藏 / 恢复 Siri 面板窗口（不动会话，只动窗口可见性）
@@ -231,6 +252,8 @@ int SBSiriPresentHide(void) {
     if (!view) return 0;
     id win = SBMsgC(view, "window");
     if (!win) return 0;
+    SBLogSync("OBS window hide cls=%s lvl=%.0f", object_getClassName(win),
+              ((double (*)(id, SEL))objc_msgSend)(win, sel_registerName("windowLevel")));
     ((void (*)(id, SEL, BOOL))objc_msgSend)(win, sel_registerName("setHidden:"), YES);
     return 1;
 }
