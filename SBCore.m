@@ -754,6 +754,106 @@ static const char *sbJsonStr(const char *json, const char *key, int keylen, char
     return NULL;
 }
 
+// ============ 1.8.76：结果仓（结果与面板解耦，第一层） ============
+// 目标：答案先入库，再决定能不能上屏。
+// - 面板仍在 => 照旧提交，记 task+hash 作为"已展示"
+// - 面板已收 => 不提交（旧 AFConnection 的请求已经结束，提交只会假成功），只入库并打 RES hold
+// - 同一 task 同一段文字再次经过 => RES dup skip，从源头掐掉"一句话提交两遍"
+#define SB_RES_MAX 8
+typedef struct {
+    unsigned long task;
+    unsigned hash;
+    size_t len;
+    char kind[16];
+    char *text;
+    time_t at;
+    int shown;
+} SBResultRec;
+
+static SBResultRec g_res[SB_RES_MAX];
+static int g_resNext = 0;
+static int g_resCount = 0;
+static unsigned long g_resShownTask = 0;
+static unsigned g_resShownHash = 0;
+static pthread_mutex_t g_resMx = PTHREAD_MUTEX_INITIALIZER;
+
+static unsigned sbResHash(const char *s) {
+    unsigned h = 2166136261u;
+    while (s && *s) { h ^= (unsigned char)*s++; h *= 16777619u; }
+    return h;
+}
+
+int SBResultPending(void) {
+    int n = 0;
+    pthread_mutex_lock(&g_resMx);
+    for (int i = 0; i < SB_RES_MAX; i++) if (g_res[i].text) n++;
+    pthread_mutex_unlock(&g_resMx);
+    return n;
+}
+
+static SBResultRec *sbResSlotLocked(unsigned long task) {
+    for (int i = 0; i < SB_RES_MAX; i++)
+        if (g_res[i].text && g_res[i].task == task) return &g_res[i];
+    SBResultRec *r = &g_res[g_resNext];
+    g_resNext = (g_resNext + 1) % SB_RES_MAX;
+    if (r->text) free(r->text);
+    memset(r, 0, sizeof *r);
+    if (g_resCount < SB_RES_MAX) g_resCount++;
+    r->task = task;
+    return r;
+}
+
+static void sbResKeep(unsigned long task, const char *text, const char *kind) {
+    if (!text || !*text) return;
+    int pend;
+    pthread_mutex_lock(&g_resMx);
+    SBResultRec *r = sbResSlotLocked(task);
+    if (r->text) free(r->text);
+    r->text = strdup(text);
+    r->hash = sbResHash(text);
+    r->len = strlen(text);
+    r->at = time(NULL);
+    r->shown = 0;
+    snprintf(r->kind, sizeof r->kind, "%s", kind ? kind : "-");
+    pend = 0;
+    for (int i = 0; i < SB_RES_MAX; i++) if (g_res[i].text) pend++;
+    pthread_mutex_unlock(&g_resMx);
+    SBLogSync("RES store task=%lu kind=%s len=%lu pend=%d",
+              task, kind ? kind : "-", (unsigned long)(text ? strlen(text) : 0UL), pend);
+}
+
+// 返回 1=可以提交（首次出现且面板在）；0=不要提交（重复，或面板不在、无处可放）
+static int sbResGate(unsigned long task, const char *text, const char *kind) {
+    if (!text || !*text) return 0;
+    unsigned h = sbResHash(text);
+    size_t len = strlen(text);
+    sbResKeep(task, text, kind);
+    int dup = 0;
+    pthread_mutex_lock(&g_resMx);
+    if (task && task == g_resShownTask && h == g_resShownHash) dup = 1;
+    pthread_mutex_unlock(&g_resMx);
+    if (dup) {
+        SBLogSync("RES dup skip task=%lu kind=%s len=%lu", task, kind, (unsigned long)len);
+        return 0;
+    }
+    int vis = SBSiriVisible();
+    long st = SBSiriPVCStateNow();
+    if (!vis) {
+        SBLogSync("RES hold task=%lu kind=%s len=%lu siri=0 pvcstate=%ld",
+                  task, kind, (unsigned long)len, st);
+        return 0;
+    }
+    pthread_mutex_lock(&g_resMx);
+    g_resShownTask = task;
+    g_resShownHash = h;
+    for (int i = 0; i < SB_RES_MAX; i++)
+        if (g_res[i].text && g_res[i].task == task) g_res[i].shown = 1;
+    pthread_mutex_unlock(&g_resMx);
+    SBLogSync("RES show task=%lu kind=%s len=%lu pvcstate=%ld",
+              task, kind, (unsigned long)len, st);
+    return 1;
+}
+
 // 1.6.7：动作类回答统一用一句自造文本收尾（不念模型给的 JSON）。
 typedef struct { id conn; char *text; int gen; } SBSayJob;
 
@@ -769,10 +869,13 @@ static void sbSayRun(void *p) {
     }
     SBLogSync("SAY %s", j->text);
     id t = SBStr(j->text);
-    if (t) {
+    if (t && sbResGate(g_taskId, j->text, "say")) {
         id cmd = SBAceAddViews(t);
         if (cmd) SBSubmitAce(cmd, j->conn);
         else SBFlushHeldReply();   // 1.6.9：ACE 没造出来时兜底结账，别把窗口挂到 12 秒超时
+    } else {
+        // 1.8.76：面板不在或重复 => 不提交到已结束的请求，结果已在仓里
+        SBFlushHeldReply();
     }
     SBMsgC(j->conn, "release");
     free(j->text);
@@ -789,7 +892,7 @@ static void sbPartRun(void *p) {
     SBPartJob *j = (SBPartJob *)p;
     SBLogSync("PART submit len=%lu +%llums", (unsigned long)strlen(j->text), SBNetElapsedMs());
     id t = SBStr(j->text);
-    if (t) {
+    if (t && sbResGate(g_taskId, j->text, "part")) {
         // 1.6.13：实测 AddViews 会念 speakableText，所以首句只发一条不结账的 AddViews 即可，
         // 不再需要 TTS（之前纯 TTS 无声、AddViews+TTS 又重复，都是这条性质造成的）。
         // 1.6.16：回退 1.6.15 的 Acknowledgment（实测那一档会把收尾的全文吃掉，只剩首句）。
@@ -1265,6 +1368,11 @@ static void SBDoAnswer(void *ctx) {
     // 此时新的一轮已经把它设成 YES，旧 job 晚到一步就会把新轮的保护窗拆掉。
     if (job->gen != g_gen) {
         SBLogSync("RES stale drop gen=%d now=%d", job->gen, g_gen);
+        // 1.8.76：作废只是"不再上屏"，结果本身要留下，不许凭空消失
+        if (job->answer) {
+            const char *sa = (const char *)SBMsgC(job->answer, "UTF8String");
+            if (sa && *sa) sbResKeep(0, sa, "stale");
+        }
         SBMsgC(job->conn, "release");
         if (job->prompt) SBMsgC(job->prompt, "release");
         free(job);
@@ -1306,9 +1414,14 @@ static void SBDoAnswer(void *ctx) {
                     SBLogSync("ACE rest none");
                 }
             }
-            id cmd = SBAceAddViewsSplitRef(job->answer, speak, g_partRef);
-            if (g_partRef) SBLogSync("ACE ref reuse=%d", cmd ? 1 : 0);
-            if (cmd) SBSubmitAce(cmd, job->conn);
+            if (a && sbResGate(g_taskId, a, "final")) {
+                id cmd = SBAceAddViewsSplitRef(job->answer, speak, g_partRef);
+                if (g_partRef) SBLogSync("ACE ref reuse=%d", cmd ? 1 : 0);
+                if (cmd) SBSubmitAce(cmd, job->conn);
+            } else {
+                // 1.8.76：重复或面板不在 => 不提交到已结束的请求，结果已在仓里
+                SBFlushHeldReply();
+            }
             if (rest) free(rest);
         }
 #endif
