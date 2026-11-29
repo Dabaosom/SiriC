@@ -2041,6 +2041,17 @@ static int axBundleFromInstalled(const char *q, char *out, size_t cap) {
     return 0;
 }
 
+// 1.8.49：把「名字 → bundle」的解析对外暴露，给执行层（含舞台）复用
+int SBAxisBundleForName(const char *q, char *out, int cap) {
+    if (!q || !*q || cap <= 0) return 0;
+    char b[160];
+    const char *nm = NULL;
+    if (axBundleForName(q, b, sizeof b, &nm)) { snprintf(out, (size_t)cap, "%s", b); return 1; }
+    if (q && !strchr(q, '.') && axBundleFromInstalled(q, out, (size_t)cap)) return 1;
+    if (strchr(q, '.')) { snprintf(out, (size_t)cap, "%s", q); return 1; }
+    return 0;
+}
+
 static void axOpenApp(const char *target) {
     char bundle[160] = { 0 };
     const char *procName = target;
