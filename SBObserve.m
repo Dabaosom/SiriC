@@ -271,6 +271,36 @@ void SBObserveInstall(void) {
 }
 
 // 1.8.69：动作期间隐藏 / 恢复 Siri 面板窗口（不动会话，只动窗口可见性）
+// 1.8.74：动作跑完后如果 Siri 面板已经收了，就用抓到的 SiriPresentationViewController
+// 重新请求一次呈现。只在主 run loop 上调，避免又踩 UIKit 主线程断言。
+int SBSiriReopenPanel(void) {
+    if (!g_presentVC) return 0;
+    id vc = g_presentVC;
+    SBLogSync("OBS reopen request");
+    CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{
+        Class optCls = objc_getClass("SiriPresentationOptions");
+        id opts = nil;
+        if (optCls) {
+            opts = ((id (*)(id, SEL))objc_msgSend)(
+                ((id (*)(id, SEL))objc_msgSend)((id)optCls, sel_registerName("alloc")),
+                sel_registerName("init"));
+            SEL init4 = sel_registerName("initWithWakeScreen:hideOtherWindowsDuringAppearance:rotationStyle:requestSource:");
+            if (opts && SBHasSelC(opts, "initWithWakeScreen:hideOtherWindowsDuringAppearance:rotationStyle:requestSource:")) {
+                opts = ((id (*)(id, SEL, BOOL, BOOL, long, long))objc_msgSend)(
+                    opts, init4, YES, NO, 0L, 0L);
+            }
+        }
+        BOOL ok = vc ? [(id)vc respondsToSelector:sel_registerName("presentationRequestedWithPresentationOptions:requestOptions:")] : NO;
+        SBLogSync("OBS reopen call opts=%d ok=%d", opts ? 1 : 0, ok ? 1 : 0);
+        if (vc && ok) {
+            ((void (*)(id, SEL, id, id))objc_msgSend)(vc,
+                sel_registerName("presentationRequestedWithPresentationOptions:requestOptions:"), opts, nil);
+        }
+    });
+    CFRunLoopWakeUp(CFRunLoopGetMain());
+    return 1;
+}
+
 // 1.8.72：1.8.69~1.8.71 的"隐藏 SBAssistantWindow"已验证会把 Siri 主线程卡死
 // （SpringBoard 先后被 SIGTRAP/-9 杀掉），整段撤掉。这里只保留状态查询，不碰任何视图。
 int SBSiriPresentVisibleState(void) { return g_siriVis; }
