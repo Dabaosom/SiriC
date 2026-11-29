@@ -941,6 +941,7 @@ static void *sbUiThread(void *p) {
         SBLogSync("UI siri window hide step=%d", j->depth);
         int hid = SBSiriPresentHide();
         SBLogSync("UI siri window hidden=%d step=%d", hid, j->depth);
+        if (hid) usleep(200000);   // 1.8.71：hide 是切主线程异步做的，等它真正生效再点
     }
     SBUiExec(j->json, out, (int)sizeof out);
 
@@ -973,20 +974,22 @@ static void *sbUiThread(void *p) {
 
     SBLogSync("UI done step=%d out=%s", j->depth, out);
 
-    // 1.8.69：动作跑完，把 Siri 面板显示回来，后面回灌的答案才有地方上屏
-    if (SBSiriPresentShow()) SBLogSync("UI siri window show step=%d", j->depth);
-
-    // 1.8.62：跑完先跟看门狗对一次账。若它已经判定超时（*done=1），这里不再回灌，
-    // 否则一句超时话 + 一份迟到结果会一起进 Siri。
+    // 1.8.71：先把"执行完成"记下来，再去动 UI / 回灌。
+    // 1.8.69 顺序反了：UI done 之后先做 SBSiriPresentShow（可能卡住），
+    // 看门狗 10 秒到点时 *done 还是 0，于是把一次成功的动作误判成超时，还多喊一句"卡住了"。
     if (j->done) {
         if (*j->done) {
             SBLogSync("UI late after watchdog step=%d", j->depth);
+            SBSiriPresentShow();
             if (j->conn) SBMsgC(j->conn, "release");
             free(j->json); free(j->orig); free(j);
             return NULL;
         }
         *j->done = 1;
     }
+
+    // 1.8.69：动作跑完，把 Siri 面板显示回来，后面回灌的答案才有地方上屏
+    if (SBSiriPresentShow()) SBLogSync("UI siri window show step=%d", j->depth);
 
     const char *q = j->orig ? j->orig : "";
     char ctx[900];
