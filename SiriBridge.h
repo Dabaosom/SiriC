@@ -148,6 +148,13 @@ void SBAxisBoot(void);
 const char *SBAxisStatus(void);                 // "active=.. client=.. q=.. hit=.. fail=.."
 // 1.8.35：进程内同步执行一条 ax 命令（whereami/home2/openapp/findq/tapq/act/flow…）
 int SBAxisExec(const char *cmd);
+// 1.8.49：名字 → bundle（白名单 + 已装应用反查），舞台/打开共用
+int SBAxisBundleForName(const char *name, char *out, int cap);
+
+// ===== 1.8.49 舞台（Dynamic Stage）=====
+// 把一个 App 放进舞台；0=成功，detail 带可读结果/原因
+int SBStageOpen(const char *appName, char *detail, int dsz);
+int SBStageAvailable(void);
 
 // ===== 1.8.35 Siri 接入执行层（SBExec.m）=====
 // 模型下发 {"action":"ui","verb":"…","text":"…","app":"…","x":..,"y":..,"steps":[..]}，
