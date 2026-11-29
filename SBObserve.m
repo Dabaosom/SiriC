@@ -195,6 +195,8 @@ static void sbObsDidAppear(id self, SEL _cmd, BOOL animated) {
     g_siriVC = self;
     g_siriVis = 1;
     SBLogSync("OBS viewDidAppear %d", (int)animated);
+    // 1.8.76：面板一出现就报一下结果仓里还有几条没展示，为下一步"回放"提供依据
+    SBLogSync("RES on panel appear pend=%d", SBResultPending());
     if (g_obsDidAppear) ((void (*)(id, SEL, BOOL))g_obsDidAppear)(self, _cmd, animated);
 }
 
