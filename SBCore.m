@@ -1616,9 +1616,8 @@ static void SBBoot(void) {
 #endif
     // 1.6.98：App 控制模块整体摘除（跨进程通道 / 调试通道 / 触摸探针都不再启动）
     SBLog("BOOT done");
-    // 1.8.64：诊断——后台枚举 Siri 相关类与方法（不调用），用于找"重新开面板"入口
-    pthread_t clth;
-    if (pthread_create(&clth, NULL, sbDumpSiriClassesThread, NULL) == 0) pthread_detach(clth);
+    // 1.8.66：1.8.64/1.8.65 的"Siri 类枚举"实测会把 SpringBoard 打死（launchctl 显示 -9），
+    // 这条诊断路径整体移除，不再在启动期扫类。
     // 1.6.3：启动期的 204 条方法表 dump 是纯调试，每次 SpringBoard 启动要占 1~2 分钟
     // 日志锁与写盘（对耗电、启动速度都无意义）。改为编译期开关，默认关闭。
 #if SB_SELFTEST
