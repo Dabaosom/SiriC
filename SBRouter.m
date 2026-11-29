@@ -19,6 +19,56 @@ static const char *kNative[] = {
     NULL
 };
 
+// 1.8.59：统一路由决策（只判定、不执行）。原来「谁答」的判断分散在三处：
+//   SBShortcutTry 抢快捷指令 / SBRouteNativeQuery 放原生查询 / SBRouteNative 放原生操作，
+//   SBCore 里三段 if 各自打 IRX，出问题只能靠时间顺序猜。现在收敛到一个入口：
+//   返回 1=快捷指令 2=原生查询 3=原生操作 0=AI，why 带命中理由，scName 带快捷指令名。
+#define SB_ROUTE_AI          0
+#define SB_ROUTE_SHORTCUT    1
+#define SB_ROUTE_NATIVE_QUERY 2
+#define SB_ROUTE_NATIVE      3
+
+// 前向声明：比三个判据先定义
+BOOL SBRouteNative(id text);
+BOOL SBRouteNativeQuery(id text);
+const char *SBLastRouteWhy(void);
+const char *SBShortcutMatchName(const char *s);
+
+int SBRoutePlan(id text, char *why, int whySz, char *scName, int scSz) {
+    if (why && whySz > 0) why[0] = 0;
+    if (scName && scSz > 0) scName[0] = 0;
+    if (!text) return SB_ROUTE_AI;
+
+    const char *s = (const char *)SBMsgC(text, "UTF8String");
+    if (!s || !*s) return SB_ROUTE_AI;
+
+    // ① 快捷指令（精确名 / 触发词 + 名单），命中就本地跑，不经 AI
+    const char *sc = SBShortcutMatchName(s);
+    if (sc && sc[0]) {
+        if (scName) snprintf(scName, (size_t)scSz, "%s", sc);
+        if (why) snprintf(why, (size_t)whySz, "shortcut");
+        return SB_ROUTE_SHORTCUT;
+    }
+
+    // ② 原生查询（时间/通知/天气/日程/设备/通信/系统/计算，且不含开放提问词）
+    if (SBRouteNativeQuery(text)) {
+        if (why) snprintf(why, (size_t)whySz, "query:%s", SBLastRouteWhy());
+        return SB_ROUTE_NATIVE_QUERY;
+    }
+
+    // ③ 原生操作（句首动作词 / 系统对象 / App名+动词）
+    if (SBRouteNative(text)) {
+        if (why) snprintf(why, (size_t)whySz, "%s", SBLastRouteWhy());
+        return SB_ROUTE_NATIVE;
+    }
+
+    return SB_ROUTE_AI;
+}
+
+// 请求序号：让一行日志能串起「识别 → 路由 → 网络 → 执行 → 回答」
+static unsigned long g_sbRouteSeq = 0;
+unsigned long SBRouteNextSeq(void) { return ++g_sbRouteSeq; }
+
 // 1.6.98：裸「打开 / 关闭」不再一票交系统。原来"打开"两个字就能把整句交给原生，
 // 「打开通知」「打开微信的搜索」这类系统不认的说法一律变成一次静默 —— 用户眼里就是"没反应"。
 // 现在只有在点明了开什么时才放行：句中含已安装 App 名（交给下面的 ②）或含系统对象。
