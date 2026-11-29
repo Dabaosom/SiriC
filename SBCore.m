@@ -625,6 +625,10 @@ id SBMessagesFor(id prompt) {
     int garbled = 0;
     {
         const char *u = (const char *)((id (*)(id, SEL))objc_msgSend)(prompt, sel_registerName("UTF8String"));
+        // 1.8.79：先剥掉唤醒词“嘿Siri”。以前把 “嘿Siri” 里的 Siri 当拼音乱码，
+        // 每句话都误判成识别错误（日志里 CTX garble=1 latin=4 cjk=…），
+        // 模型被反复要求“先反问确认”，表现就像失忆。
+        u = SBStripWake(u);
         int latin = 0, cjk = 0;
         for (const char *p = u; p && *p; p++) {
             if ((*p >= 'a' && *p <= 'z') || (*p >= 'A' && *p <= 'Z')) latin++;
@@ -764,6 +768,20 @@ static id g_vsSynth = nil;
 static int g_ttsLoaded = 0;
 static int g_ttsProbed = 0;
 
+// 1.8.79：只扫 VSSpeechSynthesizer / VSSpeechRequest 两个类的方法表（各限 40 条），
+// 不再做全量枚举。目的：iOS 17 把发声入口从 startSpeakingString* 换成了别的东西。
+static void sbTtsDumpMethods(id obj, Class c, const char *tag, int max) {
+    unsigned n = 0;
+    Method *ms = class_copyMethodList(c, &n);
+    SBLogSync("TTS %s n=%u", tag, n);
+    for (unsigned i = 0; i < n && (int)i < max; i++) {
+        SEL sel = method_getName(ms[i]);
+        const char *nm = sel ? sel_getName(sel) : "?";
+        SBLogSync("TTS %s[%u]=%s", tag, i, nm);
+    }
+    free(ms);
+}
+
 void SBTtsSpeak(const char *text) {
     if (!text || !*text) return;
     if (!g_ttsLoaded) {
@@ -774,7 +792,9 @@ void SBTtsSpeak(const char *text) {
     if (!copy) return;
     CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{
         Class vsCls = objc_getClass("VSSpeechSynthesizer");
-        SBLogSync("TTS cls vs=%d len=%lu", vsCls ? 1 : 0, (unsigned long)strlen(copy));
+        Class rqCls = objc_getClass("VSSpeechRequest");
+        SBLogSync("TTS cls vs=%d req=%d len=%lu", vsCls ? 1 : 0, rqCls ? 1 : 0,
+                  (unsigned long)strlen(copy));
         if (!vsCls) { free(copy); return; }
         if (!g_vsSynth) {
             g_vsSynth = ((id (*)(id, SEL))objc_msgSend)(
@@ -787,14 +807,48 @@ void SBTtsSpeak(const char *text) {
             const char *sels[] = { "startSpeakingString:",
                                    "startSpeakingString:toAudioDeviceID:",
                                    "startSpeakingString:withLanguageID:",
+                                   "startSpeakingRequest:", "startSpeakingRequest:reply:",
                                    "setVoice:", "setDelegate:", "stopSpeakingAtBoundary:" };
-            for (int i = 0; i < 6; i++)
+            for (int i = 0; i < 8; i++)
                 SBLogSync("TTS sel %s=%d", sels[i],
                           SBHasSelC(g_vsSynth, sels[i]) ? 1 : 0);
+            sbTtsDumpMethods(g_vsSynth, vsCls, "vs", 40);
+            if (rqCls) sbTtsDumpMethods(nil, rqCls, "rq", 40);
         }
         id s = SBStr(copy);
         int done = 0;
-        if (s && SBHasSelC(g_vsSynth, "startSpeakingString:withLanguageID:")) {
+        // 新 API：VSSpeechRequest + startSpeakingRequest:
+        if (s && rqCls && SBHasSelC(g_vsSynth, "startSpeakingRequest:")) {
+            id req = ((id (*)(id, SEL))objc_msgSend)(
+                ((id (*)(id, SEL))objc_msgSend)((id)rqCls, sel_registerName("alloc")),
+                sel_registerName("init"));
+            if (req) {
+                const char *txtSel[] = { "setText:", "setString:", "setSpeechString:" };
+                for (int i = 0; i < 3 && SBHasSelC(req, (char *)txtSel[i]); i++) {
+                    if (SBHasSelC(req, (char *)txtSel[i])) {
+                        ((void (*)(id, SEL, id))objc_msgSend)(req,
+                            sel_registerName(txtSel[i]), s);
+                        SBLogSync("TTS req %s ok", txtSel[i]);
+                        break;
+                    }
+                }
+                if (SBHasSelC(req, "setLanguageCode:"))
+                    ((void (*)(id, SEL, id))objc_msgSend)(req,
+                        sel_registerName("setLanguageCode:"), SBStr("zh-CN"));
+                if (SBHasSelC(req, "setVoice:"))
+                    ((void (*)(id, SEL, id))objc_msgSend)(req,
+                        sel_registerName("setVoice:"), SBStr("zh-CN"));
+                if (SBHasSelC(req, "setShouldSpeakInAudibleVoice:"))
+                    ((void (*)(id, SEL, BOOL))objc_msgSend)(req,
+                        sel_registerName("setShouldSpeakInAudibleVoice:"), YES);
+                id r = ((id (*)(id, SEL, id))objc_msgSend)(g_vsSynth,
+                    sel_registerName("startSpeakingRequest:"), req);
+                SBLogSync("TTS call req ret=%p", (void *)r);
+                done = 1;
+            } else {
+                SBLogSync("TTS req alloc fail");
+            }
+        } else if (s && SBHasSelC(g_vsSynth, "startSpeakingString:withLanguageID:")) {
             ((void (*)(id, SEL, id, id))objc_msgSend)(g_vsSynth,
                 sel_registerName("startSpeakingString:withLanguageID:"), s, SBStr("zh-CN"));
             done = 1;
