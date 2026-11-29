@@ -860,9 +860,13 @@ static void axDumpTree(void) {
             CFTypeRef cp = axCopy(el, (CFStringRef)(uintptr_t)2007);
             if (cp) { axPointGet(cp, &ctr); CFRelease(cp); }
 
-            SBLogSync("AXL p=%d i=%ld label='%s' traits='%s' frame=%g,%g,%g,%g center=%g,%g",
-                      pass, i, lbl, tr, rc2.origin.x, rc2.origin.y, rc2.size.width, rc2.size.height,
-                      ctr.x, ctr.y);
+            // 1.8.62：逐条 dump 日志会把执行拖住（美团首页那次打了 500+ 行）。
+            // 只留前 4 条做样本，其余靠 AXD done 汇总，完整数据仍在 ax_out.json 里。
+            if (total < 4) {
+                SBLogSync("AXL p=%d i=%ld label='%s' traits='%s' frame=%g,%g,%g,%g center=%g,%g",
+                          pass, i, lbl, tr, rc2.origin.x, rc2.origin.y, rc2.size.width, rc2.size.height,
+                          ctr.x, ctr.y);
+            }
 
             if (jf) {
                 char jl[300], jt[120];
