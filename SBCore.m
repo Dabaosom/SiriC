@@ -934,14 +934,12 @@ static void *sbUiThread(void *p) {
     SBUiJob *j = (SBUiJob *)p;
     char out[1500];
     out[0] = 0;
-    // 1.8.69：keep_siri 下 Siri 面板不会真收，直接盖住 App，触摸会打在面板上。
-    // 改法：动作执行期间把面板的窗口 hidden 起来（不销毁、不退出会话），
-    // 执行完再显示回来，回灌答案还能落在原来那块面板上。
+    // 1.8.72：撤销"隐藏 SBAssistantWindow"那条路（会把 Siri 主线程卡死，SB 被 watchdog 杀）。
+    // 回到 1.8.48 的原始做法：动作前等 Siri 面板自己收走（最多 2 秒）。
     if (SBSiriVisible()) {
-        SBLogSync("UI siri window hide step=%d", j->depth);
-        int hid = SBSiriPresentHide();
-        SBLogSync("UI siri window hidden=%d step=%d", hid, j->depth);
-        if (hid) usleep(200000);   // 1.8.71：hide 是切主线程异步做的，等它真正生效再点
+        SBLogSync("UI wait siri hide step=%d", j->depth);
+        for (int i = 0; i < 20 && SBSiriVisible(); i++) usleep(100000);
+        SBLogSync("UI siri hidden=%d step=%d", SBSiriVisible() ? 0 : 1, j->depth);
     }
     SBUiExec(j->json, out, (int)sizeof out);
 
@@ -980,16 +978,12 @@ static void *sbUiThread(void *p) {
     if (j->done) {
         if (*j->done) {
             SBLogSync("UI late after watchdog step=%d", j->depth);
-            SBSiriPresentShow();
             if (j->conn) SBMsgC(j->conn, "release");
             free(j->json); free(j->orig); free(j);
             return NULL;
         }
         *j->done = 1;
     }
-
-    // 1.8.69：动作跑完，把 Siri 面板显示回来，后面回灌的答案才有地方上屏
-    if (SBSiriPresentShow()) SBLogSync("UI siri window show step=%d", j->depth);
 
     const char *q = j->orig ? j->orig : "";
     char ctx[900];
@@ -1316,7 +1310,7 @@ static void SBOnAnswer(void *ctx, id answer, id err) {
 #if SB_STAGE >= 4
     // 与 SiriPlus 一致：AI 文本落地后 DispatchQueue.main.async 提交 ACE。
     // isa 签名问题解决后，提交不再依赖调用线程。
-    SBLogSync("RES main submit");
+    SBLogSync("RES main submit siri=%d pvc=%d", SBSiriPresentVisibleState(), SBSiriPVCReady());
     dispatch_async_f(dispatch_get_main_queue(), job, SBDoAnswer);
 #else
     dispatch_async_f(dispatch_get_main_queue(), job, SBDoAnswer);
