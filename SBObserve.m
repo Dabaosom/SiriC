@@ -246,25 +246,37 @@ void SBObserveInstall(void) {
 }
 
 // 1.8.69：动作期间隐藏 / 恢复 Siri 面板窗口（不动会话，只动窗口可见性）
+// 1.8.71：UIKit 不能在后台线程碰。1.8.70 直接在工作线程里读 vc.view / setHidden:，
+// 结果 SpringBoard 被 SIGTRAP 打死（launchctl 显示 -5），日志只留到 TASK 开始那几行。
+// 这里统一切回主 run loop（SpringBoard 里 dispatch_async(main) 不执行，用 CFRunLoopPerformBlock）。
+static void sbMainPerform(void (^blk)(void)) {
+    CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, blk);
+    CFRunLoopWakeUp(CFRunLoopGetMain());
+}
+
 int SBSiriPresentHide(void) {
     if (!g_siriVC) return 0;
-    id view = SBMsgC(g_siriVC, "view");
-    if (!view) return 0;
-    id win = SBMsgC(view, "window");
-    if (!win) return 0;
-    SBLogSync("OBS window hide cls=%s lvl=%.0f", object_getClassName(win),
-              ((double (*)(id, SEL))objc_msgSend)(win, sel_registerName("windowLevel")));
-    ((void (*)(id, SEL, BOOL))objc_msgSend)(win, sel_registerName("setHidden:"), YES);
+    id vc = g_siriVC;
+    sbMainPerform(^{
+        id view = SBMsgC(vc, "view");
+        id win = view ? SBMsgC(view, "window") : nil;
+        if (!win) return;
+        SBLogSync("OBS window hide cls=%s lvl=%.0f", object_getClassName(win),
+                  ((double (*)(id, SEL))objc_msgSend)(win, sel_registerName("windowLevel")));
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(win, sel_registerName("setHidden:"), YES);
+    });
     return 1;
 }
 
 int SBSiriPresentShow(void) {
     if (!g_siriVC) return 0;
-    id view = SBMsgC(g_siriVC, "view");
-    if (!view) return 0;
-    id win = SBMsgC(view, "window");
-    if (!win) return 0;
-    ((void (*)(id, SEL, BOOL))objc_msgSend)(win, sel_registerName("setHidden:"), NO);
+    id vc = g_siriVC;
+    sbMainPerform(^{
+        id view = SBMsgC(vc, "view");
+        id win = view ? SBMsgC(view, "window") : nil;
+        if (!win) return;
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(win, sel_registerName("setHidden:"), NO);
+    });
     return 1;
 }
 
