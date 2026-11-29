@@ -985,6 +985,15 @@ static void *sbUiThread(void *p) {
         *j->done = 1;
     }
 
+    // 1.8.74：面板已经收了就尝试重新拉起来，否则回灌的答案又没有地方上屏
+    if (!SBSiriVisible()) {
+        int ro = SBSiriReopenPanel();
+        SBLogSync("UI siri reopen=%d pvc=%d step=%d", ro, SBSiriPVCReady(), j->depth);
+        if (ro) usleep(600000);
+    } else {
+        SBLogSync("UI siri still visible step=%d", j->depth);
+    }
+
     const char *q = j->orig ? j->orig : "";
     char ctx[900];
     ctx[0] = 0;
