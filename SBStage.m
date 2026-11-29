@@ -23,6 +23,94 @@
 #include <CoreFoundation/CFRunLoop.h>
 
 #define DS_MGR_CLASS "DS_IIIlIIllllIlllIlllllIlIIIIlIIl"
+#define DS_WIN_CLASS "DS_lIllllIllIIlIIlIIllllIIIIIlllI"
+
+// 窗口类真正的构造器：第一个参数是 CGRect，第二个是 @（应用标识）
+// 逆向编码 (@56 @0:8{CGRect}16@48)；按编码嗅探，不写死选择子名
+static SEL sbStageWindowCtorSel(void) {
+    Class c = objc_getClass(DS_WIN_CLASS);
+    if (!c) return NULL;
+    unsigned n = 0;
+    Method *ms = class_copyMethodList(c, &n);
+    SEL found = NULL;
+    for (unsigned i = 0; i < n; i++) {
+        const char *nm = sel_getName(method_getName(ms[i]));
+        const char *enc = method_getTypeEncoding(ms[i]);
+        if (!nm || !enc) continue;
+        if (enc[0] != '@') continue;
+        if (!strstr(enc, "{CGRect}16@")) continue;
+        int cols = 0;
+        for (const char *p = nm; *p; p++) if (*p == ':') cols++;
+        if (cols != 2) continue;
+        found = method_getName(ms[i]);
+        break;
+    }
+    free(ms);
+    return found;
+}
+
+// 主线程里按 (CGRect, id) 顺序调用一个构造器（alloc + 该选择子）
+static id sbStageInvokeCtor(id target, SEL sel, CGRect frame, id arg, int *why) {
+    Class sigCls = objc_getClass("NSMethodSignature");
+    Class invCls = objc_getClass("NSInvocation");
+    if (!sigCls || !invCls) { *why = 10; return nil; }
+    id sig = ((id (*)(id, SEL, SEL))objc_msgSend)(target, sel_registerName("methodSignatureForSelector:"), sel);
+    if (!sig) { *why = 11; return nil; }
+    id inv = ((id (*)(id, SEL, id))objc_msgSend)((id)invCls,
+                                                 sel_registerName("invocationWithMethodSignature:"), sig);
+    if (!inv) { *why = 12; return nil; }
+    ((void (*)(id, SEL, id))objc_msgSend)(inv, sel_registerName("setTarget:"), target);
+    ((void (*)(id, SEL, SEL))objc_msgSend)(inv, sel_registerName("setSelector:"), sel);
+    CGRect r = frame;
+    id a = arg;
+    ((void (*)(id, SEL, void *, long))objc_msgSend)(inv, sel_registerName("setArgument:atIndex:"), (void *)&r, 2);
+    ((void (*)(id, SEL, void *, long))objc_msgSend)(inv, sel_registerName("setArgument:atIndex:"), (void *)&a, 3);
+    @try {
+        ((void (*)(id, SEL))objc_msgSend)(inv, sel_registerName("invoke"));
+    } @catch (NSException *e) {
+        SBLogSync("STAGE ctor threw %s", sbStageErrText(e));
+        *why = 13;
+        return nil;
+    }
+    id ret = nil;
+    ((void (*)(id, SEL, void *))objc_msgSend)(inv, sel_registerName("getReturnValue:"), (void *)&ret);
+    return ret;
+}
+
+// 把两个类的全部方法落到 ds_info.txt：1.8.49 那次拿到的工厂其实返回 UIImage，
+// 需要按真实方法表挑入口，不能再猜。
+static void sbStageDumpOnce(void) {
+    static int done = 0;
+    if (done) return;
+    done = 1;
+    FILE *f = fopen(SB_HOME_DIR "/ds_info.txt", "w");
+    if (!f) return;
+    const char *names[2] = { DS_MGR_CLASS, DS_WIN_CLASS };
+    for (int k = 0; k < 2; k++) {
+        Class c = objc_getClass(names[k]);
+        fprintf(f, "[%s] %s\n", names[k], c ? "found" : "MISSING");
+        if (!c) continue;
+        unsigned n = 0;
+        Method *ms = class_copyMethodList(c, &n);
+        fprintf(f, "  instance %u\n", n);
+        for (unsigned i = 0; i < n && i < 400; i++)
+            fprintf(f, "  -%s  %s\n", sel_getName(method_getName(ms[i]), method_getTypeEncoding(ms[i])));
+        free(ms);
+        unsigned cn = 0;
+        Method *cms = class_copyMethodList(object_getClass(c), &cn);
+        fprintf(f, "  class %u\n", cn);
+        for (unsigned i = 0; i < cn && i < 200; i++)
+            fprintf(f, "  +%s  %s\n", sel_getName(method_getName(cms[i]), method_getTypeEncoding(cms[i])));
+        free(cms);
+    }
+    Class wc = objc_getClass(DS_WIN_CLASS);
+    if (wc) {
+        SEL ctor = sbStageWindowCtorSel();
+        fprintf(f, "[ctor] %s\n", ctor ? sel_getName(ctor) : "none");
+    }
+    fclose(f);
+    SBLogSync("STAGE dump wrote ds_info.txt");
+}
 
 // 舞台窗口要留住，否则可能被释放（按 MRC 语义，静态持有）
 static id g_stageWin = nil;
@@ -140,11 +228,13 @@ static id sbStageCreate(id mgr, SEL fac, id arg, CGRect frame, int *why) {
 typedef struct SBStageJob {
     id mgr;
     SEL fac;
+    SEL ctor;        // 窗口类构造器（首选）
+    Class winCls;
     id argObj;
     char bundle[160];
     CGRect frame;
     id win;
-    int used;        // 1=应用对象 2=bundle 字符串
+    int used;        // 1=窗口构造器 2=管理器工厂
     int why;
     int rc;          // 0 成功；其它见 SBStageOpen
     int hasOpen, hasVis, hasHid, hasCont;
@@ -157,16 +247,43 @@ typedef struct SBStageJob {
 // 必须在主线程跑：建窗口 + 打开
 static void sbStageJobMain(SBStageJob *job) {
     int why = 0;
-    if (job->argObj) {
-        job->win = sbStageCreate(job->mgr, job->fac, job->argObj, job->frame, &why);
-        if (job->win) job->used = 1;
-        SBLogSync("STAGE main try appobj -> %s why=%d", job->win ? "ok" : "nil", why);
+
+    // 首选：窗口类自己的 initWithFrame:…:（参数顺序 CGRect, @），不走管理器工厂
+    if (job->winCls && job->ctor) {
+        id inst = ((id (*)(id, SEL))objc_msgSend)((id)job->winCls, sel_registerName("alloc"));
+        if (inst) {
+            job->win = sbStageInvokeCtor(inst, job->ctor, job->frame, SBStr(job->bundle), &why);
+            SBLogSync("STAGE main ctor(bundle) -> %s why=%d cls=%s",
+                      job->win ? "ok" : "nil", why,
+                      job->win ? class_getName(object_getClass(job->win)) : "-");
+            if (!job->win) {
+                why = 0;
+                job->win = sbStageInvokeCtor(inst, job->ctor, job->frame, job->argObj, &why);
+                SBLogSync("STAGE main ctor(appobj) -> %s why=%d",
+                          job->win ? "ok" : "nil", why);
+            }
+            if (job->win) job->used = 1;
+        }
     }
+
+    // 兜底：管理器工厂（1.8.49 实测这条返回的是 UIImage，不是窗口）
     if (!job->win) {
         why = 0;
-        job->win = sbStageCreate(job->mgr, job->fac, SBStr(job->bundle), job->frame, &why);
-        if (job->win) job->used = 2;
-        SBLogSync("STAGE main try bundle -> %s why=%d", job->win ? "ok" : "nil", why);
+        if (job->argObj) {
+            job->win = sbStageCreate(job->mgr, job->fac, job->argObj, job->frame, &why);
+            if (job->win) job->used = 2;
+            SBLogSync("STAGE main factory(appobj) -> %s why=%d cls=%s",
+                      job->win ? "ok" : "nil", why,
+                      job->win ? class_getName(object_getClass(job->win)) : "-");
+        }
+        if (!job->win) {
+            why = 0;
+            job->win = sbStageCreate(job->mgr, job->fac, SBStr(job->bundle), job->frame, &why);
+            if (job->win) job->used = 2;
+            SBLogSync("STAGE main factory(bundle) -> %s why=%d cls=%s",
+                      job->win ? "ok" : "nil", why,
+                      job->win ? class_getName(object_getClass(job->win)) : "-");
+        }
     }
     if (!job->win) { job->why = why; job->rc = 4; return; }
 
@@ -233,6 +350,7 @@ static int sbStageJobSchedule(SBStageJob *job, int timeoutMs) {
 int SBStageOpen(const char *appName, char *detail, int dsz) {
     if (detail && dsz > 0) detail[0] = 0;
     if (!appName || !appName[0]) { if (detail) snprintf(detail, (size_t)dsz, "no-name"); return 1; }
+    sbStageDumpOnce();   // 第一次调用就把两个类的方法表落盘，便于按真实入口挑
 
     char bundle[160] = { 0 };
     if (!SBAxisBundleForName(appName, bundle, (int)sizeof bundle)) {
@@ -257,6 +375,8 @@ int SBStageOpen(const char *appName, char *detail, int dsz) {
         SBLogSync("STAGE fail reason=no-factory bundle=%s", bundle);
         return 3;
     }
+    Class winCls = objc_getClass(DS_WIN_CLASS);
+    SEL ctor = sbStageWindowCtorSel();
 
     SBStageJob *job = (SBStageJob *)calloc(1, sizeof(SBStageJob));
     if (!job) { if (detail) snprintf(detail, (size_t)dsz, "no-mem"); return 9; }
@@ -264,12 +384,15 @@ int SBStageOpen(const char *appName, char *detail, int dsz) {
     pthread_cond_init(&job->cv, NULL);
     job->mgr = mgr;
     job->fac = fac;
+    job->winCls = winCls;
+    job->ctor = ctor;
     job->frame = sbStageScreenRect();
     job->argObj = sbStageAppObj(bundle);
     snprintf(job->bundle, sizeof job->bundle, "%s", bundle);
 
-    SBLogSync("STAGE start app=%s bundle=%s factory=%s main=%d",
-              appName, bundle, sel_getName(fac), pthread_main_np() ? 1 : 0);
+    SBLogSync("STAGE start app=%s bundle=%s ctor=%s factory=%s main=%d",
+              appName, bundle, ctor ? sel_getName(ctor) : "-", sel_getName(fac),
+              pthread_main_np() ? 1 : 0);
 
     int rc = sbStageJobSchedule(job, 3000);
     if (rc == 0) g_stageWin = job->win;
