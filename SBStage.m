@@ -25,6 +25,8 @@
 #define DS_MGR_CLASS "DS_IIIlIIllllIlllIlllllIlIIIIlIIl"
 #define DS_WIN_CLASS "DS_lIllllIllIIlIIlIIllllIIIIIlllI"
 
+static const char *sbStageErrText(id obj);
+
 // 窗口类真正的构造器：第一个参数是 CGRect，第二个是 @（应用标识）
 // 逆向编码 (@56 @0:8{CGRect}16@48)；按编码嗅探，不写死选择子名
 static SEL sbStageWindowCtorSel(void) {
@@ -94,13 +96,13 @@ static void sbStageDumpOnce(void) {
         Method *ms = class_copyMethodList(c, &n);
         fprintf(f, "  instance %u\n", n);
         for (unsigned i = 0; i < n && i < 400; i++)
-            fprintf(f, "  -%s  %s\n", sel_getName(method_getName(ms[i]), method_getTypeEncoding(ms[i])));
+            fprintf(f, "  -%s  %s\n", sel_getName(method_getName(ms[i])), method_getTypeEncoding(ms[i]));
         free(ms);
         unsigned cn = 0;
         Method *cms = class_copyMethodList(object_getClass(c), &cn);
         fprintf(f, "  class %u\n", cn);
         for (unsigned i = 0; i < cn && i < 200; i++)
-            fprintf(f, "  +%s  %s\n", sel_getName(method_getName(cms[i]), method_getTypeEncoding(cms[i])));
+            fprintf(f, "  +%s  %s\n", sel_getName(method_getName(cms[i])), method_getTypeEncoding(cms[i]));
         free(cms);
     }
     Class wc = objc_getClass(DS_WIN_CLASS);
