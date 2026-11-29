@@ -60,6 +60,10 @@ BOOL SBOpenURLString(const char *url);
 // 1.6.70：任意 scheme（weixin://）打开，不校验 http/https
 BOOL SBOpenSchemeURL(const char *url);
 void SBSayAsync(const char *text, id conn);
+// 1.8.60：带轮次的异步回答，轮次变了就丢弃（防止上一轮的话塞进新窗口）
+void SBSayAsyncGen(const char *text, id conn, int gen);
+int SBGenNow(void);
+void SBAbandonTurn(const char *why);
 
 typedef void (*SBNetFn)(void *ctx, id answer, id err);
 void SBNetPost(id prompt, SBNetFn fn, void *ctx);
