@@ -712,6 +712,26 @@ id SBMessagesFor(id prompt) {
 static void SBOnAnswer(void *ctx, id answer, id err);
 static void SBDoAnswer(void *ctx);
 
+// 1.8.63：截断可能切掉半个汉字，SBStr 遇到非法 UTF-8 会返回 nil，整轮反馈静默丢失。
+static void sbUtf8Trim(char *s) {
+    if (!s) return;
+    size_t n = strlen(s), i = 0;
+    while (i < n) {
+        unsigned char c = (unsigned char)s[i];
+        int len = 0;
+        if (c < 0x80) len = 1;
+        else if ((c & 0xE0) == 0xC0) len = 2;
+        else if ((c & 0xF0) == 0xE0) len = 3;
+        else if ((c & 0xF8) == 0xF0) len = 4;
+        else { s[i] = 0; return; }
+        if (i + (size_t)len > n) { s[i] = 0; return; }
+        for (int k = 1; k < len; k++) {
+            if (((unsigned char)s[i + (size_t)k] & 0xC0) != 0x80) { s[i] = 0; return; }
+        }
+        i += (size_t)len;
+    }
+}
+
 // 从 JSON 里取 "key":"value"（不建 ObjC 字典，纯字节扫描，够用就行）
 static const char *sbJsonStr(const char *json, const char *key, int keylen, char *buf, int sz) {
     const char *p = json;
@@ -897,7 +917,13 @@ static void sbUiFeedbackRun(void *p) {
     SBFbJob *j = (SBFbJob *)p;
     if (j->text) {
         id t = SBStr(j->text);
-        if (t) SBRequest(t, j->conn);
+        // 1.8.63：字符串建不起来（截断留下半个汉字）时不再静默丢掉，给一句人话兜底
+        if (!t) {
+            SBLogSync("UI feedback str nil len=%lu", (unsigned long)strlen(j->text));
+            SBSayAsyncGen("这一步执行完了，但结果没法整理，你再说一次", j->conn, SBGenNow());
+        } else {
+            SBRequest(t, j->conn);
+        }
     }
     if (j->conn) SBMsgC(j->conn, "release");
     free(j->text);
@@ -981,6 +1007,7 @@ static void *sbUiThread(void *p) {
                  "继续：还需要操作就再只输出一行 ui 动作JSON；已经完成就直接用一句话（不超过60字）回复用户，不要再输出JSON。",
                  j->depth, out, q, ctx);
     }
+    sbUtf8Trim(fb);   // 1.8.63：别让截断留下半个汉字
 
     SBFbJob *f = calloc(1, sizeof(SBFbJob));
     if (!f) {
