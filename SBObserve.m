@@ -178,6 +178,15 @@ static void sbObsTimeout(id self, SEL _cmd, id reason) {
 }
 
 static void sbObsDisappear(id self, SEL _cmd, BOOL animated) {
+    // 1.8.64：keep_siri 真正接上。任务还在跑（等模型 / 动屏幕 / 交答案）时，
+    // Siri 自己收面板会让回灌答案无处上屏，直接按住不让收；任务结束就正常放行，
+    // 这样面板只在一次完整任务里留着，收尾后用户照常能关。
+    int st = SBTaskStateNow();
+    if (SBNetKeepSiri() && st == 1 && SBAIPending()) {
+        SBLogSync("OBS disappear suppressed keep=1 pend=%d state=%d", SBAIPending() ? 1 : 0, st);
+        g_siriVis = 1;
+        return;
+    }
     SBLogSync("OBS viewWillDisappear %d pend=%d", (int)animated, SBAIPending() ? 1 : 0);
     g_siriVis = 0;
     SBTurnOnScreen(NO);   // 1.6.19 窗口已收，不再接受“停”式打断
