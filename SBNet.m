@@ -28,12 +28,16 @@ static int g_firstByteLogged = 0;
 // 格式每行 key=value：model / url / key / max_tokens
 // 1.6.25：路径从 Documents 挪到 Library —— SpringBoard 里 Documents 打不开（CONF none errno=2）。
 #define SB_CONF_PATH SB_HOME_DIR "/sb.conf"
+// 1.8.57：插件跑在 RootHide 视图内，看到的 /var/mobile 与 root 视角不是同一份；
+// 两个位置都试，谁先读到算谁，避免 sb.conf 换个位置就静默回落默认模型。
+#define SB_CONF_ROOTFS "/rootfs/private/var/mobile/Library/SiriBridge/sb.conf"
 #define SB_CONF_OLD  "/var/mobile/Documents/aiassist/sb.conf"
 
 static char g_cUrl[256]   = SB_URL;
 static char g_cModel[64]  = SB_MODEL;
 static char g_cKey[256]   = SB_KEY;
 static long long g_cMaxTok = SB_MAXTOK;
+static int g_cKeepSiri = 1;      // 1.8.48：回答完不自动收起 Siri，等用户自己关（sb.conf: keep_siri=0 关掉）
 static time_t g_confAt = 0;
 
 static void sbLoadConf(void) {
@@ -42,8 +46,13 @@ static void sbLoadConf(void) {
     if (g_confAt && now - g_confAt < 10) return;
     g_confAt = now;
     mkdir(SB_HOME_DIR, 0777);
-    FILE *f = fopen(SB_CONF_PATH, "r");
-    if (!f) f = fopen(SB_CONF_OLD, "r");   // 兼容旧的 Documents 路径
+    const char *paths[3] = { SB_CONF_PATH, SB_CONF_ROOTFS, SB_CONF_OLD };
+    FILE *f = NULL;
+    const char *used = NULL;
+    for (int i = 0; i < 3 && !f; i++) {
+        f = fopen(paths[i], "r");
+        if (f) used = paths[i];
+    }
     if (!f) { SBLogSync("CONF none errno=%d (defaults)", errno); return; }
     char line[300];
     int n = 0;
@@ -61,9 +70,11 @@ static void sbLoadConf(void) {
         else if (!strcmp(k, "url")) { strncpy(g_cUrl, v, sizeof(g_cUrl)-1); n++; }
         else if (!strcmp(k, "key")) { strncpy(g_cKey, v, sizeof(g_cKey)-1); n++; }
         else if (!strcmp(k, "max_tokens")) { g_cMaxTok = atoll(v); n++; }
+        else if (!strcmp(k, "keep_siri")) { g_cKeepSiri = atoi(v); n++; }
     }
     fclose(f);
-    SBLogSync("CONF load n=%d model=%s tok=%lld", n, g_cModel, g_cMaxTok);
+    SBLogSync("CONF load n=%d from=%s model=%s tok=%lld keep=%d",
+              n, used ? used : "-", g_cModel, g_cMaxTok, g_cKeepSiri);
 }
 
 static int g_stream;   // 1.6.10 流式开关（正式定义在下面的缓冲区块）
@@ -196,10 +207,10 @@ static id g_sharedDelegate = NULL;
 static int g_retryDepth = 0;        // 1.6.23：静默重试只做一次
 
 // 1.6.10 流式：SSE 增量解析，首句一到就先交给 TTS 说话，不等整段答案。
-static char g_raw[8192];      // 原始响应体（按行扫 data:）
+static char g_raw[16384];     // 原始响应体（按行扫 data:）
 static size_t g_rawLen = 0;
 static size_t g_scanOff = 0;  // 已扫到的行末
-static char g_acc[8192];      // 拼出来的答案文本
+static char g_acc[16384];     // 拼出来的答案文本
 static size_t g_accLen = 0;
 static int g_spoke = 0;       // 首句是否已经交出去了
 static size_t g_spokeLen = 0; // 已经“说过”的字节数，收尾时只念剩下的
@@ -292,6 +303,19 @@ static void sbSseScan(void) {
     }
 }
 
+// 1.8.57：收尾补扫。SSE 最后一段经常没有换行（服务端直接断流），
+// 原来的 sbSseScan 只处理完整行，这一小段就被整段丢掉 —— 表现是"明明有回答却少最后一句"。
+static void sbSseScanFinal(void) {
+    if (g_scanOff >= g_rawLen) return;
+    size_t off = g_scanOff, ln = g_rawLen - off;
+    g_scanOff = g_rawLen;
+    // 去掉末尾可能带的 \r
+    while (ln && (g_raw[off + ln - 1] == '\r' || g_raw[off + ln - 1] == '\n')) ln--;
+    if (ln < 6 || strncmp(g_raw + off, "data:", 5) != 0) return;
+    SBLogSync("NET final line len=%lu", (unsigned long)ln);
+    sbSseOne(g_raw + off + 5, ln - 5);
+}
+
 static void sbStreamFeed(id data) {
     if (!data) return;
     if (!g_firstByteLogged) { g_firstByteLogged = 1; SBLogSync("NET b1 +%llums", SBNetElapsedMs()); }
@@ -316,9 +340,13 @@ static void sbNetFinish(id task) {
     SBNetJob *job = g_job;
     g_job = NULL;
     if (g_task) { SBMsgC(g_task, "release"); g_task = NULL; }
+    if (g_stream) sbSseScanFinal();
     unsigned long bytes = g_data ? ((unsigned long (*)(id, SEL))objc_msgSend)(
         g_data, sel_registerName("length")) : 0;
-    SBLog("NET done bytes=%lu job=%d", bytes, job ? 1 : 0);
+    // 1.8.57：流式路径不往 g_data 累积，bytes 恒为 0，原来的 "bytes=0" 会误导成"模型没返回"。
+    // 改成 raw/acc 一起打，raw 是收到的原始字节数，acc 是解析出的答案长度。
+    SBLog("NET done raw=%lu acc=%lu job=%d",
+          (unsigned long)(g_stream ? g_rawLen : bytes), (unsigned long)g_accLen, job ? 1 : 0);
     if (!job) {
         if (g_data) { SBMsgC(g_data, "release"); g_data = NULL; }
         return;   // 迟到的回调（等待方已超时）
@@ -332,7 +360,7 @@ static void sbNetFinish(id task) {
         SBLog("NET acc len=%lu", (unsigned long)g_accLen);
     }
     if (!ans && bytes) ans = sbParseAnswer(g_data, &err);   // 服务端没走 SSE 时退回整包解析
-    if (!ans && !err) err = bytes ? SBStr("empty content") : SBStr("no data");
+    if (!ans && !err) err = (bytes || g_rawLen) ? SBStr("empty content") : SBStr("no data");
     g_stream = 0;
 
     // 1.6.23 静默重试：一个字都没收到就再试一次（服务端偶发卡顿，实测首字节会跳到 5 秒以上）。
