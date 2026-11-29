@@ -247,13 +247,12 @@ id SBShortcutNamesCSV(void) {
     return SBStr(buf);
 }
 
-// 语音里命中快捷指令名 → 直接执行（不经 AI）。命中返回 YES。
-BOOL SBShortcutTry(id text, id conn) {
-    if (!text || !conn) return NO;
-    const char *s = (const char *)SBMsgC(text, "UTF8String");
-    if (!s || !*s) return NO;
+// 1.8.59：只判定不执行。统一路由要先问「这句是不是快捷指令」，再决定谁来答。
+// 命中返回名字（缓存在表里，勿释放），没有返回 NULL。
+const char *SBShortcutMatchName(const char *s) {
+    if (!s || !*s) return NULL;
     s = SBStripWake(s);
-    if (!*s) return NO;
+    if (!*s) return NULL;
 
     SBShortcutLoad();
 
@@ -276,12 +275,23 @@ BOOL SBShortcutTry(id text, id conn) {
     }
     if (!name) {
         if (explicitSc) SBLog("SC hit keyword noname");
-        return NO;
+        return NULL;
     }
     if (!explicitSc && !hasPrefix) {
         // 没有明确触发词的普通句子（比如问「微信怎么换头像」里恰好含名字）不抢
-        return NO;
+        return NULL;
     }
+    return name;
+}
+
+// 语音里命中快捷指令名 → 直接执行（不经 AI）。命中返回 YES。
+BOOL SBShortcutTry(id text, id conn) {
+    if (!text || !conn) return NO;
+    const char *s = (const char *)SBMsgC(text, "UTF8String");
+    if (!s || !*s) return NO;
+
+    const char *name = SBShortcutMatchName(s);
+    if (!name) return NO;
 
     SBLogSync("SC hit %s", name);
     return SBShortcutRunNamed(name, conn);
