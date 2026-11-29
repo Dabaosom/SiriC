@@ -191,15 +191,56 @@ static id sbStageAppObj(const char *bid) {
 // 1.8.52 实测：窗口建出来了（ctor 命中、setOpen=1、container=1），但 containerView=(nil)、
 // 因此看不见；微信反而被构造器一路拉起来了。这一步只做只读探针 + 若找到 UIView 就挂上去。
 static const char *g_sbMgrProbe[] = {
-    "DS_IIlIllIIlIlllIIlllIIIIIIllIllI",   // 带 setter，最像属性
-    "DS_IlIIllllIIlIIlIlIllIIIIllIlIll",   // 带 setter
-    "DS_IIIIIIllIIllIlIlIlIlIlIllllllI",
-    "DS_llllIIlIIIlIllIlIIIIIlIIlIIlII",
-    "DS_lIIlIIIllIIlIIIIIIIlIIIlIlIlIl",
-    "DS_IllIIIIIIlIIlIIlIlllIIIIIIlIII",
-    "DS_IIIlIlIlIIlllIIlIIIlIIIlIIllII",
-    "DS_lIlllIlIIllIlIlIIllIlIIllIlllI",
+    "DS_IIlIllIIlIlllIIlllIIIIIIllIllI",   // 已验证：返回 NSArray（舞台里的 App 列表）
+    "DS_IlIIllllIIlIIlIlIllIIIIllIlIll",   // 已验证：nil
+    "DS_IIIIIIllIIllIlIlIlIlIlIllllllI",   // 已验证：对象
+    "DS_llllIIlIIIlIllIlIIIIIlIIlIIlII",   // 已验证：字典
+    "DS_lIIlIIIllIIlIIIIIIIlIIIlIlIlIl",   // 已验证：对象
+    "DS_IIIlIlIlIIlllIIlIIIlIIIlIIllII",   // 已验证：数组
+    "DS_lIlllIlIIllIlIlIIllIlIIllIlllI",   // 已验证：数组
+    // 注意：DS_IllIIIIIIlIIlIIlIlllIIIIIIlIII 在 1.8.54 实测把 SpringBoard 打死，已剔除，勿加回
 };
+
+// 「舞台里的 App 列表」条数（只读；这个 getter 已验证安全）
+static int sbStageCountApps(id mgr) {
+    if (!mgr) return -1;
+    SEL s = sel_registerName("DS_IIlIllIIlIlllIIlllIIIIIIllIllI");
+    if (!class_getInstanceMethod(object_getClass(mgr), s)) return -1;
+    id arr = nil;
+    @try { arr = ((id (*)(id, SEL))objc_msgSend)(mgr, s); } @catch (NSException *e) { return -1; }
+    if (!arr) return -1;
+    if (!class_getInstanceMethod(object_getClass(arr), sel_registerName("count"))) return -1;
+    return (int)((unsigned long (*)(id, SEL))objc_msgSend)(arr, sel_registerName("count"));
+}
+
+// 管理器上两个「void + 一个对象参数」的方法，最可能是「加入/移出舞台」
+static const char *g_sbMgrAddSel[] = {
+    "DS_llllIIlIIllIlllIIlIIlIlIIlIllI:",
+    "DS_lIlIlllIlllIllIIlIlIlIIIIllllI:",
+};
+
+// 依次试；只要列表条数增加就算成功。返回 1=成功 0=都没变化 -1=不可用
+static int sbStageAddViaManager(id mgr, const char *bundle) {
+    if (!mgr || !bundle || !bundle[0]) return -1;
+    int before = sbStageCountApps(mgr);
+    SBLogSync("STAGE add before count=%d", before);
+    for (unsigned i = 0; i < sizeof(g_sbMgrAddSel) / sizeof(g_sbMgrAddSel[0]); i++) {
+        SEL s = sel_registerName(g_sbMgrAddSel[i]);
+        if (!class_getInstanceMethod(object_getClass(mgr), s)) {
+            SBLogSync("STAGE add %s missing", g_sbMgrAddSel[i]);
+            continue;
+        }
+        @try {
+            ((void (*)(id, SEL, id))objc_msgSend)(mgr, s, SBStr(bundle));
+            SBLogSync("STAGE add %s called -> count=%d", g_sbMgrAddSel[i], sbStageCountApps(mgr));
+        } @catch (NSException *e) {
+            SBLogSync("STAGE add %s threw %s", g_sbMgrAddSel[i], sbStageErrText(e));
+        }
+        int now = sbStageCountApps(mgr);
+        if (before >= 0 && now > before) return 1;
+    }
+    return 0;
+}
 
 static id sbStageProbeManager(id mgr) {
     if (!mgr) return nil;
@@ -314,6 +355,14 @@ typedef struct SBStageJob {
 // 必须在主线程跑：建窗口 + 打开
 static void sbStageJobMain(SBStageJob *job) {
     int why = 0;
+
+    // 1.8.55 首选：直接走管理器的「加进舞台」方法，让系统自己建/挂窗口。
+    // 1.8.54 实测手动造窗口虽然成功，但 containerView 永远 nil、scene 永远 nil，看不见。
+    if (sbStageAddViaManager(job->mgr, job->bundle) == 1) {
+        job->used = 3;
+        job->rc = 0;
+        return;
+    }
 
     // 首选：窗口类自己的 initWithFrame:…:（参数顺序 CGRect, @），不走管理器工厂
     if (job->winCls && job->ctor) {
