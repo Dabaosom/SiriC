@@ -79,6 +79,28 @@ static int exJsonNum(const char *json, const char *key, double *out) {
     return 1;
 }
 
+// 1.8.63：把结尾不完整/非法的 UTF-8 字节砍掉。
+// 起因：apps 清单被 1500 字节截断，末尾留下半个汉字；回灌时 SBStr 返回 nil，
+// 整轮反馈被静默丢掉 —— 用户看到的就是"执行了但 Siri 不再出现、没有回答"。
+static void exUtf8Trim(char *s) {
+    if (!s) return;
+    size_t n = strlen(s), i = 0;
+    while (i < n) {
+        unsigned char c = (unsigned char)s[i];
+        int len = 0;
+        if (c < 0x80) len = 1;
+        else if ((c & 0xE0) == 0xC0) len = 2;
+        else if ((c & 0xF0) == 0xE0) len = 3;
+        else if ((c & 0xF8) == 0xF0) len = 4;
+        else { s[i] = 0; return; }
+        if (i + (size_t)len > n) { s[i] = 0; return; }
+        for (int k = 1; k < len; k++) {
+            if (((unsigned char)s[i + (size_t)k] & 0xC0) != 0x80) { s[i] = 0; return; }
+        }
+        i += (size_t)len;
+    }
+}
+
 static void exSet(char *out, int sz, const char *s) {
     if (!out || sz <= 0) return;
     snprintf(out, (size_t)sz, "%s", s ? s : "");
@@ -92,6 +114,7 @@ static void exFlatten(const char *in, char *out, int sz, int cap) {
         out[n++] = *p;
     }
     out[n] = 0;
+    exUtf8Trim(out);
 }
 
 // ---------------- 结果文件解析 ----------------
@@ -726,7 +749,28 @@ static int exRunApps(char *out, int sz) {
         exSet(out, sz, "{\"ok\":0,\"err\":\"no-apps-file\"}");
         return 0;
     }
-    exFlatten(raw, out, sz, 900);
+    // 1.8.63：原来把 265 个 App 整坨压给模型，既超长又截断半个汉字。
+    // 现在只给总数 + 前 12 个名字，模型要哪个自己点，不够可以再问。
+    double totalN = 0;
+    int total = exJsonNum(raw, "count", &totalN) ? (int)totalN : 0;
+    char list[600];
+    int in = 0, shown = 0;
+    list[0] = 0;
+    const char *p = raw;
+    while ((p = strstr(p, "\"name\":\"")) && shown < 12) {
+        p += 8;
+        char nm[80];
+        int n = 0;
+        while (*p && *p != '"' && n < 79) {
+            if (*p == '\\' && p[1]) p++;
+            nm[n++] = *p++;
+        }
+        nm[n] = 0;
+        if (!n) continue;
+        in += snprintf(list + in, sizeof list - (size_t)in, "%s\"%s\"", shown ? "," : "", nm);
+        shown++;
+    }
+    snprintf(out, (size_t)sz, "{\"ok\":1,\"count\":%d,\"shown\":%d,\"apps\":[%s]}", total, shown, list);
     return 0;
 }
 
