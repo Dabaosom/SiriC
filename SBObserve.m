@@ -204,9 +204,11 @@ static id g_presentVC = nil;
 static IMP g_obsPvcDidLoad = NULL;
 static IMP g_obsPvcPresent = NULL;
 static IMP g_obsPvcState = NULL;
+static volatile long g_pvcStateNow = -1;   // 1.8.75：最近一次 setPresentationState: 的状态值，仅观测
 
 static void sbObsPvcState(id self, SEL _cmd, long state) {
     g_presentVC = self;
+    g_pvcStateNow = state;
     SBLogSync("OBS pvc state=%ld", state);
     if (g_obsPvcState) ((void (*)(id, SEL, long))g_obsPvcState)(self, _cmd, state);
 }
@@ -225,6 +227,10 @@ static void sbObsPvcPresent(id self, SEL _cmd, id opts, id req) {
 }
 
 int SBSiriPVCReady(void) { return g_presentVC ? 1 : 0; }
+
+// 1.8.75：只读。返回最近一次 setPresentationState: 的值（-1 表示还没被调过）。
+// 用途：区分"面板真的走了"和"面板在退场中或只是窗口没消失"，只打日志，不参与判断。
+long SBSiriPVCStateNow(void) { return g_pvcStateNow; }
 
 static void sbObsDisappear(id self, SEL _cmd, BOOL animated) {
     SBLogSync("OBS viewWillDisappear %d pend=%d", (int)animated, SBAIPending() ? 1 : 0);
