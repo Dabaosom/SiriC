@@ -1234,19 +1234,26 @@ static void SBOnText(id text, id conn) {
     if (!t || !*t) return;
     // 1.6.19：念读/等答案途中来一句“停”，直接结束本轮（放行回执 → 关窗 → 停念）
     if (SBInterruptTry(t)) return;
-    // 1.6.98：跨进程探针随 App 控制模块一起摘除（这版不再有任何 App 内操作能力）
-    if (SBShortcutTry(text, conn)) return;
-    // 1.6.98：一次请求只允许一个回答者，并且把"谁答、凭什么"留一行 IRX，出问题能直接复盘。
-    // 原来两条判定各走各的、交出去失败还会回落到 AI，用户就会听到两次回答，或者干脆没反应。
-    if (SBRouteNativeQuery(text)) {
-        SBLogSync("IRX <%s> -> native(query:%s)", t, SBLastRouteWhy());
-        return;
+    // 1.8.59：统一路由——只问一处，拿到「谁答 + 凭什么」，日志带请求序号。
+    // 原来三段 if 各自打 IRX，快捷指令那条甚至先执行再判，出问题没法复盘顺序。
+    {
+        char why[96], scName[128];
+        unsigned long rid = SBRouteNextSeq();
+        int route = SBRoutePlan(text, why, (int)sizeof why, scName, (int)sizeof scName);
+        if (route == SB_ROUTE_SHORTCUT) {
+            SBLogSync("RT #%lu <%s> -> shortcut(%s)", rid, t, scName);
+            if (SBShortcutRunNamed(scName, conn)) return;
+            SBLogSync("RT #%lu shortcut fail -> ai", rid);
+        } else if (route == SB_ROUTE_NATIVE_QUERY) {
+            SBLogSync("RT #%lu <%s> -> native(%s)", rid, t, why);
+            return;
+        } else if (route == SB_ROUTE_NATIVE) {
+            SBLogSync("RT #%lu <%s> -> native(%s)", rid, t, why);
+            return;
+        } else {
+            SBLogSync("RT #%lu <%s> -> ai", rid, t);
+        }
     }
-    if (SBRouteNative(text)) {
-        SBLogSync("IRX <%s> -> native(%s)", t, SBLastRouteWhy());
-        return;
-    }
-    SBLogSync("IRX <%s> -> ai", t);
 #if SB_STAGE >= 3
     // 1.6.24：剪贴板类问题在这里就地取内容，一次请求搞定（读不到就按普通问题走）
     if (sbClipWanted(t)) {
