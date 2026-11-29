@@ -186,6 +186,54 @@ static id sbStageAppObj(const char *bid) {
     return nil;
 }
 
+// 管理器上那些返回对象的方法里，可能有「舞台容器视图」。
+// 1.8.52 实测：窗口建出来了（ctor 命中、setOpen=1、container=1），但 containerView=(nil)、
+// 因此看不见；微信反而被构造器一路拉起来了。这一步只做只读探针 + 若找到 UIView 就挂上去。
+static const char *g_sbMgrProbe[] = {
+    "DS_IIlIllIIlIlllIIlllIIIIIIllIllI",   // 带 setter，最像属性
+    "DS_IlIIllllIIlIIlIlIllIIIIllIlIll",   // 带 setter
+    "DS_IIIIIIllIIllIlIlIlIlIlIllllllI",
+    "DS_llllIIlIIIlIllIlIIIIIlIIlIIlII",
+    "DS_lIIlIIIllIIlIIIIIIIlIIIlIlIlIl",
+    "DS_IllIIIIIIlIIlIIlIlllIIIIIIlIII",
+    "DS_IIIlIlIlIIlllIIlIIIlIIIlIIllII",
+    "DS_lIlllIlIIllIlIlIIllIlIIllIlllI",
+};
+
+static id sbStageProbeManager(id mgr) {
+    if (!mgr) return nil;
+    Class cls = object_getClass(mgr);
+    id best = nil;
+    for (unsigned i = 0; i < sizeof(g_sbMgrProbe) / sizeof(g_sbMgrProbe[0]); i++) {
+        SEL s = sel_registerName(g_sbMgrProbe[i]);
+        if (!class_getInstanceMethod(cls, s)) continue;
+        id v = nil;
+        @try {
+            v = ((id (*)(id, SEL))objc_msgSend)(mgr, s);
+        } @catch (NSException *e) {
+            SBLogSync("STAGE probe %s threw %s", g_sbMgrProbe[i], sbStageErrText(e));
+            continue;
+        }
+        SBLogSync("STAGE probe %s -> %s", g_sbMgrProbe[i], v ? class_getName(object_getClass(v)) : "(nil)");
+        if (!best && v) {
+            const char *cn = class_getName(object_getClass(v));
+            if (cn && strstr(cn, "View")) best = v;
+        }
+    }
+    return best;
+}
+
+// 对象是不是 UIView（按类名向上找，避免直接引 UIKit 常量）
+static int sbStageIsView(id obj) {
+    if (!obj) return 0;
+    Class c = object_getClass(obj);
+    for (int d = 0; c && d < 8; d++) {
+        if (strcmp(class_getName(c), "UIView") == 0) return 1;
+        c = class_getSuperclass(c);
+    }
+    return 0;
+}
+
 static CGRect sbStageScreenRect(void) {
     Class u = objc_getClass("UIScreen");
     SEL mainS = sel_registerName("mainScreen");
@@ -316,6 +364,33 @@ static void sbStageJobMain(SBStageJob *job) {
         if (class_getInstanceMethod(object_getClass(win), sApp)) {
             id ap = ((id (*)(id, SEL))objc_msgSend)(win, sApp);
             SBLogSync("STAGE main application=%s", ap ? class_getName(object_getClass(ap)) : "(nil)");
+        }
+    }
+
+    // 1.8.53：探管理器里的容器视图，若有就挂成窗口的 containerView，并加为子视图
+    if (job->hasCont) {
+        id cont = sbStageProbeManager(job->mgr);
+        SBLogSync("STAGE main container candidate=%s view=%d",
+                  cont ? class_getName(object_getClass(cont)) : "(nil)", sbStageIsView(cont));
+        if (cont && sbStageIsView(cont)) {
+            SEL sSet = sel_registerName("setContainerView:");
+            SEL sAdd = sel_registerName("addSubview:");
+            if (class_getInstanceMethod(object_getClass(win), sSet)) {
+                @try {
+                    ((void (*)(id, SEL, id))objc_msgSend)(win, sSet, cont);
+                    SBLogSync("STAGE main setContainerView ok");
+                } @catch (NSException *e) {
+                    SBLogSync("STAGE main setContainerView threw %s", sbStageErrText(e));
+                }
+            }
+            if (sbStageIsView(win) && class_getInstanceMethod(object_getClass(cont), sAdd)) {
+                @try {
+                    ((void (*)(id, SEL, id))objc_msgSend)(cont, sAdd, win);
+                    SBLogSync("STAGE main addSubview ok");
+                } @catch (NSException *e) {
+                    SBLogSync("STAGE main addSubview threw %s", sbStageErrText(e));
+                }
+            }
         }
     }
 
