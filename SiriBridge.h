@@ -43,6 +43,13 @@ BOOL SBInstallRecognitionHook(Class connectionClass, Class delegateClass);
 BOOL SBRouteNative(id text);
 BOOL SBRouteNativeQuery(id text);
 const char *SBLastRouteWhy(void);
+// 1.8.59：统一路由（只判定）。返回 1=快捷指令 2=原生查询 3=原生操作 0=AI
+#define SB_ROUTE_AI           0
+#define SB_ROUTE_SHORTCUT     1
+#define SB_ROUTE_NATIVE_QUERY 2
+#define SB_ROUTE_NATIVE       3
+int SBRoutePlan(id text, char *why, int whySz, char *scName, int scSz);
+unsigned long SBRouteNextSeq(void);
 BOOL SBInterruptTry(const char *s);
 void SBTurnOnScreen(BOOL v);
 const char *SBStripWake(const char *s);
@@ -122,6 +129,8 @@ id SBShortcutNamesCSV(void);
 BOOL SBShortcutRunNamed(const char *name, id conn);
 BOOL SBShortcutExists(const char *name);
 BOOL SBShortcutTry(id text, id conn);
+// 1.8.59：只判定不执行，给统一路由用
+const char *SBShortcutMatchName(const char *s);
 
 // ===== 1.7.0 系统级触摸（SpringBoard 内 IOHID 注入，对齐 ZXTouch 参数） =====
 // senderID 由真实触摸事件学出，首次开机后需用户碰一下屏幕；未就绪时发包会直接跳过。
