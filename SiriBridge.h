@@ -103,6 +103,8 @@ void SBFlushHeldReply(void);
 void SBCoolStart(double secs);
 BOOL SBCooling(void);
 void SBNetCancel(void);
+int SBNetKeepSiri(void);          // 1.8.64：keep_siri 开关（sb.conf）
+int SBTaskStateNow(void);         // 1.8.64：当前任务状态（0=空闲）
 // 1.6.26：跨进程探针 —— 向 App 侧端口发一次 ping，结果走日志
 void SBAppPingAsync(const char *why);
 void SBAppIPCBoot(void);
