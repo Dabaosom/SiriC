@@ -422,6 +422,27 @@ void SBTurnOnScreen(BOOL v) { g_onScreen = v; }
 BOOL SBAIPending(void) { return g_busy; }
 void SBAISetPending(BOOL v) { g_busy = v; g_pendAt = v ? time(NULL) : 0; }
 static int g_gen = 0;
+
+// 1.8.60：轮次号对外只读，异步动作（快捷指令、开 App、开链接）要带着自己那一轮的号回来，
+// 回来时如果用户已经说了下一句，就丢掉，别再往新窗口里塞上一轮的话。
+int SBGenNow(void) { return g_gen; }
+
+// 新一句用户话进来时先弃掉上一轮：作废在途答案、取消网络、放行回执、清 busy。
+// 用户接着说「今天几号」这类原生问题时，上一轮 AI 的答案不能再补进来。
+void SBAbandonTurn(const char *why) {
+    if (g_busy || g_reqBusy) {
+        SBLogSync("TURN abandon (%s) busy=%d req=%d", why ? why : "-", g_busy ? 1 : 0, g_reqBusy ? 1 : 0);
+        SBNetCancel();
+        SBFlushHeldReply();
+        g_busy = NO;
+        g_reqBusy = NO;
+        g_onScreen = NO;
+        SBAISetPending(NO);
+    } else {
+        SBLogSync("TURN new (%s)", why ? why : "-");
+    }
+    g_gen++;
+}
 static int g_probed = 0;
 
 typedef struct { id conn; int gen; id answer; id err; id prompt; } SBJob;
@@ -678,10 +699,18 @@ static const char *sbJsonStr(const char *json, const char *key, int keylen, char
 }
 
 // 1.6.7：动作类回答统一用一句自造文本收尾（不念模型给的 JSON）。
-typedef struct { id conn; char *text; } SBSayJob;
+typedef struct { id conn; char *text; int gen; } SBSayJob;
 
 static void sbSayRun(void *p) {
     SBSayJob *j = (SBSayJob *)p;
+    // 1.8.60：这条话属于哪一轮，回来时对一下轮次号；用户已经说下一句就丢掉
+    if (j->gen != g_gen) {
+        SBLogSync("SAY stale drop gen=%d now=%d text=%s", j->gen, g_gen, j->text);
+        SBMsgC(j->conn, "release");
+        free(j->text);
+        free(j);
+        return;
+    }
     SBLogSync("SAY %s", j->text);
     id t = SBStr(j->text);
     if (t) {
@@ -734,18 +763,21 @@ void SBNetPartial(const char *text, void *ctx) {
     dispatch_async_f(dispatch_get_main_queue(), j, sbPartRun);
 }
 
-void SBSayAsync(const char *text, id conn) {
+void SBSayAsyncGen(const char *text, id conn, int gen) {
     if (!text || !*text || !conn) return;
     SBSayJob *j = calloc(1, sizeof(SBSayJob));
     if (!j) return;
     j->conn = SBMsgC(conn, "retain");
     j->text = strdup(text);
+    j->gen = gen;
     dispatch_async_f(dispatch_get_main_queue(), j, sbSayRun);
 }
 
+void SBSayAsync(const char *text, id conn) { SBSayAsyncGen(text, conn, g_gen); }
+
 // 1.6.8：打开 App / 打开链接一律丢到后台线程做。
 // 实测在主线程调 openURL 时带了中文未编码地址，直接把 SpringBoard 卡死（日志停在 URL open 之前）。
-typedef struct { id conn; char *arg; int isUrl; } SBActJob;
+typedef struct { id conn; char *arg; int isUrl; int gen; } SBActJob;
 
 static void *sbActThread(void *p) {
     SBActJob *j = (SBActJob *)p;
@@ -754,7 +786,7 @@ static void *sbActThread(void *p) {
     if (msg) {
         if (j->isUrl) snprintf(msg, 256, ok ? "已经打开了" : "这个链接打不开");
         else snprintf(msg, 256, ok ? "已打开%s" : "没找到%s这个 App", j->arg);
-        SBSayAsync(msg, j->conn);
+        SBSayAsyncGen(msg, j->conn, j->gen);
         free(msg);
     }
     SBMsgC(j->conn, "release");
@@ -769,6 +801,7 @@ static int sbActDispatch(const char *arg, int isUrl, id conn) {
     j->conn = SBMsgC(conn, "retain");
     j->arg = strdup(arg);
     j->isUrl = isUrl;
+    j->gen = g_gen;
     pthread_t th;
     if (pthread_create(&th, NULL, sbActThread, j) != 0) {
         SBMsgC(j->conn, "release");
@@ -1234,6 +1267,9 @@ static void SBOnText(id text, id conn) {
     if (!t || !*t) return;
     // 1.6.19：念读/等答案途中来一句“停”，直接结束本轮（放行回执 → 关窗 → 停念）
     if (SBInterruptTry(t)) return;
+    // 1.8.60：每句新话先弃掉上一轮（作废在途答案 / 取消网络 / 放行回执 / 清 busy），
+    // 否则上一轮的异步结果（快捷指令超时提示、旧 AI 答案）会塞进这一轮的窗口。
+    SBAbandonTurn("new text");
     // 1.8.59：统一路由——只问一处，拿到「谁答 + 凭什么」，日志带请求序号。
     // 原来三段 if 各自打 IRX，快捷指令那条甚至先执行再判，出问题没法复盘顺序。
     {
