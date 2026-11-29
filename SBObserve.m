@@ -203,6 +203,13 @@ static void sbObsDidAppear(id self, SEL _cmd, BOOL animated) {
 static id g_presentVC = nil;
 static IMP g_obsPvcDidLoad = NULL;
 static IMP g_obsPvcPresent = NULL;
+static IMP g_obsPvcState = NULL;
+
+static void sbObsPvcState(id self, SEL _cmd, long state) {
+    g_presentVC = self;
+    SBLogSync("OBS pvc state=%ld", state);
+    if (g_obsPvcState) ((void (*)(id, SEL, long))g_obsPvcState)(self, _cmd, state);
+}
 
 static void sbObsPvcDidLoad(id self, SEL _cmd) {
     g_presentVC = self;
@@ -254,11 +261,13 @@ void SBObserveInstall(void) {
     sbObsHook(ui, "viewDidDisappear:", (IMP)sbObsDidDisappear, &g_obsDidDisappear, "diddisappear");
     sbObsHook(ui, "viewWillAppear:", (IMP)sbObsWillAppear, &g_obsWillAppear, "willappear");
     sbObsHook(ui, "viewDidAppear:", (IMP)sbObsDidAppear, &g_obsDidAppear, "didappear");
-    // 1.8.72：抓 SiriPresentationViewController，给"动作后重新开面板"备料（只抓不调）
+    // 1.8.73：viewDidLoad 是 UIViewController 的继承方法，直接换 IMP 会把"所有" VC 的
+    // viewDidLoad 都劫持掉（1.8.72 日志里 SBHLibraryCategoryIconViewController 也在打），
+    // 撤掉，只留 SiriPresentationViewController 自己独有的两个入口。
     Class pvc = objc_getClass("SiriPresentationViewController");
-    sbObsHook(pvc, "viewDidLoad", (IMP)sbObsPvcDidLoad, &g_obsPvcDidLoad, "pvcDidLoad");
     sbObsHook(pvc, "presentationRequestedWithPresentationOptions:requestOptions:",
               (IMP)sbObsPvcPresent, &g_obsPvcPresent, "pvcPresent");
+    sbObsHook(pvc, "setPresentationState:", (IMP)sbObsPvcState, &g_obsPvcState, "pvcState");
 }
 
 // 1.8.69：动作期间隐藏 / 恢复 Siri 面板窗口（不动会话，只动窗口可见性）
