@@ -1602,11 +1602,11 @@ static void *sbProbeSiriClassesThread(void *arg) {
     };
     for (int i = 0; names[i]; i++) {
         Class c = objc_getClass(names[i]);
-        SBLogSync("PROBE class %s exists=%d", names[i], c ? 1 : 0);
+        SBLogCrit("PROBE class %s exists=%d", names[i], c ? 1 : 0);
         if (!c) continue;
         unsigned mc = 0;
         Method *ms = class_copyMethodList(c, &mc);
-        SBLogSync("PROBE class %s methods=%u", names[i], mc);
+        SBLogCrit("PROBE class %s methods=%u", names[i], mc);
         for (unsigned k = 0; k < mc && k < 400; k++) {
             const char *sn = sel_getName(method_getName(ms[k]));
             if (!sn) continue;
@@ -1614,12 +1614,12 @@ static void *sbProbeSiriClassesThread(void *arg) {
                 sbContainsCI(sn, "start") || sbContainsCI(sn, "show") || sbContainsCI(sn, "dismiss") ||
                 sbContainsCI(sn, "wake") || sbContainsCI(sn, "host") || sbContainsCI(sn, "window") ||
                 sbContainsCI(sn, "session") || sbContainsCI(sn, "mode") || sbContainsCI(sn, "request")) {
-                SBLogSync("PROBEM %s -%s", names[i], sn);
+                SBLogCrit("PROBEM %s -%s", names[i], sn);
             }
         }
         free(ms);
     }
-    SBLogSync("PROBE done");
+    SBLogCrit("PROBE done");
     unlink(SB_HOME_DIR "/dumpcls");
     return NULL;
 }
