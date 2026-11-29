@@ -1531,6 +1531,53 @@ void SBSignalGuard(void) {
     sigaction(SIGTRAP, &sa, NULL);
 }
 
+static int sbContainsCI(const char *s, const char *sub) {
+    if (!s || !sub || !*sub) return 0;
+    size_t n = strlen(sub);
+    for (; *s; s++) if (!strncasecmp(s, sub, n)) return 1;
+    return 0;
+}
+
+// 1.8.64：只做诊断。把 SpringBoard 里所有名字带 siri 的类、以及它们身上
+// 可能"呈现/开窗/激活/收起"的方法打进日志，用来找"动作跑完后重新把 Siri 面板拉起来"的入口。
+// 只在后台跑一次，不调用任何方法，纯枚举。
+static void *sbDumpSiriClassesThread(void *arg) {
+    (void)arg;
+    int n = objc_getClassList(NULL, 0);
+    if (n <= 0) return NULL;
+    Class *cls = (Class *)malloc(sizeof(Class) * (size_t)n);
+    if (!cls) return NULL;
+    n = objc_getClassList(cls, n);
+    int hits = 0;
+    for (int i = 0; i < n; i++) {
+        const char *nm = class_getName(cls[i]);
+        if (!nm) continue;
+        const char *p = nm;
+        int isSiri = 0;
+        for (; *p; p++) if (!strncasecmp(p, "siri", 4)) { isSiri = 1; break; }
+        if (!isSiri) continue;
+        hits++;
+        SBLogSync("CLS %s", nm);
+        unsigned mc = 0;
+        Method *ms = class_copyMethodList(cls[i], &mc);
+        unsigned shown = 0;
+        for (unsigned k = 0; k < mc && shown < 40; k++) {
+            const char *sn = sel_getName(method_getName(ms[k]));
+            if (!sn) continue;
+            if (sbContainsCI(sn, "present") || sbContainsCI(sn, "show") || sbContainsCI(sn, "activat") ||
+                sbContainsCI(sn, "dismiss") || sbContainsCI(sn, "startUI") || sbContainsCI(sn, "begin") ||
+                sbContainsCI(sn, "wake")) {
+                SBLogSync("CLSM %s -%s", nm, sn);
+                shown++;
+            }
+        }
+        free(ms);
+    }
+    free(cls);
+    SBLogSync("CLS dump done siri_classes=%d", hits);
+    return NULL;
+}
+
 __attribute__((constructor))
 static void SBBoot(void) {
     sbStageMarker(0x5B01);
@@ -1564,6 +1611,9 @@ static void SBBoot(void) {
 #endif
     // 1.6.98：App 控制模块整体摘除（跨进程通道 / 调试通道 / 触摸探针都不再启动）
     SBLog("BOOT done");
+    // 1.8.64：诊断——后台枚举 Siri 相关类与方法（不调用），用于找"重新开面板"入口
+    pthread_t clth;
+    if (pthread_create(&clth, NULL, sbDumpSiriClassesThread, NULL) == 0) pthread_detach(clth);
     // 1.6.3：启动期的 204 条方法表 dump 是纯调试，每次 SpringBoard 启动要占 1~2 分钟
     // 日志锁与写盘（对耗电、启动速度都无意义）。改为编译期开关，默认关闭。
 #if SB_SELFTEST
