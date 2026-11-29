@@ -40,7 +40,10 @@ static SEL sbStageWindowCtorSel(void) {
         const char *enc = method_getTypeEncoding(ms[i]);
         if (!nm || !enc) continue;
         if (enc[0] != '@') continue;
-        if (!strstr(enc, "{CGRect}16@")) continue;
+        // 真实编码形如 @56@0:8{CGRect={CGPoint=dd}{CGSize=dd}}16@48
+        // 判据：含 "{CGRect="，且矩形结束后紧跟 "}16@"（即 CGRect 在前、@ 在后）
+        if (!strstr(enc, "{CGRect=")) continue;
+        if (!strstr(enc, "}16@")) continue;
         int cols = 0;
         for (const char *p = nm; *p; p++) if (*p == ':') cols++;
         if (cols != 2) continue;
@@ -296,6 +299,25 @@ static void sbStageJobMain(SBStageJob *job) {
     job->hasCont = class_getInstanceMethod(object_getClass(win), sel_registerName("containerView")) != NULL;
     SBLogSync("STAGE main win=%s setOpen=%d setVisible=%d setHidden=%d container=%d",
               class_getName(object_getClass(win)), job->hasOpen, job->hasVis, job->hasHid, job->hasCont);
+
+    // 能力位之外，再看它内部到底有没有容器/场景/应用对象（缺哪个就打哪个）
+    {
+        SEL sCont = sel_registerName("containerView");
+        SEL sScene = sel_registerName("scene");
+        SEL sApp = sel_registerName("application");
+        if (job->hasCont && class_getInstanceMethod(object_getClass(win), sCont)) {
+            id cv = ((id (*)(id, SEL))objc_msgSend)(win, sCont);
+            SBLogSync("STAGE main containerView=%s", cv ? class_getName(object_getClass(cv)) : "(nil)");
+        }
+        if (class_getInstanceMethod(object_getClass(win), sScene)) {
+            id sc = ((id (*)(id, SEL))objc_msgSend)(win, sScene);
+            SBLogSync("STAGE main scene=%s", sc ? class_getName(object_getClass(sc)) : "(nil)");
+        }
+        if (class_getInstanceMethod(object_getClass(win), sApp)) {
+            id ap = ((id (*)(id, SEL))objc_msgSend)(win, sApp);
+            SBLogSync("STAGE main application=%s", ap ? class_getName(object_getClass(ap)) : "(nil)");
+        }
+    }
 
     if (!job->hasOpen) { job->rc = 5; return; }
     @try {
