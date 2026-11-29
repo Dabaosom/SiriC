@@ -937,9 +937,16 @@ static void *sbUiThread(void *p) {
     // 1.8.72：撤销"隐藏 SBAssistantWindow"那条路（会把 Siri 主线程卡死，SB 被 watchdog 杀）。
     // 回到 1.8.48 的原始做法：动作前等 Siri 面板自己收走（最多 2 秒）。
     if (SBSiriVisible()) {
-        SBLogSync("UI wait siri hide step=%d", j->depth);
+        long st0 = SBSiriPVCStateNow();
+        SBLogSync("UI wait siri hide step=%d vis=%d pvcstate=%ld keep=%d",
+                  j->depth, SBSiriVisible(), st0, SBNetKeepSiri());
         for (int i = 0; i < 20 && SBSiriVisible(); i++) usleep(100000);
-        SBLogSync("UI siri hidden=%d step=%d", SBSiriVisible() ? 0 : 1, j->depth);
+        SBLogSync("UI siri hidden=%d step=%d vis=%d pvcstate=%ld→%ld",
+                  SBSiriVisible() ? 0 : 1, j->depth, SBSiriVisible(),
+                  st0, SBSiriPVCStateNow());
+    } else {
+        SBLogSync("UI siri gone before act step=%d vis=0 pvcstate=%ld keep=%d",
+                  j->depth, SBSiriPVCStateNow(), SBNetKeepSiri());
     }
     SBUiExec(j->json, out, (int)sizeof out);
 
@@ -987,8 +994,9 @@ static void *sbUiThread(void *p) {
 
     // 1.8.74：面板已经收了就尝试重新拉起来，否则回灌的答案又没有地方上屏
     if (!SBSiriVisible()) {
+        long stb = SBSiriPVCStateNow();
         int ro = SBSiriReopenPanel();
-        SBLogSync("UI siri reopen=%d pvc=%d step=%d", ro, SBSiriPVCReady(), j->depth);
+        SBLogSync("UI siri reopen=%d pvc=%d pvcstate=%ld step=%d", ro, SBSiriPVCReady(), stb, j->depth);
         if (ro) usleep(600000);
     } else {
         SBLogSync("UI siri still visible step=%d", j->depth);
