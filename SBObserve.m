@@ -198,17 +198,28 @@ static void sbObsDidAppear(id self, SEL _cmd, BOOL animated) {
     if (g_obsDidAppear) ((void (*)(id, SEL, BOOL))g_obsDidAppear)(self, _cmd, animated);
 }
 
+// 1.8.72：撤掉隐藏窗口（会把 Siri 主线程卡死）。改成抓住 SiriPresentationViewController，
+// 为"动作跑完后重新把面板拉起来"做准备——先只做捕获与就绪日志，不调用呈现。
+static id g_presentVC = nil;
+static IMP g_obsPvcDidLoad = NULL;
+static IMP g_obsPvcPresent = NULL;
+
+static void sbObsPvcDidLoad(id self, SEL _cmd) {
+    g_presentVC = self;
+    SBLogSync("OBS pvc didLoad cls=%s", object_getClassName(self));
+    if (g_obsPvcDidLoad) ((void (*)(id, SEL))g_obsPvcDidLoad)(self, _cmd);
+}
+
+static void sbObsPvcPresent(id self, SEL _cmd, id opts, id req) {
+    g_presentVC = self;
+    SBLogSync("OBS pvc present opts=%d req=%d",
+              opts ? 1 : 0, req ? 1 : 0);
+    if (g_obsPvcPresent) ((void (*)(id, SEL, id, id))g_obsPvcPresent)(self, _cmd, opts, req);
+}
+
+int SBSiriPVCReady(void) { return g_presentVC ? 1 : 0; }
+
 static void sbObsDisappear(id self, SEL _cmd, BOOL animated) {
-    // 1.8.64：keep_siri 真正接上。任务还在跑（等模型 / 动屏幕 / 交答案）时，
-    // Siri 自己收面板会让回灌答案无处上屏，直接按住不让收；任务结束就正常放行。
-    // 1.8.69：面板不收了会挡住 App，所以动作期间由 SBCore 调 SBSiriPresentHide 把窗口隐藏。
-    int st = SBTaskStateNow();
-    if (SBNetKeepSiri() && (SBAIPending() || st != 0)) {
-        SBLogSync("OBS disappear suppressed keep=1 pend=%d state=%d", SBAIPending() ? 1 : 0, st);
-        g_siriVis = 1;
-        g_siriVC = self;
-        return;
-    }
     SBLogSync("OBS viewWillDisappear %d pend=%d", (int)animated, SBAIPending() ? 1 : 0);
     g_siriVis = 0;
     g_siriVC = nil;
@@ -243,42 +254,17 @@ void SBObserveInstall(void) {
     sbObsHook(ui, "viewDidDisappear:", (IMP)sbObsDidDisappear, &g_obsDidDisappear, "diddisappear");
     sbObsHook(ui, "viewWillAppear:", (IMP)sbObsWillAppear, &g_obsWillAppear, "willappear");
     sbObsHook(ui, "viewDidAppear:", (IMP)sbObsDidAppear, &g_obsDidAppear, "didappear");
+    // 1.8.72：抓 SiriPresentationViewController，给"动作后重新开面板"备料（只抓不调）
+    Class pvc = objc_getClass("SiriPresentationViewController");
+    sbObsHook(pvc, "viewDidLoad", (IMP)sbObsPvcDidLoad, &g_obsPvcDidLoad, "pvcDidLoad");
+    sbObsHook(pvc, "presentationRequestedWithPresentationOptions:requestOptions:",
+              (IMP)sbObsPvcPresent, &g_obsPvcPresent, "pvcPresent");
 }
 
 // 1.8.69：动作期间隐藏 / 恢复 Siri 面板窗口（不动会话，只动窗口可见性）
-// 1.8.71：UIKit 不能在后台线程碰。1.8.70 直接在工作线程里读 vc.view / setHidden:，
-// 结果 SpringBoard 被 SIGTRAP 打死（launchctl 显示 -5），日志只留到 TASK 开始那几行。
-// 这里统一切回主 run loop（SpringBoard 里 dispatch_async(main) 不执行，用 CFRunLoopPerformBlock）。
-static void sbMainPerform(void (^blk)(void)) {
-    CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, blk);
-    CFRunLoopWakeUp(CFRunLoopGetMain());
-}
-
-int SBSiriPresentHide(void) {
-    if (!g_siriVC) return 0;
-    id vc = g_siriVC;
-    sbMainPerform(^{
-        id view = SBMsgC(vc, "view");
-        id win = view ? SBMsgC(view, "window") : nil;
-        if (!win) return;
-        SBLogSync("OBS window hide cls=%s lvl=%.0f", object_getClassName(win),
-                  ((double (*)(id, SEL))objc_msgSend)(win, sel_registerName("windowLevel")));
-        ((void (*)(id, SEL, BOOL))objc_msgSend)(win, sel_registerName("setHidden:"), YES);
-    });
-    return 1;
-}
-
-int SBSiriPresentShow(void) {
-    if (!g_siriVC) return 0;
-    id vc = g_siriVC;
-    sbMainPerform(^{
-        id view = SBMsgC(vc, "view");
-        id win = view ? SBMsgC(view, "window") : nil;
-        if (!win) return;
-        ((void (*)(id, SEL, BOOL))objc_msgSend)(win, sel_registerName("setHidden:"), NO);
-    });
-    return 1;
-}
+// 1.8.72：1.8.69~1.8.71 的"隐藏 SBAssistantWindow"已验证会把 Siri 主线程卡死
+// （SpringBoard 先后被 SIGTRAP/-9 杀掉），整段撤掉。这里只保留状态查询，不碰任何视图。
+int SBSiriPresentVisibleState(void) { return g_siriVis; }
 
 // ---- 只读 selftest：把 AFConnection 的完整方法表摊开 ----
 //  不新增任何方法、不改 IMP、不碰 delegate。
