@@ -40,8 +40,9 @@ static long long g_cMaxTok = SB_MAXTOK;
 static int g_cKeepSiri = 1;      // 1.8.48：回答完不自动收起 Siri，等用户自己关（sb.conf: keep_siri=0 关掉）
 static time_t g_confAt = 0;
 
-static void sbLoadConf(void) {
-    // 每 10 秒才重读一次，避免每个请求都碰磁盘
+int SBNetKeepSiri(void) { return g_cKeepSiri; }
+
+static void sbLoadConf(void) {    // 每 10 秒才重读一次，避免每个请求都碰磁盘
     time_t now = time(NULL);
     if (g_confAt && now - g_confAt < 10) return;
     g_confAt = now;
