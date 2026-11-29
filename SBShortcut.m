@@ -146,10 +146,20 @@ static const char *sbScFindName(const char *s) {
     return best;
 }
 
-typedef struct { id conn; char *text; int wait; int base; int noWait; } SBScJob;
+typedef struct { id conn; char *text; int wait; int base; int noWait; int gen; } SBScJob;
 
 static void sbScFinish(void *p) {
     SBScJob *j = (SBScJob *)p;
+    // 1.8.60：上一轮的快捷指令跑完（尤其超时被杀）时，用户可能已经在问下一句了。
+    // 这时不能再把「已停掉」这类话塞进新窗口，直接丢弃并放掉 busy。
+    if (j->gen != SBGenNow()) {
+        SBLogSync("SC stale drop gen=%d now=%d", j->gen, SBGenNow());
+        SBAISetPending(NO);
+        SBMsgC(j->conn, "release");
+        free(j->text);
+        free(j);
+        return;
+    }
     // 原生那条回答还没到，就先别提交：等它被吞下来再上屏，避免先答后原生再补一句。
     if (!j->noWait && j->wait < 20 && SBShimSwallowCount() <= j->base) {
         j->wait++;
@@ -308,6 +318,7 @@ BOOL SBShortcutRunNamed(const char *name, id conn) {
     j->text = strdup(name);
     j->base = SBShimSwallowCount();
     j->noWait = 1;
+    j->gen = SBGenNow();
 
     pthread_t th;
     if (pthread_create(&th, NULL, sbScThread, j) != 0) {
