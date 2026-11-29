@@ -1554,7 +1554,12 @@ static void *sbDumpSiriClassesThread(void *arg) {
         if (!nm) continue;
         const char *p = nm;
         int isSiri = 0;
-        for (; *p; p++) if (!strncasecmp(p, "siri", 4)) { isSiri = 1; break; }
+        // 1.8.65：上一版全量扫类在中途把线程搞死了（只走到 48 个类）。
+        // 收窄到真正跟"Siri 面板/界面会话"相关的三组前缀，避开 SA/SiriCore 那些数据类。
+        for (; *p; p++) {
+            if (!strncasecmp(p, "AFUISiri", 8) || !strncasecmp(p, "SiriUI", 6) ||
+                !strncasecmp(p, "SiriPresentation", 16) || !strncasecmp(p, "SUSUI", 5)) { isSiri = 1; break; }
+        }
         if (!isSiri) continue;
         hits++;
         SBLogSync("CLS %s", nm);
