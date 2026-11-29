@@ -151,11 +151,6 @@ int SBAxisExec(const char *cmd);
 // 1.8.49：名字 → bundle（白名单 + 已装应用反查），舞台/打开共用
 int SBAxisBundleForName(const char *name, char *out, int cap);
 
-// ===== 1.8.49 舞台（Dynamic Stage）=====
-// 把一个 App 放进舞台；0=成功，detail 带可读结果/原因
-int SBStageOpen(const char *appName, char *detail, int dsz);
-int SBStageAvailable(void);
-
 // ===== 1.8.35 Siri 接入执行层（SBExec.m）=====
 // 模型下发 {"action":"ui","verb":"…","text":"…","app":"…","x":..,"y":..,"steps":[..]}，
 // 在 SpringBoard 进程内直接执行观察/触摸，结果压成一行简报回灌给模型。
