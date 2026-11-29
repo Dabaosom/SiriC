@@ -754,52 +754,59 @@ static const char *sbJsonStr(const char *json, const char *key, int keylen, char
     return NULL;
 }
 
-// ============ 1.8.77：通道乙，本地朗读 ============
-// 面板已收时不再重开、不再提交（21:16:46 实测 SUBMIT 在 _handleCommand 里不返回，
-// 主线程被堵死）。改成用 AVSpeechSynthesizer 在主线程把结果念出来。
-static id g_ttsSynth = nil;
-static id g_ttsVoice = nil;
+// ============ 1.8.78：通道乙改用系统 Siri 语音引擎 ============
+// 1.8.77 用 AVSpeechSynthesizer：queue 成功但没出声，之后第二次命令把 SpringBoard
+// 主线程拖死，watchdog 74 秒后 -9（SpringBoard-2026-11-29-213218.ips：
+// "unresponsive dispatch queue(s): com.apple.main-thread"）。整段撤掉。
+// 改用 VoiceServices 的 VSSpeechSynthesizer——Siri 自己就靠它发声，本来就在本进程可用。
+// 仍然只在主 run loop 上调用；每一步先确认选择器存在，找不到就老老实实打日志退出。
+static id g_vsSynth = nil;
 static int g_ttsLoaded = 0;
+static int g_ttsProbed = 0;
 
 void SBTtsSpeak(const char *text) {
     if (!text || !*text) return;
     if (!g_ttsLoaded) {
         g_ttsLoaded = 1;
-        dlopen("/System/Library/Frameworks/AVFoundation.framework/AVFoundation", RTLD_LAZY);
+        dlopen("/System/Library/PrivateFrameworks/VoiceServices.framework/VoiceServices", RTLD_LAZY);
     }
     char *copy = strdup(text);
     if (!copy) return;
     CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{
-        Class uttCls = objc_getClass("AVSpeechUtterance");
-        Class synCls = objc_getClass("AVSpeechSynthesizer");
-        Class vocCls = objc_getClass("AVSpeechSynthesisVoice");
-        SBLogSync("TTS cls utt=%d syn=%d voice=%d len=%lu",
-                  uttCls ? 1 : 0, synCls ? 1 : 0, vocCls ? 1 : 0,
-                  (unsigned long)strlen(copy));
-        if (uttCls && synCls) {
-            if (!g_ttsSynth) {
-                g_ttsSynth = ((id (*)(id, SEL))objc_msgSend)(
-                    ((id (*)(id, SEL))objc_msgSend)((id)synCls, sel_registerName("alloc")),
-                    sel_registerName("init"));
-            }
-            id s = SBStr(copy);
-            id utt = s ? ((id (*)(id, SEL, id))objc_msgSend)(
-                (id)uttCls, sel_registerName("speechUtteranceWithString:"), s) : nil;
-            if (utt) {
-                if (vocCls && !g_ttsVoice) {
-                    g_ttsVoice = ((id (*)(id, SEL, id))objc_msgSend)(
-                        (id)vocCls, sel_registerName("voiceWithLanguage:"), SBStr("zh-CN"));
-                }
-                if (g_ttsVoice && SBHasSelC(utt, "setVoice:"))
-                    ((void (*)(id, SEL, id))objc_msgSend)(utt, sel_registerName("setVoice:"), g_ttsVoice);
-                if (SBHasSelC(utt, "setRate:"))
-                    ((void (*)(id, SEL, float))objc_msgSend)(utt, sel_registerName("setRate:"), 0.5f);
-                ((void (*)(id, SEL, id))objc_msgSend)(g_ttsSynth, sel_registerName("speakUtterance:"), utt);
-                SBLogSync("TTS queued");
-            } else {
-                SBLogSync("TTS utterance nil");
-            }
+        Class vsCls = objc_getClass("VSSpeechSynthesizer");
+        SBLogSync("TTS cls vs=%d len=%lu", vsCls ? 1 : 0, (unsigned long)strlen(copy));
+        if (!vsCls) { free(copy); return; }
+        if (!g_vsSynth) {
+            g_vsSynth = ((id (*)(id, SEL))objc_msgSend)(
+                ((id (*)(id, SEL))objc_msgSend)((id)vsCls, sel_registerName("alloc")),
+                sel_registerName("init"));
         }
+        if (!g_vsSynth) { SBLogSync("TTS vs alloc fail"); free(copy); return; }
+        if (!g_ttsProbed) {
+            g_ttsProbed = 1;
+            const char *sels[] = { "startSpeakingString:",
+                                   "startSpeakingString:toAudioDeviceID:",
+                                   "startSpeakingString:withLanguageID:",
+                                   "setVoice:", "setDelegate:", "stopSpeakingAtBoundary:" };
+            for (int i = 0; i < 6; i++)
+                SBLogSync("TTS sel %s=%d", sels[i],
+                          SBHasSelC(g_vsSynth, sels[i]) ? 1 : 0);
+        }
+        id s = SBStr(copy);
+        int done = 0;
+        if (s && SBHasSelC(g_vsSynth, "startSpeakingString:withLanguageID:")) {
+            ((void (*)(id, SEL, id, id))objc_msgSend)(g_vsSynth,
+                sel_registerName("startSpeakingString:withLanguageID:"), s, SBStr("zh-CN"));
+            done = 1;
+            SBLogSync("TTS call lang");
+        } else if (s && SBHasSelC(g_vsSynth, "startSpeakingString:")) {
+            ((void (*)(id, SEL, id))objc_msgSend)(g_vsSynth,
+                sel_registerName("startSpeakingString:"), s);
+            done = 1;
+            SBLogSync("TTS call plain");
+        }
+        if (done) SBLogSync("TTS queued");
+        else SBLogSync("TTS no sel");
         free(copy);
     });
     CFRunLoopWakeUp(CFRunLoopGetMain());
