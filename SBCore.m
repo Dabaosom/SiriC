@@ -754,6 +754,57 @@ static const char *sbJsonStr(const char *json, const char *key, int keylen, char
     return NULL;
 }
 
+// ============ 1.8.77：通道乙，本地朗读 ============
+// 面板已收时不再重开、不再提交（21:16:46 实测 SUBMIT 在 _handleCommand 里不返回，
+// 主线程被堵死）。改成用 AVSpeechSynthesizer 在主线程把结果念出来。
+static id g_ttsSynth = nil;
+static id g_ttsVoice = nil;
+static int g_ttsLoaded = 0;
+
+void SBTtsSpeak(const char *text) {
+    if (!text || !*text) return;
+    if (!g_ttsLoaded) {
+        g_ttsLoaded = 1;
+        dlopen("/System/Library/Frameworks/AVFoundation.framework/AVFoundation", RTLD_LAZY);
+    }
+    char *copy = strdup(text);
+    if (!copy) return;
+    CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{
+        Class uttCls = objc_getClass("AVSpeechUtterance");
+        Class synCls = objc_getClass("AVSpeechSynthesizer");
+        Class vocCls = objc_getClass("AVSpeechSynthesisVoice");
+        SBLogSync("TTS cls utt=%d syn=%d voice=%d len=%lu",
+                  uttCls ? 1 : 0, synCls ? 1 : 0, vocCls ? 1 : 0,
+                  (unsigned long)strlen(copy));
+        if (uttCls && synCls) {
+            if (!g_ttsSynth) {
+                g_ttsSynth = ((id (*)(id, SEL))objc_msgSend)(
+                    ((id (*)(id, SEL))objc_msgSend)((id)synCls, sel_registerName("alloc")),
+                    sel_registerName("init"));
+            }
+            id s = SBStr(copy);
+            id utt = s ? ((id (*)(id, SEL, id))objc_msgSend)(
+                (id)uttCls, sel_registerName("speechUtteranceWithString:"), s) : nil;
+            if (utt) {
+                if (vocCls && !g_ttsVoice) {
+                    g_ttsVoice = ((id (*)(id, SEL, id))objc_msgSend)(
+                        (id)vocCls, sel_registerName("voiceWithLanguage:"), SBStr("zh-CN"));
+                }
+                if (g_ttsVoice && SBHasSelC(utt, "setVoice:"))
+                    ((void (*)(id, SEL, id))objc_msgSend)(utt, sel_registerName("setVoice:"), g_ttsVoice);
+                if (SBHasSelC(utt, "setRate:"))
+                    ((void (*)(id, SEL, float))objc_msgSend)(utt, sel_registerName("setRate:"), 0.5f);
+                ((void (*)(id, SEL, id))objc_msgSend)(g_ttsSynth, sel_registerName("speakUtterance:"), utt);
+                SBLogSync("TTS queued");
+            } else {
+                SBLogSync("TTS utterance nil");
+            }
+        }
+        free(copy);
+    });
+    CFRunLoopWakeUp(CFRunLoopGetMain());
+}
+
 // ============ 1.8.76：结果仓（结果与面板解耦，第一层） ============
 // 目标：答案先入库，再决定能不能上屏。
 // - 面板仍在 => 照旧提交，记 task+hash 作为"已展示"
@@ -841,6 +892,12 @@ static int sbResGate(unsigned long task, const char *text, const char *kind) {
     if (!vis) {
         SBLogSync("RES hold task=%lu kind=%s len=%lu siri=0 pvcstate=%ld",
                   task, kind, (unsigned long)len, st);
+        // 1.8.77：首句（part）只是前缀，不重复念；完整结果才朗读
+        if (kind && strcmp(kind, "part") != 0) {
+            SBTtsSpeak(text);
+            SBFlushHeldReply();
+            SBLogSync("RES tts task=%lu kind=%s modo=local", task, kind);
+        }
         return 0;
     }
     pthread_mutex_lock(&g_resMx);
@@ -1095,12 +1152,12 @@ static void *sbUiThread(void *p) {
         *j->done = 1;
     }
 
-    // 1.8.74：面板已经收了就尝试重新拉起来，否则回灌的答案又没有地方上屏
+    // 1.8.77：撤销"重开面板再提交"——1.8.76 实测 21:16:46 的 SUBMIT 在
+    // AFConnection._handleCommand:reply: 里不返回，主线程被堵死、整份日志停摆。
+    // 面板已收就不重开，结果交给本地朗读。
     if (!SBSiriVisible()) {
-        long stb = SBSiriPVCStateNow();
-        int ro = SBSiriReopenPanel();
-        SBLogSync("UI siri reopen=%d pvc=%d pvcstate=%ld step=%d", ro, SBSiriPVCReady(), stb, j->depth);
-        if (ro) usleep(600000);
+        SBLogSync("UI siri gone step=%d pvcstate=%ld no-reopen",
+                  j->depth, SBSiriPVCStateNow());
     } else {
         SBLogSync("UI siri still visible step=%d", j->depth);
     }
