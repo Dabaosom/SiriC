@@ -1,8 +1,15 @@
 //
 //  SBStage.m — 在 SpringBoard 内把一个 App 放进 Dynamic Stage
+//
+//  1.8.50：修正 1.8.49 的崩溃。1.8.49 在 sbUiThread（后台线程）里直接调舞台工厂，
+//  工厂内部会走 UIViewController loadView → UINib → UIView initWithCoder，
+//  CoreAnimation 的「主线程事务」断言直接 abort(CA_ABORT_ON_NON_MAIN_THREAD_TRANSACTION_PUSH)，
+//  SpringBoard 连续崩 21 次进安全模式。
+//  现在：解析（名字/bundle/管理器/工厂选择子）留在后台，真正「建窗口 + setOpen」整段搬主线程，
+//  走 CFRunLoopPerformBlock(CFRunLoopGetMain, defaultMode) + CFRunLoopWakeUp（不用 dispatch 主队列，
+//  那条路在本进程里实测不执行），后台用条件变量等最多 3 秒，超时就放弃、不碰 UI。
+//
 //  纯 C + 运行时：本 dylib 禁用 @"…" 常量（RootHide 下 fixup 失效会 SIGBUS）。
-//  依据 DSStageAPI.m 的逆向结论，但改用 NSMethodSignature/NSInvocation 调用，
-//  避免「工厂方法签名不是 (id, SEL, id, CGRect)」时直接把 SpringBoard 打挂。
 //
 
 #import "SiriBridge.h"
@@ -10,14 +17,17 @@
 #import <objc/message.h>
 #include <string.h>
 #include <stdio.h>
+#include <pthread.h>
+#include <time.h>
 #include <CoreGraphics/CGGeometry.h>
+#include <CoreFoundation/CFRunLoop.h>
 
 #define DS_MGR_CLASS "DS_IIIlIIllllIlllIlllllIlIIIIlIIl"
 
-// 舞台窗口要留住，否则 ARC/MRC 下可能被释放（本文件按 MRC 语义，静态持有）
+// 舞台窗口要留住，否则可能被释放（按 MRC 语义，静态持有）
 static id g_stageWin = nil;
 
-// 取异常里的一句话原因（不写 ObjC 语法，全部运行时消息）
+// 取异常里的一句话原因（全部运行时消息，不写 ObjC 语法）
 static const char *sbStageErrText(id obj) {
     if (!obj) return "(nil)";
     id reason = ((id (*)(id, SEL))objc_msgSend)(obj, sel_registerName("reason"));
@@ -40,7 +50,6 @@ static SEL sbStageFactorySel(void) {
         if (!strstr(nm, "withFrame:")) continue;
         if (enc[0] != '@') continue;
         if (!strstr(enc, "{CGRect")) continue;
-        // 只接受恰好两段参数（…:withFrame:），否则参数下标对不上
         int cols = 0;
         for (const char *p = nm; *p; p++) if (*p == ':') cols++;
         if (cols != 2) continue;
@@ -59,7 +68,7 @@ static id sbStageShared(void) {
     return ((id (*)(id, SEL))objc_msgSend)((id)c, s);
 }
 
-// bundle id → 应用对象（管理器可能只吃 SBApplication；取不到就返回 nil，后面退回字符串）
+// bundle id → 应用对象（管理器可能只吃 SBApplication；取不到返回 nil，后面退回字符串）
 static id sbStageAppObj(const char *bid) {
     if (!bid || !bid[0]) return nil;
     SEL sh = sel_registerName("sharedInstance");
@@ -97,9 +106,8 @@ static CGRect sbStageScreenRect(void) {
     return r;
 }
 
-// 用 NSInvocation 调工厂：参数类型不匹配也不会炸进程
+// 用 NSInvocation 调工厂：参数类型不匹配也不会炸进程（必须在主线程调用）
 static id sbStageCreate(id mgr, SEL fac, id arg, CGRect frame, int *why) {
-    *why = 0;
     Class sigCls = objc_getClass("NSMethodSignature");
     Class invCls = objc_getClass("NSInvocation");
     if (!sigCls || !invCls) { *why = 10; return nil; }
@@ -125,6 +133,100 @@ static id sbStageCreate(id mgr, SEL fac, id arg, CGRect frame, int *why) {
     id ret = nil;
     ((void (*)(id, SEL, void *))objc_msgSend)(inv, sel_registerName("getReturnValue:"), (void *)&ret);
     return ret;
+}
+
+// ---------------- 主线程作业 ----------------
+
+typedef struct SBStageJob {
+    id mgr;
+    SEL fac;
+    id argObj;
+    char bundle[160];
+    CGRect frame;
+    id win;
+    int used;        // 1=应用对象 2=bundle 字符串
+    int why;
+    int rc;          // 0 成功；其它见 SBStageOpen
+    int hasOpen, hasVis, hasHid, hasCont;
+    int done;
+    int abandoned;   // 后台已超时放弃：主线程别再写字段
+    pthread_mutex_t mu;
+    pthread_cond_t cv;
+} SBStageJob;
+
+// 必须在主线程跑：建窗口 + 打开
+static void sbStageJobMain(SBStageJob *job) {
+    int why = 0;
+    if (job->argObj) {
+        job->win = sbStageCreate(job->mgr, job->fac, job->argObj, job->frame, &why);
+        if (job->win) job->used = 1;
+        SBLogSync("STAGE main try appobj -> %s why=%d", job->win ? "ok" : "nil", why);
+    }
+    if (!job->win) {
+        why = 0;
+        job->win = sbStageCreate(job->mgr, job->fac, SBStr(job->bundle), job->frame, &why);
+        if (job->win) job->used = 2;
+        SBLogSync("STAGE main try bundle -> %s why=%d", job->win ? "ok" : "nil", why);
+    }
+    if (!job->win) { job->why = why; job->rc = 4; return; }
+
+    id win = job->win;
+    job->hasOpen = class_getInstanceMethod(object_getClass(win), sel_registerName("setOpen:")) != NULL;
+    job->hasVis  = class_getInstanceMethod(object_getClass(win), sel_registerName("setVisible:")) != NULL;
+    job->hasHid  = class_getInstanceMethod(object_getClass(win), sel_registerName("setHidden:")) != NULL;
+    job->hasCont = class_getInstanceMethod(object_getClass(win), sel_registerName("containerView")) != NULL;
+    SBLogSync("STAGE main win=%s setOpen=%d setVisible=%d setHidden=%d container=%d",
+              class_getName(object_getClass(win)), job->hasOpen, job->hasVis, job->hasHid, job->hasCont);
+
+    if (!job->hasOpen) { job->rc = 5; return; }
+    @try {
+        ((void (*)(id, SEL, BOOL))objc_msgSend)(win, sel_registerName("setOpen:"), YES);
+        if (job->hasVis) ((void (*)(id, SEL, BOOL))objc_msgSend)(win, sel_registerName("setVisible:"), YES);
+        if (job->hasHid) ((void (*)(id, SEL, BOOL))objc_msgSend)(win, sel_registerName("setHidden:"), NO);
+    } @catch (NSException *e) {
+        SBLogSync("STAGE main setOpen threw %s", sbStageErrText(e));
+        job->rc = 6;
+        return;
+    }
+    job->rc = 0;
+}
+
+// 后台把作业丢给主线程，最多等 timeoutMs
+static int sbStageJobSchedule(SBStageJob *job, int timeoutMs) {
+    if (pthread_main_np()) {           // 已经在主线程：直接干
+        sbStageJobMain(job);
+        job->done = 1;
+        return job->rc;
+    }
+    CFRunLoopRef rl = CFRunLoopGetMain();
+    if (!rl) { job->rc = 9; return 9; }
+    CFRunLoopPerformBlock(rl, kCFRunLoopDefaultMode, ^{
+        if (job->abandoned) return;    // 后台已经超时，不碰 UI
+        sbStageJobMain(job);
+        pthread_mutex_lock(&job->mu);
+        job->done = 1;
+        pthread_cond_signal(&job->cv);
+        pthread_mutex_unlock(&job->mu);
+    });
+    CFRunLoopWakeUp(rl);
+
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += timeoutMs / 1000;
+    ts.tv_nsec += (long)(timeoutMs % 1000) * 1000000L;
+    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec += 1; ts.tv_nsec -= 1000000000L; }
+
+    pthread_mutex_lock(&job->mu);
+    int got = 0;
+    while (!job->done) {
+        if (pthread_cond_timedwait(&job->cv, &job->mu, &ts) != 0) break;
+        got = job->done;
+    }
+    got = job->done;
+    if (!got) job->abandoned = 1;
+    pthread_mutex_unlock(&job->mu);
+    if (!got) { job->rc = 9; return 9; }
+    return job->rc;
 }
 
 // 0=成功；其余为错误码，detail 里带可读原因
@@ -155,57 +257,46 @@ int SBStageOpen(const char *appName, char *detail, int dsz) {
         SBLogSync("STAGE fail reason=no-factory bundle=%s", bundle);
         return 3;
     }
-    SBLogSync("STAGE start app=%s bundle=%s factory=%s", appName, bundle, sel_getName(fac));
 
-    CGRect frame = sbStageScreenRect();
-    id argObj = sbStageAppObj(bundle);
-    int why = 0, used = 0;   // used: 1=应用对象 2=bundle 字符串
-    id win = nil;
-    if (argObj) {
-        win = sbStageCreate(mgr, fac, argObj, frame, &why);
-        if (win) used = 1;
-        SBLogSync("STAGE try appobj -> %s why=%d", win ? "ok" : "nil", why);
-    }
-    if (!win) {
-        why = 0;
-        win = sbStageCreate(mgr, fac, SBStr(bundle), frame, &why);
-        if (win) used = 2;
-        SBLogSync("STAGE try bundle -> %s why=%d", win ? "ok" : "nil", why);
-    }
-    if (!win) {
-        if (detail) snprintf(detail, (size_t)dsz, "factory-nil why=%d mode=%d", why, argObj ? 1 : 0);
-        SBLogSync("STAGE fail reason=factory-nil bundle=%s why=%d", bundle, why);
-        return 4;
-    }
+    SBStageJob *job = (SBStageJob *)calloc(1, sizeof(SBStageJob));
+    if (!job) { if (detail) snprintf(detail, (size_t)dsz, "no-mem"); return 9; }
+    pthread_mutex_init(&job->mu, NULL);
+    pthread_cond_init(&job->cv, NULL);
+    job->mgr = mgr;
+    job->fac = fac;
+    job->frame = sbStageScreenRect();
+    job->argObj = sbStageAppObj(bundle);
+    snprintf(job->bundle, sizeof job->bundle, "%s", bundle);
 
-    g_stageWin = win;
+    SBLogSync("STAGE start app=%s bundle=%s factory=%s main=%d",
+              appName, bundle, sel_getName(fac), pthread_main_np() ? 1 : 0);
 
-    // 能记的都记下来，方便下一轮按日志补展示逻辑
-    int hasOpen  = class_getInstanceMethod(object_getClass(win), sel_registerName("setOpen:")) != NULL;
-    int hasVis   = class_getInstanceMethod(object_getClass(win), sel_registerName("setVisible:")) != NULL;
-    int hasHid   = class_getInstanceMethod(object_getClass(win), sel_registerName("setHidden:")) != NULL;
-    int hasCont  = class_getInstanceMethod(object_getClass(win), sel_registerName("containerView")) != NULL;
-    SBLogSync("STAGE win=%s setOpen=%d setVisible=%d setHidden=%d container=%d",
-              class_getName(object_getClass(win)), hasOpen, hasVis, hasHid, hasCont);
+    int rc = sbStageJobSchedule(job, 3000);
+    if (rc == 0) g_stageWin = job->win;
 
-    if (!hasOpen) {
-        if (detail) snprintf(detail, (size_t)dsz, "no-setOpen win=%s", class_getName(object_getClass(win)));
-        return 5;
-    }
-    @try {
-        ((void (*)(id, SEL, BOOL))objc_msgSend)(win, sel_registerName("setOpen:"), YES);
-        if (hasVis) ((void (*)(id, SEL, BOOL))objc_msgSend)(win, sel_registerName("setVisible:"), YES);
-        if (hasHid) ((void (*)(id, SEL, BOOL))objc_msgSend)(win, sel_registerName("setHidden:"), NO);
-    } @catch (NSException *e) {
-        if (detail) snprintf(detail, (size_t)dsz, "setOpen-threw");
-        SBLogSync("STAGE fail reason=setOpen-threw %s", sbStageErrText(e));
-        return 5;
+    if (rc == 0) {
+        if (detail) snprintf(detail, (size_t)dsz, "win=%s mode=%d open=1 visible=%d",
+                             class_getName(object_getClass(job->win)), job->used, job->hasVis);
+        SBLogSync("STAGE ok app=%s bundle=%s mode=%d", appName, bundle, job->used);
+    } else {
+        SBLogSync("STAGE fail rc=%d app=%s bundle=%s why=%d", rc, appName, bundle, job->why);
+        if (detail) {
+            if (rc == 9) snprintf(detail, (size_t)dsz, "main-timeout (主线程 3 秒没接活)");
+            else if (rc == 4) snprintf(detail, (size_t)dsz, "factory-nil why=%d", job->why);
+            else if (rc == 5) snprintf(detail, (size_t)dsz, "no-setOpen win=%s",
+                                      job->win ? class_getName(object_getClass(job->win)) : "(nil)");
+            else if (rc == 6) snprintf(detail, (size_t)dsz, "setOpen-threw");
+            else snprintf(detail, (size_t)dsz, "rc=%d", rc);
+        }
     }
 
-    SBLogSync("STAGE ok app=%s bundle=%s mode=%d", appName, bundle, used);
-    if (detail) snprintf(detail, (size_t)dsz, "win=%s mode=%d open=1 visible=%d",
-                         class_getName(object_getClass(win)), used, hasVis);
-    return 0;
+    // 超时被放弃的作业不释放：主线程稍后还会读它（只判断 abandoned 后直接返回）
+    if (!job->abandoned) {
+        pthread_mutex_destroy(&job->mu);
+        pthread_cond_destroy(&job->cv);
+        free(job);
+    }
+    return rc;
 }
 
 int SBStageAvailable(void) {
