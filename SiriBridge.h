@@ -180,3 +180,4 @@ int  SBSiriReopenPanel(void);     // 1.8.74：动作后重新请求 Siri 面板�
 int  SBSiriPresentVisibleState(void); // 1.8.72：面板可见状态（只读）
 long SBSiriPVCStateNow(void);     // 1.8.75：最近一次 pvc setPresentationState: 值（-1=未调过）
 int  SBResultPending(void);       // 1.8.76：结果仓里未展示的条数
+void SBTtsSpeak(const char *text); // 1.8.77：面板不在时用本地 TTS 把结果念出来
