@@ -1583,6 +1583,51 @@ static void *sbDumpSiriClassesThread(void *arg) {
     return NULL;
 }
 
+// 1.8.67：精确探针（只按名字取类，不做全表枚举）。
+// 1.8.64/1.8.65 的全表扫类在 RootHide 上会把 SpringBoard 打死（-9），确认不能再走那套。
+// 这里只在 /var/mobile/Library/SiriBridge/dumpcls 存在时才跑，跑完删掉该文件避免反复。
+static void *sbProbeSiriClassesThread(void *arg) {
+    (void)arg;
+    const char *names[] = {
+        "SiriPresentationViewController",
+        "SiriPresentationPineBoardMainScreenViewController",
+        "SiriPresentationOptions",
+        "SiriPresentationStateProvider",
+        "SiriPresentationIdentifierTransport",
+        "AFUISiriSession",
+        "SiriActivationConnection",
+        "SiriActivationContext",
+        "SiriPresentationService",
+        NULL
+    };
+    for (int i = 0; names[i]; i++) {
+        Class c = objc_getClass(names[i]);
+        SBLogSync("PROBE class %s exists=%d", names[i], c ? 1 : 0);
+        if (!c) continue;
+        unsigned mc = 0;
+        Method *ms = class_copyMethodList(c, &mc);
+        SBLogSync("PROBE class %s methods=%u", names[i], mc);
+        for (unsigned k = 0; k < mc && k < 400; k++) {
+            const char *sn = sel_getName(method_getName(ms[k]));
+            if (!sn) continue;
+            if (sbContainsCI(sn, "present") || sbContainsCI(sn, "activat") || sbContainsCI(sn, "begin") ||
+                sbContainsCI(sn, "start") || sbContainsCI(sn, "show") || sbContainsCI(sn, "dismiss") ||
+                sbContainsCI(sn, "wake") || sbContainsCI(sn, "host") || sbContainsCI(sn, "window") ||
+                sbContainsCI(sn, "session") || sbContainsCI(sn, "mode") || sbContainsCI(sn, "request")) {
+                SBLogSync("PROBEM %s -%s", names[i], sn);
+            }
+        }
+        free(ms);
+    }
+    SBLogSync("PROBE done");
+    unlink(SB_HOME_DIR "/dumpcls");
+    return NULL;
+}
+
+static int sbProbeRequested(void) {
+    return access(SB_HOME_DIR "/dumpcls", F_OK) == 0;
+}
+
 __attribute__((constructor))
 static void SBBoot(void) {
     sbStageMarker(0x5B01);
@@ -1617,7 +1662,11 @@ static void SBBoot(void) {
     // 1.6.98：App 控制模块整体摘除（跨进程通道 / 调试通道 / 触摸探针都不再启动）
     SBLog("BOOT done");
     // 1.8.66：1.8.64/1.8.65 的"Siri 类枚举"实测会把 SpringBoard 打死（launchctl 显示 -9），
-    // 这条诊断路径整体移除，不再在启动期扫类。
+    // 全表扫类的路径整体移除。1.8.67 改成按名字精确探针，且只有 dumpcls 文件在时才跑。
+    if (sbProbeRequested()) {
+        pthread_t clth;
+        if (pthread_create(&clth, NULL, sbProbeSiriClassesThread, NULL) == 0) pthread_detach(clth);
+    }
     // 1.6.3：启动期的 204 条方法表 dump 是纯调试，每次 SpringBoard 启动要占 1~2 分钟
     // 日志锁与写盘（对耗电、启动速度都无意义）。改为编译期开关，默认关闭。
 #if SB_SELFTEST
