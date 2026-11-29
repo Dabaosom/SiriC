@@ -178,3 +178,4 @@ int  SBSiriVisible(void);         // 1=Siri 面板还在屏幕上（会挡住屏
 int  SBSiriPVCReady(void);        // 1.8.72：是否已抓到 SiriPresentationViewController
 int  SBSiriReopenPanel(void);     // 1.8.74：动作后重新请求 Siri 面板呈现
 int  SBSiriPresentVisibleState(void); // 1.8.72：面板可见状态（只读）
+long SBSiriPVCStateNow(void);     // 1.8.75：最近一次 pvc setPresentationState: 值（-1=未调过）
