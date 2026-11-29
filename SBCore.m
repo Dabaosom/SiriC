@@ -754,6 +754,8 @@ static const char *sbJsonStr(const char *json, const char *key, int keylen, char
         }
         buf[n] = 0;
         return buf;
+    }
+    return NULL;
 }
 
 // 1.8.80：撤掉全部本地朗读。
