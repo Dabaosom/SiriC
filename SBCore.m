@@ -866,8 +866,32 @@ static int g_uiDepth = 0;
 static int g_uiCap = SB_UI_CAP;
 static int g_uiRunning = 0;   // 1.8.61：单飞——同一时刻只允许一条动作序列在动屏幕
 
-typedef struct { id conn; char *json; char *orig; int depth; } SBUiJob;
+typedef struct { id conn; char *json; char *orig; int depth; int *done; } SBUiJob;
 typedef struct { id conn; char *text; } SBFbJob;
+
+// 1.8.62：动作看门狗。执行层可能在内核里堵死（美团首页枚举那次就卡住了），
+// SBUiExec 不返回 → 没有回灌 → 模型永远等不到下一轮，用户看到就是"不回复"。
+// 这里十秒兜底：标记放弃、放开单飞锁、直接把一句人话交给 Siri，保证一定有声音。
+#define SB_UI_WDG_SEC 10
+typedef struct { int *done; id conn; int depth; int gen; } SBUiWatch;
+
+static void *sbUiWatchThread(void *p) {
+    SBUiWatch *w = (SBUiWatch *)p;
+    for (int i = 0; i < SB_UI_WDG_SEC * 10; i++) {
+        if (*w->done) { SBMsgC(w->conn, "release"); free(w); return NULL; }
+        usleep(100000);
+    }
+    if (!*w->done) {
+        *w->done = 1;
+        SBLogSync("UI watchdog timeout step=%d (>%ds)", w->depth, SB_UI_WDG_SEC);
+        g_uiRunning = 0;
+        SBTaskReset("ui-timeout");
+        SBSayAsyncGen("这一步卡住了，我先停下，你可以再说一次", w->conn, w->gen);
+    }
+    SBMsgC(w->conn, "release");
+    free(w);
+    return NULL;
+}
 
 static void sbUiFeedbackRun(void *p) {
     SBFbJob *j = (SBFbJob *)p;
@@ -921,6 +945,18 @@ static void *sbUiThread(void *p) {
     }
 
     SBLogSync("UI done step=%d out=%s", j->depth, out);
+
+    // 1.8.62：跑完先跟看门狗对一次账。若它已经判定超时（*done=1），这里不再回灌，
+    // 否则一句超时话 + 一份迟到结果会一起进 Siri。
+    if (j->done) {
+        if (*j->done) {
+            SBLogSync("UI late after watchdog step=%d", j->depth);
+            if (j->conn) SBMsgC(j->conn, "release");
+            free(j->json); free(j->orig); free(j);
+            return NULL;
+        }
+        *j->done = 1;
+    }
 
     const char *q = j->orig ? j->orig : "";
     char ctx[900];
@@ -982,6 +1018,21 @@ static int sbUiStart(const char *brace, id conn, SBJob *job) {
     const char *q = (job && job->prompt) ? (const char *)SBMsgC(job->prompt, "UTF8String") : "";
     j->orig = strdup(q ? q : "");
     j->depth = g_uiDepth;
+    j->done = calloc(1, sizeof(int));   // 与看门狗共用；故意不回收，避免两边抢着 free
+    {
+        SBUiWatch *w = calloc(1, sizeof(SBUiWatch));
+        if (w && j->done) {
+            w->done = j->done;
+            w->conn = SBMsgC(conn, "retain");
+            w->depth = j->depth;
+            w->gen = g_gen;
+            pthread_t wt;
+            if (pthread_create(&wt, NULL, sbUiWatchThread, w) == 0) pthread_detach(wt);
+            else { SBMsgC(w->conn, "release"); free(w); }
+        } else if (w) {
+            free(w);
+        }
+    }
     pthread_t th;
     if (pthread_create(&th, NULL, sbUiThread, j) != 0) {
         SBMsgC(j->conn, "release");
