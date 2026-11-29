@@ -426,6 +426,8 @@ static int g_gen = 0;
 // 1.8.60：轮次号对外只读，异步动作（快捷指令、开 App、开链接）要带着自己那一轮的号回来，
 // 回来时如果用户已经说了下一句，就丢掉，别再往新窗口里塞上一轮的话。
 int SBGenNow(void) { return g_gen; }
+// 任务账本的前向声明（定义在下面，SBAbandonTurn 先用）
+void SBTaskReset(const char *why);
 
 // 新一句用户话进来时先弃掉上一轮：作废在途答案、取消网络、放行回执、清 busy。
 // 用户接着说「今天几号」这类原生问题时，上一轮 AI 的答案不能再补进来。
@@ -441,7 +443,41 @@ void SBAbandonTurn(const char *why) {
     } else {
         SBLogSync("TURN new (%s)", why ? why : "-");
     }
+    SBTaskReset("new turn");
     g_gen++;
+}
+
+// ============ 1.8.61 最小任务账本 ============
+// 目的只有一个：让「这一轮到底在干什么、干了多久」有唯一一处记录，替掉散落的
+// g_busy / g_reqBusy / g_pendAt 三个标志各说各话。状态只留四个：
+//   1=planning（在等模型） 2=executing（在动屏幕） 3=responding（在交答案） 0=idle
+#define SB_TASK_TMO_SEC 25
+static unsigned long g_taskSeq = 0;
+static unsigned long g_taskId = 0;
+static int g_taskState = 0;
+static time_t g_taskAt = 0;
+
+unsigned long SBTaskStart(const char *what, int state) {
+    g_taskId = ++g_taskSeq;
+    g_taskState = state;
+    g_taskAt = time(NULL);
+    SBLogSync("TASK #%lu start %s state=%d", g_taskId, what ? what : "-", state);
+    return g_taskId;
+}
+void SBTaskState(int st, const char *note) {
+    g_taskState = st;
+    g_taskAt = time(NULL);
+    SBLogSync("TASK #%lu state=%d %s", g_taskId, st, note ? note : "");
+}
+void SBTaskReset(const char *why) {
+    if (g_taskState) SBLogSync("TASK #%lu reset (%s)", g_taskId, why ? why : "-");
+    g_taskState = 0;
+    g_taskAt = 0;
+}
+int SBTaskStateNow(void) { return g_taskState; }
+int SBTaskExpired(void) {
+    if (!g_taskState || !g_taskAt) return 0;
+    return (time(NULL) - g_taskAt) > SB_TASK_TMO_SEC;
 }
 static int g_probed = 0;
 
@@ -828,6 +864,7 @@ static id sbClipText(void) { return sbClipReadCached(); }
 
 static int g_uiDepth = 0;
 static int g_uiCap = SB_UI_CAP;
+static int g_uiRunning = 0;   // 1.8.61：单飞——同一时刻只允许一条动作序列在动屏幕
 
 typedef struct { id conn; char *json; char *orig; int depth; } SBUiJob;
 typedef struct { id conn; char *text; } SBFbJob;
@@ -893,6 +930,7 @@ static void *sbUiThread(void *p) {
     char *fb = calloc(1, need);
     if (!fb) {
         if (j->conn) SBMsgC(j->conn, "release");
+        g_uiRunning = 0;
         free(j->json); free(j->orig); free(j);
         return NULL;
     }
@@ -911,11 +949,14 @@ static void *sbUiThread(void *p) {
     SBFbJob *f = calloc(1, sizeof(SBFbJob));
     if (!f) {
         if (j->conn) SBMsgC(j->conn, "release");
+        g_uiRunning = 0;
         free(fb); free(j->json); free(j->orig); free(j);
         return NULL;
     }
     f->conn = j->conn;           // 所有权转移，不再 release
     f->text = fb;
+    g_uiRunning = 0;             // 1.8.61：动作执行完毕，放开单飞锁再回灌下一步
+    SBTaskState(1, "ui-feedback");
     dispatch_async_f(dispatch_get_main_queue(), f, sbUiFeedbackRun);
 
     free(j->json); free(j->orig); free(j);
@@ -924,10 +965,18 @@ static void *sbUiThread(void *p) {
 
 static int sbUiStart(const char *brace, id conn, SBJob *job) {
     if (!brace || !*brace) return 0;
+    // 1.8.61：单飞锁。上一条动作序列还在动屏幕时，这一条直接拒绝，
+    // 避免两个线程同时点/滑，落点全乱（模型重试和用户改口最容易撞上）。
+    if (g_uiRunning) {
+        SBLogSync("UI single-flight drop (running=%d)", g_uiRunning);
+        return 0;
+    }
+    g_uiRunning = 1;
     g_uiDepth++;
     SBLogSync("UI step=%d", g_uiDepth);
+    SBTaskState(2, "ui-exec");
     SBUiJob *j = calloc(1, sizeof(SBUiJob));
-    if (!j) return 0;
+    if (!j) { g_uiRunning = 0; return 0; }
     j->conn = SBMsgC(conn, "retain");
     j->json = strdup(brace);
     const char *q = (job && job->prompt) ? (const char *)SBMsgC(job->prompt, "UTF8String") : "";
@@ -936,6 +985,7 @@ static int sbUiStart(const char *brace, id conn, SBJob *job) {
     pthread_t th;
     if (pthread_create(&th, NULL, sbUiThread, j) != 0) {
         SBMsgC(j->conn, "release");
+        g_uiRunning = 0;
         free(j->json); free(j->orig); free(j);
         return 0;
     }
@@ -1066,8 +1116,10 @@ static void SBRequest(id text, id conn) {
         if (pd0 && strncmp(pd0, SB_UI_MARK, strlen(SB_UI_MARK)) != 0) { g_uiDepth = 0; SBUiTraceReset(); }
     }
     // 1.6.18：上一轮如果挂着超过 25 秒（快捷指令卡住、网络没回来），先强拆，别让后面全部丢请求
-    if (g_busy && g_pendAt && time(NULL) - g_pendAt > 25) {
-        SBLogSync("REQ stale reset pend=%lds", (long)(time(NULL) - g_pendAt));
+    // 1.8.61：判断统一交给任务账本，时间常量只留一处（SB_TASK_TMO_SEC）
+    if (SBTaskExpired() || (g_busy && g_pendAt && time(NULL) - g_pendAt > SB_TASK_TMO_SEC)) {
+        SBLogSync("REQ stale reset pend=%lds task=%d", g_pendAt ? (long)(time(NULL) - g_pendAt) : -1L, SBTaskStateNow());
+        SBTaskReset("timeout");
         SBAISetPending(NO);
     }
     if (g_busy || g_reqBusy) {
@@ -1082,6 +1134,7 @@ static void SBRequest(id text, id conn) {
         g_reqBusy = NO;
     }
     g_reqBusy = YES;
+    SBTaskStart("ai", 1);
     SBJob *job = calloc(1, sizeof(SBJob));
     if (!job) return;
     const char *cc = conn ? class_getName(object_getClass(conn)) : "(nil)";
