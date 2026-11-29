@@ -207,10 +207,11 @@ static id g_sharedDelegate = NULL;
 static int g_retryDepth = 0;        // 1.6.23：静默重试只做一次
 
 // 1.6.10 流式：SSE 增量解析，首句一到就先交给 TTS 说话，不等整段答案。
-static char g_raw[16384];     // 原始响应体（按行扫 data:）
+static char g_raw[65536];     // 原始响应体（按行扫 data:）
 static size_t g_rawLen = 0;
+static size_t g_recvBytes = 0; // 1.8.58：累计收到的字节（压缩缓冲后 rawLen 会归零，靠这个看总量）
 static size_t g_scanOff = 0;  // 已扫到的行末
-static char g_acc[16384];     // 拼出来的答案文本
+static char g_acc[65536];     // 拼出来的答案文本
 static size_t g_accLen = 0;
 static int g_spoke = 0;       // 首句是否已经交出去了
 static size_t g_spokeLen = 0; // 已经“说过”的字节数，收尾时只念剩下的
@@ -267,6 +268,13 @@ static void sbSseOne(const char *js, size_t len) {
     (void)len;
     const char *d = strstr(js, "\"delta\"");
     if (!d) return;
+    // 1.8.58：推理模型会先吐一大段 delta.reasoning_content，那不是答案；
+    // 原来的匹配会把它当正文，16K 缓冲一满就整轮空答案（实测 raw=16383 acc=0）。
+    if (strstr(js, "\"reasoning_content\"") && !strstr(js, "\"content\":\"")) {
+        static int rlog = 0;
+        if (!rlog) { rlog = 1; SBLogSync("NET skip reasoning chunk"); }
+        return;
+    }
     const char *c = strstr(d, "\"content\":\"");
     if (!c) return;
     const char *p = c + 11;
@@ -322,12 +330,36 @@ static void sbStreamFeed(id data) {
     unsigned long n = ((unsigned long (*)(id, SEL))objc_msgSend)(data, sel_registerName("length"));
     const void *b = ((const void *(*)(id, SEL))objc_msgSend)(data, sel_registerName("bytes"));
     if (!b || !n) return;
-    if (g_rawLen + n >= sizeof(g_raw)) n = sizeof(g_raw) - g_rawLen - 1;
+    if (g_rawLen + n >= sizeof(g_raw)) {
+        // 1.8.58：缓冲被塞满时不再静默丢弃，先把已扫过的部分腾掉；腾不动就明确报一次
+        sbSseScan();
+        if (g_scanOff) {
+            size_t rest = g_rawLen - g_scanOff;
+            if (rest) memmove(g_raw, g_raw + g_scanOff, rest);
+            g_rawLen = rest;
+            g_scanOff = 0;
+            g_raw[rest] = 0;
+        }
+        if (g_rawLen + n >= sizeof(g_raw)) {
+            static int fullLogged = 0;
+            if (!fullLogged) { fullLogged = 1; SBLogSync("NET raw FULL cap=%lu (why 丢字节)", (unsigned long)sizeof(g_raw)); }
+            n = sizeof(g_raw) - g_rawLen - 1;
+        }
+    }
     if (!n) return;
     memcpy(g_raw + g_rawLen, b, n);
     g_rawLen += n;
+    g_recvBytes += n;
     g_raw[g_rawLen] = 0;
     sbSseScan();
+    // 扫完就压缩已消费的前缀，避免长答案把缓冲顶满
+    if (g_scanOff) {
+        size_t rest = g_rawLen - g_scanOff;
+        if (rest) memmove(g_raw, g_raw + g_scanOff, rest);
+        g_rawLen = rest;
+        g_scanOff = 0;
+        g_raw[rest] = 0;
+    }
 }
 
 // 同步模式（1.4.5）：等待方在识别链里阻塞，delegate 队列上解析完直接放行。
@@ -346,7 +378,7 @@ static void sbNetFinish(id task) {
     // 1.8.57：流式路径不往 g_data 累积，bytes 恒为 0，原来的 "bytes=0" 会误导成"模型没返回"。
     // 改成 raw/acc 一起打，raw 是收到的原始字节数，acc 是解析出的答案长度。
     SBLog("NET done raw=%lu acc=%lu job=%d",
-          (unsigned long)(g_stream ? g_rawLen : bytes), (unsigned long)g_accLen, job ? 1 : 0);
+          (unsigned long)(g_stream ? g_recvBytes : bytes), (unsigned long)g_accLen, job ? 1 : 0);
     if (!job) {
         if (g_data) { SBMsgC(g_data, "release"); g_data = NULL; }
         return;   // 迟到的回调（等待方已超时）
@@ -441,6 +473,7 @@ void SBNetPost(id prompt, SBNetFn fn, void *ctx) {
     // 1.6.10：本轮走流式，清空增量缓冲
     g_stream = 1;
     g_rawLen = 0; g_raw[0] = 0;
+    g_scanOff = 0; g_recvBytes = 0;
     g_scanOff = 0;
     g_accLen = 0; g_acc[0] = 0;
     g_spoke = 0; g_spokeLen = 0;
