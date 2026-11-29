@@ -26,6 +26,7 @@
 #define DS_WIN_CLASS "DS_lIllllIllIIlIIlIIllllIIIIIlllI"
 
 static const char *sbStageErrText(id obj);
+static int sbStageIsView(id obj);
 
 // 窗口类真正的构造器：第一个参数是 CGRect，第二个是 @（应用标识）
 // 逆向编码 (@56 @0:8{CGRect}16@48)；按编码嗅探，不写死选择子名
@@ -214,10 +215,23 @@ static id sbStageProbeManager(id mgr) {
             SBLogSync("STAGE probe %s threw %s", g_sbMgrProbe[i], sbStageErrText(e));
             continue;
         }
-        SBLogSync("STAGE probe %s -> %s", g_sbMgrProbe[i], v ? class_getName(object_getClass(v)) : "(nil)");
-        if (!best && v) {
-            const char *cn = class_getName(object_getClass(v));
-            if (cn && strstr(cn, "View")) best = v;
+        if (!v) { SBLogSync("STAGE probe %s -> (nil)", g_sbMgrProbe[i]); continue; }
+
+        // 1.8.54：不再按类名猜，直接判它是不是 UIView；不是就看它有没有 view 属性
+        int isV = sbStageIsView(v);
+        SBLogSync("STAGE probe %s -> %s isView=%d sup=%s", g_sbMgrProbe[i],
+                  class_getName(object_getClass(v)), isV,
+                  class_getSuperclass(object_getClass(v)) ? class_getName(class_getSuperclass(object_getClass(v))) : "-");
+        if (isV && !best) best = v;
+        if (!isV) {
+            SEL sView = sel_registerName("view");
+            if (class_getInstanceMethod(object_getClass(v), sView)) {
+                id vv = nil;
+                @try { vv = ((id (*)(id, SEL))objc_msgSend)(v, sView); } @catch (NSException *e) { vv = nil; }
+                SBLogSync("STAGE probe %s.view -> %s isView=%d", g_sbMgrProbe[i],
+                          vv ? class_getName(object_getClass(vv)) : "(nil)", sbStageIsView(vv));
+                if (vv && sbStageIsView(vv) && !best) best = vv;
+            }
         }
     }
     return best;
