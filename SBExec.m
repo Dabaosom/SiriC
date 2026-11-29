@@ -282,6 +282,17 @@ static int exRunOpen(const char *app, char *out, int sz) {
     return 0;
 }
 
+// 1.8.49：把 App 放进 Dynamic Stage
+static int exRunStage(const char *app, char *out, int sz) {
+    if (!app || !app[0]) { exSet(out, sz, "{\"ok\":0,\"err\":\"need-app\"}"); return 0; }
+    char detail[220];
+    detail[0] = 0;
+    int rc = SBStageOpen(app, detail, (int)sizeof detail);
+    snprintf(out, (size_t)sz, "{\"ok\":%d,\"verb\":\"stage\",\"app\":\"%s\",\"detail\":\"%s\"}",
+             rc == 0 ? 1 : 0, app, detail);
+    return 0;
+}
+
 static int exRunHome(char *out, int sz) {
     SBAxisExec("home2");
     exSleepMs(1000);
@@ -369,6 +380,45 @@ static int exMapSeg(const char *seg0, char *step, int sz) {
 
 #define KW(p) (!strncmp(s, p, strlen(p)))
 #define AFTER(p) (s + strlen(p))
+
+    // 1.8.49：把某个 App 放进舞台（Dynamic Stage）
+    // 支持「把微信放进舞台 / 微信放到舞台上 / 帮我把抖音拖进舞台 / 在舞台打开美团」
+    if (strstr(s, "舞台")) {
+        char t2[256];
+        snprintf(t2, sizeof t2, "%s", s);
+        char *nm = t2;
+        static const char *pre[] = { "把", "将", "给我", "帮我", "麻烦", "请", "在", "用" };
+        int chg = 1;
+        while (chg) {
+            chg = 0;
+            for (unsigned i = 0; i < sizeof pre / sizeof pre[0]; i++) {
+                size_t pl = strlen(pre[i]);
+                if (!strncmp(nm, pre[i], pl)) { nm += pl; while (*nm == ' ') nm++; chg = 1; break; }
+            }
+        }
+        char *stagePos = strstr(nm, "舞台");
+        if (stagePos) *stagePos = 0;
+        // 去掉尾部动词/虚词
+        static const char *tail[] = { "放进", "放到", "放在", "放上", "放入", "加入", "加到", "加进",
+                                      "拖进", "拖到", "扔进", "丢进", "塞进", "打开", "开", "上", "到",
+                                      "进", "放", "加", "拖", "塞", "扔", "丢", "里", "中", "的" };
+        chg = 1;
+        while (chg) {
+            chg = 0;
+            size_t l = strlen(nm);
+            for (unsigned i = 0; i < sizeof tail / sizeof tail[0]; i++) {
+                size_t tl = strlen(tail[i]);
+                if (l >= tl && !strcmp(nm + l - tl, tail[i])) {
+                    nm[l - tl] = 0;
+                    while (l > 1 && nm[l - 2] == ' ') { nm[l - 2] = 0; l--; }
+                    chg = 1;
+                    break;
+                }
+            }
+        }
+        if (nm[0]) { snprintf(step, (size_t)sz, "stage %s", nm); return 1; }
+        return 0;
+    }
 
     // 顺序很重要：长词先判
     if (KW("点两下") || KW("双击")) {
@@ -635,6 +685,8 @@ static int exRunStep(const char *step, char *out, int sz) {
         return 0;
     }
     if (!strcmp(verb, "open")) return exRunOpen(rest, out, sz);
+    // 1.8.49：把某个 App 放进舞台
+    if (!strcmp(verb, "stage")) return exRunStage(rest, out, sz);
     if (!strcmp(verb, "act")) {
         char app[96], text[160];
         app[0] = text[0] = 0;
@@ -1045,6 +1097,14 @@ int SBUiExec(const char *json, char *out, int outSz) {
     else if (!strcmp(verb, "swipe")) snprintf(step, sizeof step, "swipe %.0f %.0f %.0f %.0f %d", x, y, x2, y2, (int)ms);
     else if (!strcmp(verb, "home")) snprintf(step, sizeof step, "home");
     else if (!strcmp(verb, "back")) snprintf(step, sizeof step, "back");
+    else if (!strcmp(verb, "stage")) snprintf(step, sizeof step, "stage %s", app);
+
+    // 1.8.49：把 App 放进舞台
+    if (!strcmp(verb, "stage")) {
+        int rc = exRunStage(app[0] ? app : text, out, outSz);
+        if (rc == 0 && strstr(out, "\"ok\":1")) goto trace;
+        return 0;
+    }
 
     if (!strcmp(verb, "where")) { exRunWhere(out, outSz); return 0; }
     if (!strcmp(verb, "home")) { exRunHome(out, outSz); goto trace; }
