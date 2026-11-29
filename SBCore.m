@@ -934,12 +934,13 @@ static void *sbUiThread(void *p) {
     SBUiJob *j = (SBUiJob *)p;
     char out[1500];
     out[0] = 0;
-    // 1.8.48：动作前先等 Siri 面板从屏幕上收走（最多 2 秒），否则面板挡住 App，
-    // 触摸打在 Siri 上、whereami 也会判成 home，动作全废。
+    // 1.8.69：keep_siri 下 Siri 面板不会真收，直接盖住 App，触摸会打在面板上。
+    // 改法：动作执行期间把面板的窗口 hidden 起来（不销毁、不退出会话），
+    // 执行完再显示回来，回灌答案还能落在原来那块面板上。
     if (SBSiriVisible()) {
-        SBLogSync("UI wait siri hide step=%d", j->depth);
-        for (int i = 0; i < 20 && SBSiriVisible(); i++) usleep(100000);
-        SBLogSync("UI siri hidden=%d step=%d", SBSiriVisible() ? 0 : 1, j->depth);
+        SBLogSync("UI siri window hide step=%d", j->depth);
+        int hid = SBSiriPresentHide();
+        SBLogSync("UI siri window hidden=%d step=%d", hid, j->depth);
     }
     SBUiExec(j->json, out, (int)sizeof out);
 
@@ -971,6 +972,9 @@ static void *sbUiThread(void *p) {
     }
 
     SBLogSync("UI done step=%d out=%s", j->depth, out);
+
+    // 1.8.69：动作跑完，把 Siri 面板显示回来，后面回灌的答案才有地方上屏
+    if (SBSiriPresentShow()) SBLogSync("UI siri window show step=%d", j->depth);
 
     // 1.8.62：跑完先跟看门狗对一次账。若它已经判定超时（*done=1），这里不再回灌，
     // 否则一句超时话 + 一份迟到结果会一起进 Siri。
