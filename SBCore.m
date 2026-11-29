@@ -754,117 +754,13 @@ static const char *sbJsonStr(const char *json, const char *key, int keylen, char
         }
         buf[n] = 0;
         return buf;
-    }
-    return NULL;
 }
 
-// ============ 1.8.78：通道乙改用系统 Siri 语音引擎 ============
-// 1.8.77 用 AVSpeechSynthesizer：queue 成功但没出声，之后第二次命令把 SpringBoard
-// 主线程拖死，watchdog 74 秒后 -9（SpringBoard-2026-11-29-213218.ips：
-// "unresponsive dispatch queue(s): com.apple.main-thread"）。整段撤掉。
-// 改用 VoiceServices 的 VSSpeechSynthesizer——Siri 自己就靠它发声，本来就在本进程可用。
-// 仍然只在主 run loop 上调用；每一步先确认选择器存在，找不到就老老实实打日志退出。
-static id g_vsSynth = nil;
-static int g_ttsLoaded = 0;
-static int g_ttsProbed = 0;
-
-// 1.8.79：只扫 VSSpeechSynthesizer / VSSpeechRequest 两个类的方法表（各限 40 条），
-// 不再做全量枚举。目的：iOS 17 把发声入口从 startSpeakingString* 换成了别的东西。
-static void sbTtsDumpMethods(id obj, Class c, const char *tag, int max) {
-    unsigned n = 0;
-    Method *ms = class_copyMethodList(c, &n);
-    SBLogSync("TTS %s n=%u", tag, n);
-    for (unsigned i = 0; i < n && (int)i < max; i++) {
-        SEL sel = method_getName(ms[i]);
-        const char *nm = sel ? sel_getName(sel) : "?";
-        SBLogSync("TTS %s[%u]=%s", tag, i, nm);
-    }
-    free(ms);
-}
-
-void SBTtsSpeak(const char *text) {
-    if (!text || !*text) return;
-    if (!g_ttsLoaded) {
-        g_ttsLoaded = 1;
-        dlopen("/System/Library/PrivateFrameworks/VoiceServices.framework/VoiceServices", RTLD_LAZY);
-    }
-    char *copy = strdup(text);
-    if (!copy) return;
-    CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{
-        Class vsCls = objc_getClass("VSSpeechSynthesizer");
-        Class rqCls = objc_getClass("VSSpeechRequest");
-        SBLogSync("TTS cls vs=%d req=%d len=%lu", vsCls ? 1 : 0, rqCls ? 1 : 0,
-                  (unsigned long)strlen(copy));
-        if (!vsCls) { free(copy); return; }
-        if (!g_vsSynth) {
-            g_vsSynth = ((id (*)(id, SEL))objc_msgSend)(
-                ((id (*)(id, SEL))objc_msgSend)((id)vsCls, sel_registerName("alloc")),
-                sel_registerName("init"));
-        }
-        if (!g_vsSynth) { SBLogSync("TTS vs alloc fail"); free(copy); return; }
-        if (!g_ttsProbed) {
-            g_ttsProbed = 1;
-            const char *sels[] = { "startSpeakingString:",
-                                   "startSpeakingString:toAudioDeviceID:",
-                                   "startSpeakingString:withLanguageID:",
-                                   "startSpeakingRequest:", "startSpeakingRequest:reply:",
-                                   "setVoice:", "setDelegate:", "stopSpeakingAtBoundary:" };
-            for (int i = 0; i < 8; i++)
-                SBLogSync("TTS sel %s=%d", sels[i],
-                          SBHasSelC(g_vsSynth, sels[i]) ? 1 : 0);
-            sbTtsDumpMethods(g_vsSynth, vsCls, "vs", 40);
-            if (rqCls) sbTtsDumpMethods(nil, rqCls, "rq", 40);
-        }
-        id s = SBStr(copy);
-        int done = 0;
-        // 新 API：VSSpeechRequest + startSpeakingRequest:
-        if (s && rqCls && SBHasSelC(g_vsSynth, "startSpeakingRequest:")) {
-            id req = ((id (*)(id, SEL))objc_msgSend)(
-                ((id (*)(id, SEL))objc_msgSend)((id)rqCls, sel_registerName("alloc")),
-                sel_registerName("init"));
-            if (req) {
-                const char *txtSel[] = { "setText:", "setString:", "setSpeechString:" };
-                for (int i = 0; i < 3 && SBHasSelC(req, (char *)txtSel[i]); i++) {
-                    if (SBHasSelC(req, (char *)txtSel[i])) {
-                        ((void (*)(id, SEL, id))objc_msgSend)(req,
-                            sel_registerName(txtSel[i]), s);
-                        SBLogSync("TTS req %s ok", txtSel[i]);
-                        break;
-                    }
-                }
-                if (SBHasSelC(req, "setLanguageCode:"))
-                    ((void (*)(id, SEL, id))objc_msgSend)(req,
-                        sel_registerName("setLanguageCode:"), SBStr("zh-CN"));
-                if (SBHasSelC(req, "setVoice:"))
-                    ((void (*)(id, SEL, id))objc_msgSend)(req,
-                        sel_registerName("setVoice:"), SBStr("zh-CN"));
-                if (SBHasSelC(req, "setShouldSpeakInAudibleVoice:"))
-                    ((void (*)(id, SEL, BOOL))objc_msgSend)(req,
-                        sel_registerName("setShouldSpeakInAudibleVoice:"), YES);
-                id r = ((id (*)(id, SEL, id))objc_msgSend)(g_vsSynth,
-                    sel_registerName("startSpeakingRequest:"), req);
-                SBLogSync("TTS call req ret=%p", (void *)r);
-                done = 1;
-            } else {
-                SBLogSync("TTS req alloc fail");
-            }
-        } else if (s && SBHasSelC(g_vsSynth, "startSpeakingString:withLanguageID:")) {
-            ((void (*)(id, SEL, id, id))objc_msgSend)(g_vsSynth,
-                sel_registerName("startSpeakingString:withLanguageID:"), s, SBStr("zh-CN"));
-            done = 1;
-            SBLogSync("TTS call lang");
-        } else if (s && SBHasSelC(g_vsSynth, "startSpeakingString:")) {
-            ((void (*)(id, SEL, id))objc_msgSend)(g_vsSynth,
-                sel_registerName("startSpeakingString:"), s);
-            done = 1;
-            SBLogSync("TTS call plain");
-        }
-        if (done) SBLogSync("TTS queued");
-        else SBLogSync("TTS no sel");
-        free(copy);
-    });
-    CFRunLoopWakeUp(CFRunLoopGetMain());
-}
+// 1.8.80：撤掉全部本地朗读。
+// 1.8.77 AVSpeechSynthesizer：queue 了但静默，且之后第二次命令把主线程拖死（watchdog -9）。
+// 1.8.79 VSSpeechSynthesizer：startSpeakingRequest:=1、VSSpeechRequest.setText: 都在，
+// 但一碰这套栈主线程就停住（日志打在 TTS rq[22] 之后彻底断掉，setText 都没走到）。
+// 两条引擎同一性质，停止尝试。面板不可见时结果只入库，等下一次面板出现补显。
 
 // ============ 1.8.76：结果仓（结果与面板解耦，第一层） ============
 // 目标：答案先入库，再决定能不能上屏。
@@ -953,11 +849,10 @@ static int sbResGate(unsigned long task, const char *text, const char *kind) {
     if (!vis) {
         SBLogSync("RES hold task=%lu kind=%s len=%lu siri=0 pvcstate=%ld",
                   task, kind, (unsigned long)len, st);
-        // 1.8.77：首句（part）只是前缀，不重复念；完整结果才朗读
+        // 1.8.80：不再本地朗读（AVSpeech 静默+拖死主线程，VSSpeech 一碰就停住）。
+        // 完整结果只入库，等下一次面板出现时补显。
         if (kind && strcmp(kind, "part") != 0) {
-            SBTtsSpeak(text);
             SBFlushHeldReply();
-            SBLogSync("RES tts task=%lu kind=%s modo=local", task, kind);
         }
         return 0;
     }
@@ -970,6 +865,42 @@ static int sbResGate(unsigned long task, const char *text, const char *kind) {
     SBLogSync("RES show task=%lu kind=%s len=%lu pvcstate=%ld",
               task, kind, (unsigned long)len, st);
     return 1;
+}
+
+// 1.8.80：补显。只在“面板可见 + 手上有一条活的 conn + 正在提交新结果”这三件事同时成立时，
+// 把仓里最老的一条待展示结果补一发。时机跟正常上屏完全一致，不额外创造提交路径。
+static void sbResReplayPending(id conn) {
+    if (!conn) return;
+    char buf[600];
+    buf[0] = 0;
+    unsigned long task = 0;
+    long age = 0;
+    pthread_mutex_lock(&g_resMx);
+    int idx = -1;
+    time_t best = 0;
+    for (int i = 0; i < SB_RES_MAX; i++) {
+        SBResultRec *r = &g_res[i];
+        if (!r->text || r->shown) continue;
+        if (r->kind[0] && strcmp(r->kind, "part") == 0) continue;
+        if (idx < 0 || r->at < best) { idx = i; best = r->at; }
+    }
+    if (idx >= 0) {
+        SBResultRec *r = &g_res[idx];
+        snprintf(buf, sizeof buf, "%s", r->text);
+        task = r->task;
+        age = (long)(time(NULL) - r->at);
+        free(r->text);
+        r->text = NULL;
+        r->shown = 1;
+    }
+    pthread_mutex_unlock(&g_resMx);
+    if (!buf[0]) return;
+    id t = SBStr(buf);
+    if (!t) { SBLogSync("RES replay str nil task=%lu", task); return; }
+    id cmd = SBAceAddViews(t);
+    SBLogSync("RES replay task=%lu len=%lu age=%lds cmd=%d",
+              task, (unsigned long)strlen(buf), age, cmd ? 1 : 0);
+    if (cmd) SBSubmitAceNoFlush(cmd, conn);
 }
 
 // 1.6.7：动作类回答统一用一句自造文本收尾（不念模型给的 JSON）。
@@ -988,6 +919,7 @@ static void sbSayRun(void *p) {
     SBLogSync("SAY %s", j->text);
     id t = SBStr(j->text);
     if (t && sbResGate(g_taskId, j->text, "say")) {
+        sbResReplayPending(j->conn);   // 1.8.80：先把欠着的那条补显
         id cmd = SBAceAddViews(t);
         if (cmd) SBSubmitAce(cmd, j->conn);
         else SBFlushHeldReply();   // 1.6.9：ACE 没造出来时兜底结账，别把窗口挂到 12 秒超时
@@ -1533,6 +1465,7 @@ static void SBDoAnswer(void *ctx) {
                 }
             }
             if (a && sbResGate(g_taskId, a, "final")) {
+                sbResReplayPending(job->conn);   // 1.8.80：先把欠着的那条补显
                 id cmd = SBAceAddViewsSplitRef(job->answer, speak, g_partRef);
                 if (g_partRef) SBLogSync("ACE ref reuse=%d", cmd ? 1 : 0);
                 if (cmd) SBSubmitAce(cmd, job->conn);
