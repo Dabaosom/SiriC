@@ -1602,7 +1602,15 @@ static void SBOnText(id text, id conn) {
             SBLogSync("RT #%lu <%s> -> native(%s)", rid, t, why);
             return;
         } else {
-            SBLogSync("RT #%lu <%s> -> ai", rid, t);
+            // 1.8.81：AI 分支里先过一遍本地白名单，只判定不执行（结论进日志）
+            char qact[16], qarg[128];
+            if (SBQuickClassify(t, qact, (int)sizeof qact, qarg, (int)sizeof qarg)) {
+                SBLogSync("RT #%lu <%s> -> quick(%s|%s)", rid, t, qact, qarg);
+            } else if (SBQuickSensitive(t)) {
+                SBLogSync("RT #%lu <%s> -> cloud(sensitive)", rid, t);
+            } else {
+                SBLogSync("RT #%lu <%s> -> ai", rid, t);
+            }
         }
     }
 #if SB_STAGE >= 3
