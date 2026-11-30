@@ -289,19 +289,33 @@ static int exRunAct(const char *app, const char *text, char *out, int sz) {
 static int exRunOpen(const char *app, char *out, int sz) {
     char cmd[320], state[16], name[64];
     int pid = 0;
+    state[0] = 0; name[0] = 0;
     if (!app || !app[0]) { exSet(out, sz, "{\"ok\":0,\"err\":\"need-app\"}"); return 0; }
     snprintf(cmd, sizeof cmd, "openapp %s", app);
     SBAxisExec(cmd);
     exSleepMs(4500);
     SBAxisExec("whereami");
-    if (!exReadWhere(state, sizeof state, &pid, name, sizeof name)) {
+    int haveWhere = exReadWhere(state, sizeof state, &pid, name, sizeof name);
+    int landed = haveWhere && (strcmp(state, "app") == 0);
+    // 1.8.83：keep_siri=1 会让 Siri 面板在启动后重新盖上来，whereami 的三点命中全部
+    // 落在 SpringBoard 上，于是把「微信已经起来了」读成 home，判失败 → 回灌模型重试，
+    // 一轮里冒出好几个 TASK 编号。openapp 自己「界面树 n>0」的 launched-confirmed
+    // 是更硬的证据（实测微信 n=18、pid 正常），用它兜住面板遮挡这种情况。
+    if (!landed) {
+        char raw[512];
+        if (exReadFile(SB_HOME_DIR "/ax_launch.json", raw, (int)sizeof raw) &&
+            strstr(raw, "\"launched-confirmed\"")) {
+            SBLogSync("UI open landed-by=launchfile where=%s", haveWhere ? state : "none");
+            landed = 1;
+        }
+    }
+    if (!haveWhere && !landed) {
         exSet(out, sz, "{\"ok\":0,\"err\":\"no-where-file\"}");
         return 0;
     }
-    int landed = !strcmp(state, "app");
     if (pid > 0) { g_lastPid = pid; if (name[0]) snprintf(g_lastApp, sizeof g_lastApp, "%s", name); }
     snprintf(out, (size_t)sz, "{\"ok\":%d,\"state\":\"%s\",\"pid\":%d,\"app\":\"%s\",\"want\":\"%s\"}",
-             landed, state, pid, name, app);
+             landed, haveWhere ? state : "unknown", pid, name, app);
     return 0;
 }
 
