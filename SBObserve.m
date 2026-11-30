@@ -316,10 +316,28 @@ static void sbObsPvcDidLoad(id self, SEL _cmd) {
     if (g_obsPvcDidLoad) ((void (*)(id, SEL))g_obsPvcDidLoad)(self, _cmd);
 }
 
+// 1.8.99：只读，打印对象类名 + description 前 240 字符。
+// 用途：抓住系统"真实唤醒 Siri"时传进 presentationRequestedWithPresentationOptions:requestOptions:
+// 的那两个对象到底是什么类，用来照着造，不再靠猜。
+static void sbObsObjBrief(const char *tag, id o) {
+    if (!o) { SBLogSync("OBS %s nil", tag); return; }
+    const char *cn = object_getClassName(o);
+    id d = nil;
+    if ([o respondsToSelector:@selector(description)]) d = [o description];
+    char buf[300];
+    buf[0] = 0;
+    if (d && [d isKindOfClass:[NSString class]]) {
+        const char *ds = [d UTF8String];
+        snprintf(buf, sizeof buf, "%.240s", ds ? ds : "");
+    }
+    SBLogSync("OBS %s cls=%s desc=%s", tag, cn ? cn : "?", buf);
+}
+
 static void sbObsPvcPresent(id self, SEL _cmd, id opts, id req) {
     g_presentVC = self;
-    SBLogSync("OBS pvc present opts=%d req=%d",
-              opts ? 1 : 0, req ? 1 : 0);
+    SBLogSync("OBS pvc present opts=%d req=%d", opts ? 1 : 0, req ? 1 : 0);
+    sbObsObjBrief("pvc opts", opts);
+    sbObsObjBrief("pvc req", req);
     if (g_obsPvcPresent) ((void (*)(id, SEL, id, id))g_obsPvcPresent)(self, _cmd, opts, req);
 }
 
