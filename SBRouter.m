@@ -43,6 +43,24 @@ int SBRoutePlan(id text, char *why, int whySz, char *scName, int scSz) {
     if (!s || !*s) return SB_ROUTE_AI;
 
     // ① 快捷指令（精确名 / 触发词 + 名单），命中就本地跑，不经 AI
+    // 1.8.104：复制 / 粘贴 / 剪切是系统自带能力，必须先放行给原生，
+    // 否则名单里只要有名字带「复制」「剪贴板」的快捷指令，一撞上就把指令跑起来了
+    // （实测用户说「复制到剪切板」「粘贴」直接呼出快捷指令）。
+    {
+        static const char *kClip[] = { "复制", "粘贴", "剪切", "拷贝", "剪贴板", NULL };
+        static const char *kClipQ[] = { "怎么", "为什么", "如何", "是什么", NULL };
+        int hitClip = 0, askHow = 0;
+        for (int i = 0; kClip[i]; i++) if (strstr(s, kClip[i])) { hitClip = 1; break; }
+        if (hitClip) {
+            for (int i = 0; kClipQ[i]; i++) if (strstr(s, kClipQ[i])) { askHow = 1; break; }
+            if (!askHow) {
+                SBLog("ROUTE native clip <%.24s>", s);
+                if (why) snprintf(why, (size_t)whySz, "clip-native");
+                SBCoolClear();
+                return SB_ROUTE_NATIVE;
+            }
+        }
+    }
     const char *sc = SBShortcutMatchName(s);
     if (sc && sc[0]) {
         if (scName) snprintf(scName, (size_t)scSz, "%s", sc);
@@ -342,10 +360,23 @@ BOOL SBRouteNative(id text) {
 
     // ② App 名 + 动作动词
     sbLoadApps();
+    // 1.8.104：正在某个 App 里做接续任务时，句中出现别的 App 名不再判 native。
+    // 实测「搜索和平精英」被判成 app:和平精英+搜索 → 交系统 → SAUIAppPunchOut → 跳 App Store。
+    // 这里只有明确以「打开/用/拿」开头，才允许 native 接管。
+    int contBusy = SBActAppName()[0] ? 1 : 0;
+    int hasOpenVerb = 0;
+    for (int ov = 0; kOpenVerb[ov]; ov++) {
+        size_t on = strlen(kOpenVerb[ov]);
+        if (!strncmp(s, kOpenVerb[ov], on)) { hasOpenVerb = 1; break; }
+    }
     if (g_appCount > 0) {
         for (int a = 0; a < g_appCount; a++) {
             const char *nm = g_apps[a];
             if (!strstr(s, nm)) continue;
+            if (contBusy && !hasOpenVerb) {
+                SBLog("ROUTE skip native app %s (continuation)", nm);
+                break;
+            }
             for (int v = 0; kVerb[v]; v++) {
                 if (strstr(s, kVerb[v])) {
                     SBLog("ROUTE app %s verb %s", nm, kVerb[v]);
