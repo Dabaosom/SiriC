@@ -403,3 +403,79 @@ BOOL SBRouteNativeQuery(id text) {
     sbWhySet(why);
     return YES;
 }
+
+// ===== 1.8.81 本地快速分流（白名单，只判定不执行）=====
+// 目的：把「打开某 App / 点某按钮 / 回桌面」这类无歧义指令在规则层就认出来，
+// 不让它们进模型。实测 FunctionGemma 会拒「购买/发送」这类词，所以这里走白名单：
+// 认不出的句子一律不命中，交给下游（云端），而不是靠模型自己判断该不该做。
+// 注意方向：这里是「能做才放行」，不是「像危险才拦」，所以专有名词越离谱越安全。
+
+static const char *kQuickSens[] = {
+    "支付", "付款", "购买", "下单", "确认订单", "转账", "红包",
+    "发送", "发送给", "删除", "退款", "充值", "缴费", "还款", NULL
+};
+
+BOOL SBQuickSensitive(const char *s) {
+    if (!s) return NO;
+    for (int i = 0; kQuickSens[i]; i++) if (strstr(s, kQuickSens[i])) return YES;
+    return NO;
+}
+
+// 返回 1=命中白名单（act/arg 有值），0=未命中。
+// act: "open" / "tap" / "home" / "swipe"
+int SBQuickClassify(const char *raw, char *act, int actSz, char *arg, int argSz) {
+    if (act && actSz > 0) act[0] = 0;
+    if (arg && argSz > 0) arg[0] = 0;
+    if (!raw || !*raw) return 0;
+    const char *s = SBStripWake(raw);
+    if (!s || !*s) return 0;
+    size_t n = strlen(s);
+    if (n > 24) return 0;                 // 长句不可信，交云端
+
+    // ① 回桌面
+    if (strstr(s, "桌面") || strstr(s, "主屏") || strstr(s, "主屏幕") ||
+        !strcmp(s, "退出") || !strcmp(s, "退出去")) {
+        if (n <= 12) { if (act) snprintf(act, actSz, "home"); return 1; }
+    }
+
+    // ② 打开 X —— 必须落在已装 App 上才算，避免「打开我看看」这类误判
+    static const char *kOpenV[] = { "打开", "启动", "进入", "开启", NULL };
+    for (int i = 0; kOpenV[i]; i++) {
+        size_t m = strlen(kOpenV[i]);
+        if (strncmp(s, kOpenV[i], m) != 0) continue;
+        const char *rest = s + m;
+        if (!*rest || strlen(rest) > 16) break;
+        if (SBQuickSensitive(rest) || strstr(rest, "的")) break;
+        sbLoadApps();
+        for (int a = 0; a < g_appCount; a++) {
+            if (!strcmp(rest, g_apps[a]) || strstr(g_apps[a], rest) || strstr(rest, g_apps[a])) {
+                if (act) snprintf(act, actSz, "open");
+                if (arg) snprintf(arg, argSz, "%s", g_apps[a]);
+                return 1;
+            }
+        }
+        break;
+    }
+
+    // ③ 点 X —— 无法核对目标是否存在，只用长度与敏感词设防
+    static const char *kTapV[] = { "点击", "点一下", "点开", "按一下", "戳一下", NULL };
+    for (int i = 0; kTapV[i]; i++) {
+        size_t m = strlen(kTapV[i]);
+        if (strncmp(s, kTapV[i], m) != 0) continue;
+        const char *rest = s + m;
+        if (!*rest || strlen(rest) > 10) break;
+        if (SBQuickSensitive(rest) || strstr(rest, "的")) break;
+        if (act) snprintf(act, actSz, "tap");
+        if (arg) snprintf(arg, argSz, "%s", rest);
+        return 1;
+    }
+
+    // ④ 滑动
+    if (strstr(s, "往上划") || strstr(s, "往下划") || strstr(s, "上翻") ||
+        strstr(s, "下翻") || strstr(s, "翻页")) {
+        if (act) snprintf(act, actSz, "swipe");
+        if (arg) snprintf(arg, argSz, "%s", strstr(s, "上") ? "up" : "down");
+        return 1;
+    }
+    return 0;
+}
