@@ -415,6 +415,19 @@ static const char *kQuickSens[] = {
     "发送", "发送给", "删除", "退款", "充值", "缴费", "还款", NULL
 };
 
+// 去尾部空白与语气词（「看一眼」「一下」「吧」）。语音识别每句都带尾空格，
+// 1.8.81 实测 quick(tap|确定 ) 带着空格传给执行层，会匹配不到控件。
+static void sbQuickTrimTail(char *s) {
+    size_t n = strlen(s);
+    while (n > 0 && (s[n-1] == ' ' || s[n-1] == '\t' || s[n-1] == '\n' || s[n-1] == '\r')) s[--n] = 0;
+    static const char *kTail[] = { "看一眼", "看一下", "一下吧", "一下", "看看", "看下", "吧", NULL };
+    for (int i = 0; kTail[i]; i++) {
+        size_t m = strlen(kTail[i]);
+        if (n >= m && strcmp(s + n - m, kTail[i]) == 0) { n -= m; s[n] = 0; break; }
+    }
+    while (n > 0 && (s[n-1] == ' ' || s[n-1] == '\t')) s[--n] = 0;
+}
+
 BOOL SBQuickSensitive(const char *s) {
     if (!s) return NO;
     for (int i = 0; kQuickSens[i]; i++) if (strstr(s, kQuickSens[i])) return YES;
@@ -430,7 +443,7 @@ int SBQuickClassify(const char *raw, char *act, int actSz, char *arg, int argSz)
     const char *s = SBStripWake(raw);
     if (!s || !*s) return 0;
     size_t n = strlen(s);
-    if (n > 24) return 0;                 // 长句不可信，交云端
+    if (n > 48) return 0;                 // 长句不可信，交云端（16 个中文字以内）
 
     // ① 回桌面
     if (strstr(s, "桌面") || strstr(s, "主屏") || strstr(s, "主屏幕") ||
@@ -438,23 +451,32 @@ int SBQuickClassify(const char *raw, char *act, int actSz, char *arg, int argSz)
         if (n <= 12) { if (act) snprintf(act, actSz, "home"); return 1; }
     }
 
-    // ② 打开 X —— 必须落在已装 App 上才算，避免「打开我看看」这类误判
+    // ② 打开 X —— 只判句式，不查 App 名表。
+    // 1.8.82：localizedName 对「微信」返回的不是中文名（1.6.69 已记录），
+    // 拿表去匹配等于把微信这类主力 App 全排除；而执行层的 axBundleForName
+    // 能把「微信」正确映射到 com.tencent.xin。名字原样交下去即可。
     static const char *kOpenV[] = { "打开", "启动", "进入", "开启", NULL };
+    static const char *kSkipObj[] = { "通知", "控制中心", "蓝牙", "飞行模式", "设置",
+                                      "无线", "wifi", "wi-fi", "蜂窝", "热点",
+                                      "勿扰", "手电筒", "亮度", "音量", NULL };
     for (int i = 0; kOpenV[i]; i++) {
         size_t m = strlen(kOpenV[i]);
         if (strncmp(s, kOpenV[i], m) != 0) continue;
-        const char *rest = s + m;
-        if (!*rest || strlen(rest) > 16) break;
+        char rest[64];
+        snprintf(rest, sizeof rest, "%s", s + m);
+        sbQuickTrimTail(rest);
+        size_t rn = strlen(rest);
+        if (rn == 0 || rn > 24) break;
         if (SBQuickSensitive(rest) || strstr(rest, "的")) break;
-        sbLoadApps();
-        for (int a = 0; a < g_appCount; a++) {
-            if (!strcmp(rest, g_apps[a]) || strstr(g_apps[a], rest) || strstr(rest, g_apps[a])) {
-                if (act) snprintf(act, actSz, "open");
-                if (arg) snprintf(arg, argSz, "%s", g_apps[a]);
-                return 1;
-            }
-        }
-        break;
+        int asciiOnly = 1;
+        for (size_t k = 0; k < rn; k++) if ((unsigned char)rest[k] >= 0x80) { asciiOnly = 0; break; }
+        if (asciiOnly ? (rn < 2) : (rn < 6)) break;   // 中文至少两个字
+        int skip = 0;
+        for (int k = 0; kSkipObj[k]; k++) if (strstr(rest, kSkipObj[k])) { skip = 1; break; }
+        if (skip) break;
+        if (act) snprintf(act, actSz, "open");
+        if (arg) snprintf(arg, argSz, "%s", rest);
+        return 1;
     }
 
     // ③ 点 X —— 无法核对目标是否存在，只用长度与敏感词设防
@@ -462,8 +484,10 @@ int SBQuickClassify(const char *raw, char *act, int actSz, char *arg, int argSz)
     for (int i = 0; kTapV[i]; i++) {
         size_t m = strlen(kTapV[i]);
         if (strncmp(s, kTapV[i], m) != 0) continue;
-        const char *rest = s + m;
-        if (!*rest || strlen(rest) > 10) break;
+        char rest[64];
+        snprintf(rest, sizeof rest, "%s", s + m);
+        sbQuickTrimTail(rest);
+        if (!*rest || strlen(rest) > 12) break;
         if (SBQuickSensitive(rest) || strstr(rest, "的")) break;
         if (act) snprintf(act, actSz, "tap");
         if (arg) snprintf(arg, argSz, "%s", rest);
