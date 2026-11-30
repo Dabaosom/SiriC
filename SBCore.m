@@ -13,6 +13,7 @@
 #include <errno.h>
 #include <time.h>
 #include <unistd.h>
+#include <fcntl.h>
 
 // ============ 日志（纯 C） ============
 // 通道：32 槽 notify，com.doubao.nd2test 还原后写 /var/mobile/Documents/aiassist/text.log
@@ -1856,6 +1857,31 @@ static int sbProbeRequested(void) {
 
 __attribute__((constructor))
 static void SBBoot(void) {
+    // 1.8.90：注入探针。SiriBridge.plist 现在多了 assistantd 这条 filter，
+    // 用来验证 RootHide 能不能把 dylib 注进 Siri 的 daemon。
+    // 非 SpringBoard 进程只写一行证据、然后立刻返回 ——
+    // 绝不能跑下面的 hook/AX/Touch，那套是 SpringBoard 专用的，在 daemon 里必崩。
+    {
+        const char *pn = getprogname();
+        if (!pn || strcmp(pn, "SpringBoard") != 0) {
+            char b[192];
+            struct timeval tv;
+            gettimeofday(&tv, NULL);
+            int n = snprintf(b, sizeof b, "%ld AD_INJECTED proc=%s pid=%d ver=190\n",
+                             (long)tv.tv_sec, pn ? pn : "?", (int)getpid());
+            const char *paths[] = {
+                "/var/mobile/Library/Caches/sb_ad_probe.log",
+                "/var/mobile/Library/SiriBridge/sb_ad_probe.log",
+                "/tmp/sb_ad_probe.log",
+                NULL
+            };
+            for (int i = 0; paths[i]; i++) {
+                int fd = open(paths[i], O_WRONLY | O_CREAT | O_APPEND, 0644);
+                if (fd >= 0) { ssize_t w = write(fd, b, (size_t)n); (void)w; close(fd); }
+            }
+            return;
+        }
+    }
     sbStageMarker(0x5B01);
 
     Class conn = objc_getClass("AFConnection");
