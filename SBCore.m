@@ -1740,24 +1740,39 @@ static void *sbGesThread(void *p) {
     return NULL;
 }
 
-// 1.8.105：手势方向归一 —— 不再逐字面 strstr，全部走同音容错
-// 「上滑 / 上华 / 上划 / 上画」「下滑 / 下华 / 下划」都能落到同一个方向。
+// 1.8.106：手势判定收紧 —— 老写法拿 2 字关键词做「容错 1 字」的模糊包含，
+// 误报面太大：实测「看一下美团里」被判成 down（"下美" vs "下翻" 只差一个字），
+// 于是在主屏往下滑 → 打开搜索 → 出现联系人建议，看起来就像"被听成联系人"。
+// 现在改成：「有动作字 + 有方向字」两条同时成立才算手势。
 static int sbGesDir(const char *p, int inTask) {
-    static const char *kDown[] = { "往下", "向下", "下翻", "下滑", "下滚", "下划", NULL };
-    static const char *kUp[]   = { "往上", "向上", "上翻", "上滑", "上滚", "上划", NULL };
-    static const char *kLeft[] = { "往左", "向左", "左滑", NULL };
-    static const char *kRight[]= { "往右", "向右", "右滑", NULL };
-    static const char *kBack[] = { "返回", "后退", "退回去", "滑回去", NULL };
-    static const char *kHome[] = { "回桌面", "回主屏", "回首页", "回到桌面", NULL };
-    for (int i = 0; kDown[i]; i++)  if (SBFuzzyContains(p, kDown[i]))  return 1;
-    for (int i = 0; kUp[i]; i++)    if (SBFuzzyContains(p, kUp[i]))    return 0;
-    for (int i = 0; kLeft[i]; i++)  if (SBFuzzyContains(p, kLeft[i]))  return 2;
-    for (int i = 0; kRight[i]; i++) if (SBFuzzyContains(p, kRight[i])) return 3;
-    for (int i = 0; kBack[i]; i++)  if (SBFuzzyContains(p, kBack[i]))  return 4;
-    for (int i = 0; kHome[i]; i++)  if (SBFuzzyContains(p, kHome[i]))  return 5;
-    // 接续态特有：ASR 把「往上滑」听成「晚上好 / 晚上滑 / 晚上话」
-    if (inTask && (SBFuzzyContains(p, "晚上好") || strstr(p, "晚上滑") || strstr(p, "晚上话")))
-        return 0;
+    if (!p || !*p) return -1;
+    // 长句不猜（12 个汉字以上一定是正常指令，不是手势）
+    if (strlen(p) > 36) return -1;
+
+    static const char *kAct[] = { "滑", "划", "华", "画", "花", "翻", "滚", "扫", "推", NULL };
+    int hasAct = 0;
+    for (int i = 0; kAct[i]; i++) if (strstr(p, kAct[i])) { hasAct = 1; break; }
+
+    static const char *kHome[] = { "桌面", "主屏", "首页", NULL };
+    for (int i = 0; kHome[i]; i++) if (strstr(p, kHome[i])) return 5;
+    if (strstr(p, "返回") || strstr(p, "退回")) return 4;
+
+    if (!hasAct) {
+        // 接续态特有：ASR 把「往上滑」听成「晚上好 / 晚上滑」
+        if (inTask && (strstr(p, "晚上好") || strstr(p, "晚上谈话"))) return 0;
+        return -1;
+    }
+
+    const char *pu = strstr(p, "上");
+    const char *pd = strstr(p, "下");
+    const char *pl = strstr(p, "左");
+    const char *pr = strstr(p, "右");
+    // 同时出现上下时按后出现的为准（「从上往下」→ down）
+    if (pu && pd) return (pd > pu) ? 1 : 0;
+    if (pd) return 1;
+    if (pu) return 0;
+    if (pl) return 2;
+    if (pr) return 3;
     return -1;
 }
 
@@ -1865,6 +1880,33 @@ static int sbContSearchTry(const char *s) {
     return 1;
 }
 
+// 1.8.106：「用AI执行…」显式前缀 —— 用户手动指定这一句只走云端模型，
+// 跳过本机手势/收尾/接续搜索，也跳过系统的原生规则（防止「往上滑」被系统当找人）。
+// 命中返回去掉前缀后的正文，未命中返回 NULL。
+static const char *sbForceAIPrefix(const char *s) {
+    if (!s || !*s) return NULL;
+    const char *p = SBStripWake(s);
+    if (!p || !*p) return NULL;
+    static const char *K[] = {
+        "用AI执行", "用ai执行", "让AI执行", "让ai执行", "用AI来执行", "用ai来执行",
+        "交给AI执行", "交给ai执行", "走AI执行", "走ai执行",
+        "AI执行", "ai执行", "用AI", "用ai", "让AI", "让ai", "交给AI", "交给ai", "走AI", "走ai",
+        NULL
+    };
+    for (int i = 0; K[i]; i++) {
+        size_t L = strlen(K[i]);
+        if (strncmp(p, K[i], L) != 0) continue;
+        const char *r = p + L;
+        while (*r == ' ' || *r == '\t') r++;
+        // 只吃掉中文逗号/顿号这类分隔，别把正文第一个字当分隔
+        if ((unsigned char)r[0] == 0xEF && (unsigned char)r[1] == 0xBC && (unsigned char)r[2] == 0x8C) r += 3; // ，
+        if (*r == ',' || *r == ':') r++;
+        while (*r == ' ' || *r == '\t') r++;
+        if (*r) return r;
+    }
+    return NULL;
+}
+
 static void SBOnText(id text, id conn) {
 #if SB_STAGE >= 2
     SBProbeOnce();
@@ -1878,23 +1920,38 @@ static void SBOnText(id text, id conn) {
 #endif
 #if SB_STAGE >= 1
     if (!t || !*t) return;
+    // 1.8.106：显式「用AI执行…」—— 强制只走云端，本地规则与系统原生一律让路
+    int forceAI = 0;
+    {
+        const char *rest = sbForceAIPrefix(t);
+        if (rest) {
+            SBLogSync("TEXT force-ai raw=<%s> rest=<%s>", t, rest);
+            id nt = SBStr(rest);
+            if (nt) { text = nt; t = rest; forceAI = 1; }
+        }
+    }
     // 1.6.19：念读/等答案途中来一句“停”，直接结束本轮（放行回执 → 关窗 → 停念）
-    if (SBInterruptTry(t)) return;
+    if (!forceAI && SBInterruptTry(t)) return;
     // 1.8.101：收尾话（退下/没有了/算了）直接收，不发云端
-    if (sbQuitTry(t)) return;
+    if (!forceAI && sbQuitTry(t)) return;
     // 1.8.104：手势本地直通（上滑/下滑/返回…），不发云端、不等 1.5 秒
-    if (sbGestureTry(t)) return;
+    if (!forceAI && sbGestureTry(t)) return;
     // 1.8.104：接续任务里的「搜索X」在本 App 内直通，避免被判成"搜索某个 App"跳 App Store
-    if (sbContSearchTry(t)) return;
+    if (!forceAI && sbContSearchTry(t)) return;
     // 1.8.60：每句新话先弃掉上一轮（作废在途答案 / 取消网络 / 放行回执 / 清 busy），
     // 否则上一轮的异步结果（快捷指令超时提示、旧 AI 答案）会塞进这一轮的窗口。
     SBAbandonTurn("new text");
     // 1.8.59：统一路由——只问一处，拿到「谁答 + 凭什么」，日志带请求序号。
     // 原来三段 if 各自打 IRX，快捷指令那条甚至先执行再判，出问题没法复盘顺序。
     {
-        char why[96], scName[128];
+        char why[96] = { 0 }, scName[128] = { 0 };
         unsigned long rid = SBRouteNextSeq();
-        int route = SBRoutePlan(text, why, (int)sizeof why, scName, (int)sizeof scName);
+        int route = SB_ROUTE_AI;
+        if (forceAI) {
+            SBLogSync("RT #%lu <%s> -> force-ai", rid, t);
+        } else {
+            route = SBRoutePlan(text, why, (int)sizeof why, scName, (int)sizeof scName);
+        }
         if (route == SB_ROUTE_SHORTCUT) {
             SBLogSync("RT #%lu <%s> -> shortcut(%s)", rid, t, scName);
             if (SBShortcutRunNamed(scName, conn)) return;
@@ -1912,7 +1969,7 @@ static void SBOnText(id text, id conn) {
             // 只会让用户多等 1.5 秒，还会把系统那条原生回答吞掉。这里直接放行：
             // 不请求、不提交答案，并清掉冷却让系统自己的回答能正常上屏。
             char qact[16], qarg[128];
-            if (SBQuickClassify(t, qact, (int)sizeof qact, qarg, (int)sizeof qarg)) {
+            if (!forceAI && SBQuickClassify(t, qact, (int)sizeof qact, qarg, (int)sizeof qarg)) {
                 if (!strcmp(qact, "open") || !strcmp(qact, "home")) {
                     SBLogSync("RT #%lu <%s> -> quick(%s|%s) pass-native", rid, t, qact, qarg);
                     SBCoolClear();
