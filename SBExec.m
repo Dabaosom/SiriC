@@ -216,11 +216,27 @@ static int exRunFind(const char *text, const char *appIn, char *out, int sz) {
 }
 
 static int exRunTapq(const char *text, const char *appIn, char *out, int sz) {
-    char cmd[384], app[96];
-    if (appIn && appIn[0]) snprintf(app, sizeof app, "%s", appIn);
-    else { SBAxisExec("whereami"); exFrontTarget(app, sizeof app); }
+    char cmd[448], app[96], ent[192];
+    // 1.8.105：先剥「第一个/第二条/第3个」—— 老逻辑把整串当 label，
+    // 于是「第一个粮贸街店」永远匹配不到「蜜雪冰城（粮贸街店）」。
+    int ord = SBStripOrdinal(text, ent, sizeof ent);
+    if (ord >= 0) SBLogSync("UI tap ordinal=%d ent='%s' (raw='%s')", ord, ent, text);
+
+    if (appIn && appIn[0]) {
+        snprintf(app, sizeof app, "%s", appIn);
+    } else {
+        // 1.8.105：优先用路由期记下的动作 App（pid 判断不再靠坐标探测，那会命错进程）
+        const char *a = SBActAppName();
+        if (a && a[0]) { snprintf(app, sizeof app, "%s", a); SBLogSync("UI tap app=%s (actApp)", app); }
+        else { SBAxisExec("whereami"); exFrontTarget(app, sizeof app); }
+    }
     if (!app[0]) { exSet(out, sz, "{\"ok\":0,\"err\":\"no-front-app\"}"); return 0; }
-    snprintf(cmd, sizeof cmd, "tapq %s label=%s", app, text);
+
+    const char *want = ent[0] ? ent : text;
+    if (!want[0]) { exSet(out, sz, "{\"ok\":0,\"err\":\"need-text\"}"); return 0; }
+
+    if (ord >= 0) snprintf(cmd, sizeof cmd, "tapq %s label=%s&sel=%d", app, want, ord);
+    else          snprintf(cmd, sizeof cmd, "tapq %s label=%s", app, want);
     SBAxisExec(cmd);
     char raw[2048];
     if (!exReadFile(SB_HOME_DIR "/ax_act.json", raw, (int)sizeof raw)) {
@@ -231,25 +247,40 @@ static int exRunTapq(const char *text, const char *appIn, char *out, int sz) {
     // —— 列表行的 frame 一般铺满屏宽，标题和说明只有一小段，面积最大者就是用户想点的行。
     if (strstr(raw, "\"reason\":\"multiple\"")) {
         SBLogSync("UI tap multiple → pick=area");
-        snprintf(cmd, sizeof cmd, "tapq %s label=%s&pick=area", app, text);
+        if (ord >= 0) snprintf(cmd, sizeof cmd, "tapq %s label=%s&sel=%d", app, want, ord);
+        else          snprintf(cmd, sizeof cmd, "tapq %s label=%s&pick=area", app, want);
         SBAxisExec(cmd);
         if (!exReadFile(SB_HOME_DIR "/ax_act.json", raw, (int)sizeof raw)) {
             exSet(out, sz, "{\"ok\":0,\"err\":\"no-act-file\"}");
             return 0;
         }
     }
-    // 1.8.43：名字解析失败（no-pid / not-front）时，用上次操作过的 App pid 重试一次
-    if ((strstr(raw, "\"no-pid\"") || strstr(raw, "\"not-front\"")) && g_lastPid > 0 &&
-        strcmp(app, "") != 0 && strcmp(app, "0") != 0) {
-        char alt[24];
-        snprintf(alt, sizeof alt, "%d", g_lastPid);
-        if (strcmp(alt, app) != 0) {
-            SBLogSync("UI tap retry by pid=%d", g_lastPid);
-            snprintf(cmd, sizeof cmd, "tapq %s label=%s", alt, text);
+    // 1.8.105：找不到文案时，去掉口语壳（「那个/一下」）再模糊试一次
+    if (strstr(raw, "not-found") || strstr(raw, "no-tree")) {
+        char f[192];
+        SBStripFill(want, f, sizeof f);
+        if (f[0] && strcmp(f, want) != 0) {
+            SBLogSync("UI tap retry stripped='%s'", f);
+            snprintf(cmd, sizeof cmd, "tapq %s label=%s%s", app, f, ord >= 0 ? "&sel=0" : "");
             SBAxisExec(cmd);
-            if (!exReadFile(SB_HOME_DIR "/ax_act.json", raw, (int)sizeof raw)) {
-                exSet(out, sz, "{\"ok\":0,\"err\":\"no-act-file\"}");
+            if (exReadFile(SB_HOME_DIR "/ax_act.json", raw, (int)sizeof raw) && strstr(raw, "\"ok\":1")) {
+                exFlatten(raw, out, sz, EX_OUT_CAP);
                 return 0;
+            }
+        }
+        // 仍然没有：按最近操作过的 pid 再试（老兜底，保留）
+        if (g_lastPid > 0) {
+            char alt[24];
+            snprintf(alt, sizeof alt, "%d", g_lastPid);
+            if (strcmp(alt, app) != 0) {
+                SBLogSync("UI tap retry by pid=%d", g_lastPid);
+                if (ord >= 0) snprintf(cmd, sizeof cmd, "tapq %s label=%s&sel=%d", alt, want, ord);
+                else          snprintf(cmd, sizeof cmd, "tapq %s label=%s", alt, want);
+                SBAxisExec(cmd);
+                if (!exReadFile(SB_HOME_DIR "/ax_act.json", raw, (int)sizeof raw)) {
+                    exSet(out, sz, "{\"ok\":0,\"err\":\"no-act-file\"}");
+                    return 0;
+                }
             }
         }
     }
