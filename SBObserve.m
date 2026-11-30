@@ -316,9 +316,13 @@ static void sbObsPvcDidLoad(id self, SEL _cmd) {
     if (g_obsPvcDidLoad) ((void (*)(id, SEL))g_obsPvcDidLoad)(self, _cmd);
 }
 
-// 1.8.99：只读，打印对象类名 + description 前 240 字符。
-// 用途：抓住系统"真实唤醒 Siri"时传进 presentationRequestedWithPresentationOptions:requestOptions:
-// 的那两个对象到底是什么类，用来照着造，不再靠猜。
+// 1.8.100：系统真实唤醒时传进来的两个对象，retain 存一份当模板。
+// 1.8.99 实测：opts 是 SiriPresentationOptions{rotationStyle=2,requestSource=8}，
+// req 是 SASRequestOptions{requestSource=SASRequestSourceVoice}。
+// 重开面板直接复用它们，不自己 alloc/init 造 —— 枚举值全对，还省得猜。
+static id g_lastPpvOpts = nil;
+static id g_lastReqOpts = nil;
+
 static void sbObsObjBrief(const char *tag, id o) {
     if (!o) { SBLogSync("OBS %s nil", tag); return; }
     const char *cn = object_getClassName(o);
@@ -338,6 +342,8 @@ static void sbObsPvcPresent(id self, SEL _cmd, id opts, id req) {
     SBLogSync("OBS pvc present opts=%d req=%d", opts ? 1 : 0, req ? 1 : 0);
     sbObsObjBrief("pvc opts", opts);
     sbObsObjBrief("pvc req", req);
+    if (opts && opts != g_lastPpvOpts) { [g_lastPpvOpts release]; g_lastPpvOpts = [opts retain]; }
+    if (req && req != g_lastReqOpts) { [g_lastReqOpts release]; g_lastReqOpts = [req retain]; }
     if (g_obsPvcPresent) ((void (*)(id, SEL, id, id))g_obsPvcPresent)(self, _cmd, opts, req);
 }
 
@@ -397,25 +403,32 @@ void SBObserveInstall(void) {
 int SBSiriReopenPanel(void) {
     if (!g_presentVC) return 0;
     id vc = g_presentVC;
-    SBLogSync("OBS reopen request");
+    SBLogSync("OBS reopen request cap=%d", (g_lastPpvOpts && g_lastReqOpts) ? 1 : 0);
     CFRunLoopPerformBlock(CFRunLoopGetMain(), kCFRunLoopCommonModes, ^{
-        Class optCls = objc_getClass("SiriPresentationOptions");
-        id opts = nil;
-        if (optCls) {
-            opts = ((id (*)(id, SEL))objc_msgSend)(
-                ((id (*)(id, SEL))objc_msgSend)((id)optCls, sel_registerName("alloc")),
-                sel_registerName("init"));
-            SEL init4 = sel_registerName("initWithWakeScreen:hideOtherWindowsDuringAppearance:rotationStyle:requestSource:");
-            if (opts && SBHasSelC(opts, "initWithWakeScreen:hideOtherWindowsDuringAppearance:rotationStyle:requestSource:")) {
-                opts = ((id (*)(id, SEL, BOOL, BOOL, long, long))objc_msgSend)(
-                    opts, init4, YES, NO, 0L, 0L);
+        id opts = g_lastPpvOpts;
+        id req = g_lastReqOpts;
+        if (!opts || !req) {
+            // 兜底：没抓到系统模板时，按 1.8.99 抓到的真实值造一份
+            // （rotationStyle=2 MatchContextOrientation，requestSource=8）
+            SBLogSync("OBS reopen nocap fallback");
+            Class optCls = objc_getClass("SiriPresentationOptions");
+            if (optCls) {
+                id o2 = ((id (*)(id, SEL))objc_msgSend)(
+                    ((id (*)(id, SEL))objc_msgSend)((id)optCls, sel_registerName("alloc")),
+                    sel_registerName("init"));
+                if (o2 && SBHasSelC(o2, "initWithWakeScreen:hideOtherWindowsDuringAppearance:rotationStyle:requestSource:")) {
+                    o2 = ((id (*)(id, SEL, BOOL, BOOL, long, long))objc_msgSend)(
+                        o2, sel_registerName("initWithWakeScreen:hideOtherWindowsDuringAppearance:rotationStyle:requestSource:"),
+                        YES, NO, 2L, 8L);
+                }
+                opts = o2;
             }
         }
         BOOL ok = vc ? [(id)vc respondsToSelector:sel_registerName("presentationRequestedWithPresentationOptions:requestOptions:")] : NO;
-        SBLogSync("OBS reopen call opts=%d ok=%d", opts ? 1 : 0, ok ? 1 : 0);
+        SBLogSync("OBS reopen call opts=%d req=%d ok=%d", opts ? 1 : 0, req ? 1 : 0, ok ? 1 : 0);
         if (vc && ok) {
             ((void (*)(id, SEL, id, id))objc_msgSend)(vc,
-                sel_registerName("presentationRequestedWithPresentationOptions:requestOptions:"), opts, nil);
+                sel_registerName("presentationRequestedWithPresentationOptions:requestOptions:"), opts, req);
         }
     });
     CFRunLoopWakeUp(CFRunLoopGetMain());
