@@ -324,6 +324,101 @@ static int exRunOpen(const char *app, char *out, int sz) {
 
 // 1.8.56：舞台（Dynamic Stage）功能已整体移除，见 Makefile 与版本说明
 
+// ===== 1.8.102：搜索类动作 =====
+// 之前没有"往输入框写字"的能力，用户说「在拼多多搜奶茶」只能靠猜（结果跳去了美团）。
+// 第一步走 App 自带搜索深链：不碰 UI、不打字、一步到位。
+// 没有深链才退回 AX 填词（SBAxis 的 settext）——那条要求前台就是目标 App。
+static void exPctEncode(char *dst, size_t cap, const char *src) {
+    static const char *hex = "0123456789ABCDEF";
+    size_t j = 0;
+    if (!dst || cap < 4) return;
+    dst[0] = 0;
+    for (size_t i = 0; src && src[i] && j + 4 < cap; i++) {
+        unsigned char c = (unsigned char)src[i];
+        if ((c >= '0' && c <= '9') || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+            c == '-' || c == '_' || c == '.' || c == '~') {
+            dst[j++] = (char)c;
+        } else {
+            dst[j++] = '%';
+            dst[j++] = hex[(c >> 4) & 0xF];
+            dst[j++] = hex[c & 0xF];
+        }
+    }
+    dst[j] = 0;
+}
+
+typedef struct { const char *name; const char *fmt; } SBSearchLink;
+
+static const SBSearchLink kSearchLinks[] = {
+    { "拼多多",   "pinduoduo://com.xunmeng.pinduoduo/search_result.html?search_key=%s" },
+    { "淘宝",     "taobao://s.taobao.com/search?q=%s" },
+    { "天猫",     "tmall://page.tm/search?q=%s" },
+    { "美团",     "imeituan://www.meituan.com/search?q=%s" },
+    { "大众点评", "dianping://searchshoplist?keyword=%s" },
+    { "饿了么",   "eleme://search?keyword=%s" },
+    { "抖音",     "snssdk1128://search?keyword=%s" },
+    { "小红书",   "xhsdiscover://search/result?keyword=%s" },
+    { "知乎",     "zhihu://search?q=%s" },
+    { "微博",     "sinaweibo://searchall?q=%s" },
+    { "哔哩哔哩", "bilibili://search?keyword=%s" },
+    { "B站",      "bilibili://search?keyword=%s" },
+    { "唯品会",   "vipshop://search?keyword=%s" },
+    { "高德",     "iosamap://poi?sourceApplication=SiriBridge&keywords=%s" },
+    { NULL, NULL }
+};
+
+// 名字宽松匹配：双向包含即可（「拼多多」/「拼多多购物」/「pdd」都能命中）
+static const char *exSearchLinkFor(const char *app) {
+    if (!app || !app[0]) return NULL;
+    for (int i = 0; kSearchLinks[i].name; i++) {
+        const char *n = kSearchLinks[i].name;
+        if (strstr(app, n) || (strlen(app) >= 2 && strstr(n, app))) return kSearchLinks[i].fmt;
+    }
+    return NULL;
+}
+
+static int exRunSearch(const char *app, const char *kw, char *out, int sz) {
+    if (!kw || !*kw) { exSet(out, sz, "{\"ok\":0,\"err\":\"need-text\"}"); return 0; }
+    char useApp[64];
+    useApp[0] = 0;
+    if (app && app[0]) snprintf(useApp, sizeof useApp, "%s", app);
+    else snprintf(useApp, sizeof useApp, "%s", SBActAppName());
+
+    const char *fmt = exSearchLinkFor(useApp);
+    if (fmt) {
+        char enc[600], url[900];
+        exPctEncode(enc, sizeof enc, kw);
+        snprintf(url, sizeof url, fmt, enc);
+        SBLogSync("SEARCH deeplink app=%s kw=%s url=%s", useApp, kw, url);
+        BOOL ok = SBOpenSchemeURL(url);
+        usleep(700000);
+        snprintf(out, (size_t)sz,
+                 "{\"ok\":%d,\"verb\":\"search\",\"via\":\"deeplink\",\"app\":\"%s\",\"text\":\"%s\"}",
+                 ok ? 1 : 0, useApp, kw);
+        if (ok) SBNoteActApp(useApp);
+        return 0;
+    }
+
+    // 兜底：AX 往当前 App 的输入框里填词，再点一次搜索
+    if (!useApp[0]) { exSet(out, sz, "{\"ok\":0,\"err\":\"no-app\"}"); return 0; }
+    char cmd[420];
+    snprintf(cmd, sizeof cmd, "settext %s %s", useApp, kw);
+    SBLogSync("SEARCH ax fallback cmd=%s", cmd);
+    SBAxisExec(cmd);
+    usleep(400000);
+    char raw[512];
+    raw[0] = 0;
+    if (exReadFile(SB_HOME_DIR "/ax_act.json", raw, (int)sizeof raw) && strstr(raw, "\"ok\":1")) {
+        snprintf(out, (size_t)sz,
+                 "{\"ok\":1,\"verb\":\"search\",\"via\":\"ax\",\"app\":\"%s\",\"text\":\"%s\"}",
+                 useApp, kw);
+        return 0;
+    }
+    snprintf(out, (size_t)sz,
+             "{\"ok\":0,\"err\":\"no-deeplink\",\"app\":\"%s\",\"text\":\"%s\"}", useApp, kw);
+    return 0;
+}
+
 static int exRunHome(char *out, int sz) {
     SBAxisExec("home2");
     exSleepMs(1000);
@@ -1113,6 +1208,7 @@ int SBUiExec(const char *json, char *out, int outSz) {
     else if (!strcmp(verb, "swipe")) snprintf(step, sizeof step, "swipe %.0f %.0f %.0f %.0f %d", x, y, x2, y2, (int)ms);
     else if (!strcmp(verb, "home")) snprintf(step, sizeof step, "home");
     else if (!strcmp(verb, "back")) snprintf(step, sizeof step, "back");
+    else if (!strcmp(verb, "search")) snprintf(step, sizeof step, "search %s %s", app, text);
 
     // 1.8.56：舞台动词已下线
 
@@ -1127,6 +1223,7 @@ int SBUiExec(const char *json, char *out, int outSz) {
     if (!strcmp(verb, "tap")) { exRunTapq(text, app, out, outSz); goto trace; }
     if (!strcmp(verb, "act")) { exRunAct(app, text, out, outSz); goto trace; }
     if (!strcmp(verb, "open")) { exRunOpen(app, out, outSz); goto trace; }
+    if (!strcmp(verb, "search")) { exRunSearch(app, text, out, outSz); goto trace; }
     if (!strcmp(verb, "back")) {
         int rc = SBTouchSwipe(4, 480, 380, 480, 500);
         snprintf(out, (size_t)outSz, "{\"ok\":%d,\"verb\":\"back\"}", rc == 0 ? 1 : 0);
