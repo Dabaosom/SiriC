@@ -1,8 +1,8 @@
 Package: com.doubao.siribridge
 Name: SiriBridge
-Version: 1.8.104
+Version: 1.8.105
 Architecture: iphoneos-arm64e
-Description: Siri AI bridge - recognition -> self-hosted OpenAI compatible API -> ACE AddViews/PreSynthesizeTTS (gesture local + cont search + clip native)
+Description: Siri AI bridge - pinyin fuzzy match (ASR homophone), ordinal parsing, AXPress-first tap
 Maintainer: doubao
 Author: doubao
 Section: Tweaks
