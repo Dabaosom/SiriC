@@ -143,6 +143,19 @@ static const char *sbScFindName(const char *s) {
         if (n < 2 || n <= bestLen) continue;
         if (strstr(s, nm)) { best = nm; bestLen = n; }
     }
+    if (best) return best;
+
+    // 1.8.105：同音容错 —— ASR 把指令名听错一个字（「发朋友圈」→「发朋友全」）也要能认。
+    // 只对 3 个汉字以上的名字启用，且分数要够高，短名（「打卡」这种）不模糊，避免误跑。
+    int bestScore = 0;
+    for (int i = 0; i < g_scCount; i++) {
+        const char *nm = g_scNames[i];
+        if (!nm) continue;
+        if (strlen(nm) < 6) continue;
+        int sc = SBFuzzyScore(s, nm);
+        if (sc >= 86 && sc > bestScore) { bestScore = sc; best = nm; }
+    }
+    if (best) SBLog("SC fuzzy score=%d name=%s", bestScore, best);
     return best;
 }
 
