@@ -1833,6 +1833,11 @@ static int sbGestureTry(const char *s) {
     return 1;
 }
 
+// 1.8.107：给文本请求入口（打字）用 —— 只跑手势判定/执行，命中返回 1
+int SBLocalGestureTry(const char *s) {
+    return sbGestureTry(s);
+}
+
 // 1.8.104：接续任务里的「搜索X」本地直通。
 // 以前规则层把「搜索和平精英」判成 app:和平精英+搜索 交系统，系统就去 App Store 搜，
 // 于是跳到 App Store。现在只要还停在某个 App 里，就把关键词交给 search 动词本 App 内搜。
@@ -1931,6 +1936,11 @@ static const char *sbForceAIPrefix(const char *s) {
         }
     }
     return NULL;
+}
+
+// 1.8.107：给文本请求入口用 —— 是否命中「用AI执行」前缀（不改文本，只判定）
+int SBForceAIWanted(const char *s) {
+    return sbForceAIPrefix(s) ? 1 : 0;
 }
 
 static void SBOnText(id text, id conn) {
