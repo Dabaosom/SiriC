@@ -257,6 +257,17 @@ static int exRunTapq(const char *text, const char *appIn, char *out, int sz) {
     }
     // 1.8.105：找不到文案时，去掉口语壳（「那个/一下」）再模糊试一次
     if (strstr(raw, "not-found") || strstr(raw, "no-tree")) {
+        // 1.8.105：「点第一个结果」—— 文案根本不存在于 AX 树（美团卡片是自绘的），
+        // 改成"内容区里自上而下第 N 个元素"直接点。
+        if (ord >= 0 || strstr(text, "第一个") || strstr(text, "首个") || strstr(text, "第一条")) {
+            SBLogSync("UI tap retry clickable sel=%d", ord >= 0 ? ord : 0);
+            snprintf(cmd, sizeof cmd, "tapq %s clickable=1&sel=%d", app, ord >= 0 ? ord : 0);
+            SBAxisExec(cmd);
+            if (exReadFile(SB_HOME_DIR "/ax_act.json", raw, (int)sizeof raw) && strstr(raw, "\"ok\":1")) {
+                exFlatten(raw, out, sz, EX_OUT_CAP);
+                return 0;
+            }
+        }
         char f[192];
         SBStripFill(want, f, sizeof f);
         if (f[0] && strcmp(f, want) != 0) {
