@@ -1,8 +1,8 @@
 Package: com.doubao.siribridge
 Name: SiriBridge
-Version: 1.8.105
+Version: 1.8.106
 Architecture: iphoneos-arm64e
-Description: Siri AI bridge - pinyin fuzzy match (ASR homophone), ordinal parsing, AXPress-first tap
+Description: Siri AI bridge - fuzzy match + front-pid guard + element timeout (no more SB hang)
 Maintainer: doubao
 Author: doubao
 Section: Tweaks
