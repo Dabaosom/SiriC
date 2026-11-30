@@ -61,11 +61,38 @@ void SBCoolClear(void) {
 // 此时才安全地提交自己的答案，否则可能和稍后到达的原生回答撞车）。
 int SBShimSwallowCount(void) { return g_swallow; }
 
+// 1.8.94：入站改写用的扣件。
+// 出站塞 AddViews 只能上屏、不出声 —— assistantd 不把客户端自造的命令当「回答」去朗读。
+// 真正既显示又念的是系统自己那条入站 SAUIAddViews。所以 AI 在途时把它连 reply 一起扣住，
+// 等答案回来改写内容，再原样交给原实现：走原生渲染 + 原生 TTS，声音自然有。
+static id g_holdCmd = nil;     // 被扣住的原生 SAUIAddViews
+static id g_holdConn = nil;    // 它所属的 AFConnection
+static SEL g_holdSel;
+static int g_holdFired = 0;    // 本轮是否已经用改写路径放过
+
 // 1.5.4 结账：AI 的 AddViews 提交成功后，用存下的原生 reply 收掉这一轮。
 void SBFlushHeldReply(void) {
     void *r = g_heldReply;
     g_heldReply = NULL;
     g_holdGen++;   // 作废所有在途的定时器
+    id cmd = g_holdCmd;
+    id conn = g_holdConn;
+    g_holdCmd = nil;
+    g_holdConn = nil;
+    if (cmd) {
+        if (!g_holdSel) g_holdSel = sel_registerName("_handleCommand:reply:");
+        // 没走到改写就结账 —— 别把原生回答连命令一起吞掉，原样放行让系统自己念。
+        SBLogSync("OBS flush pass native");
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (g_obsCmd) ((void (*)(id, SEL, id, id))g_obsCmd)(conn, g_holdSel, cmd, r);
+            else if (r) ((void (^)(id, id))r)(nil, nil);
+            SBMsgC(cmd, "release");
+            SBMsgC(conn, "release");
+            if (r && g_heldRelease) ((void (*)(const void *))g_heldRelease)(r);
+            SBLogSync("OBS flush pass done");
+        });
+        return;
+    }
     if (!r) { SBLogSync("OBS held reply none"); return; }
     SBLogSync("OBS held reply flush");
     if (!g_heldRelease) g_heldRelease = (void *(*)(const void *))dlsym(RTLD_DEFAULT, "_Block_release");
@@ -74,6 +101,58 @@ void SBFlushHeldReply(void) {
         if (g_heldRelease) ((void (*)(const void *))g_heldRelease)(r);
         SBLogSync("OBS held reply done");
     });
+}
+
+// 1.8.94：把扣住的原生 SAUIAddViews 改成我们的答案再放行。
+// 成功返回 1（调用方不再走出站提交）；没扣到命令返回 0（回落老路径）。
+int SBObsRewriteHeld(id text, id speak) {
+    id cmd = g_holdCmd;
+    id conn = g_holdConn;
+    void *r = g_heldReply;
+    g_holdCmd = nil;
+    g_holdConn = nil;
+    g_heldReply = NULL;
+    g_holdGen++;
+    if (!cmd || !text) {
+        // 扣件不在：把资源还回去，交给调用方走出站
+        if (cmd) {
+            SBLogSync("OBS rewrite no-text pass");
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (g_obsCmd) ((void (*)(id, SEL, id, id))g_obsCmd)(conn, g_holdSel, cmd, r);
+                else if (r) ((void (^)(id, id))r)(nil, nil);
+                SBMsgC(cmd, "release");
+                SBMsgC(conn, "release");
+                if (r && g_heldRelease) ((void (*)(const void *))g_heldRelease)(r);
+            });
+        }
+        return 0;
+    }
+    if (!g_heldRelease) g_heldRelease = (void *(*)(const void *))dlsym(RTLD_DEFAULT, "_Block_release");
+    if (!g_obsCmd) { SBLogSync("OBS rewrite no-orig"); return 0; }
+    if (!g_holdSel) g_holdSel = sel_registerName("_handleCommand:reply:");
+
+    // 换掉内容：气泡文本、朗读文本、视图数组三者一起换，缺一个都会出现「字是新声是旧」。
+    id view = SBNewC("SAUIAssistantUtteranceView");
+    if (view) {
+        SBSetC(view, "setText:", text);
+        SBSetC(view, "setSpeakableText:", speak ? speak : text);
+        if (!SBSetC(cmd, "setViews:", SBArr1(view))) SBLogSync("OBS rewrite setViews fail");
+        SBMsgC(view, "release");
+    } else {
+        SBLogSync("OBS rewrite view nil");
+    }
+    SBSetC(cmd, "setDialogPhase:", SBStr("Completion"));
+    g_holdFired = 1;
+    SBLogSync("OBS rewrite held ok");
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        ((void (*)(id, SEL, id, id))g_obsCmd)(conn, g_holdSel, cmd, r);
+        SBMsgC(cmd, "release");
+        SBMsgC(conn, "release");
+        if (r && g_heldRelease) ((void (*)(const void *))g_heldRelease)(r);
+        SBLogSync("OBS rewrite pass done");
+    });
+    return 1;
 }
 
 // _requestDidEnd 是「本轮请求结束」的收尾点，void、无回执，按住它不会悬挂任何东西。
@@ -139,7 +218,16 @@ static void sbObsCmd(id self, SEL _cmd, id cmd, id reply) {
             return;
         }
         SBLogSync("OBS swallow %s", cn);
-        if (!strcmp(cn, "SAUIAddViews")) g_swallow++;
+        if (!strcmp(cn, "SAUIAddViews")) {
+            g_swallow++;
+            // 1.8.94：连命令一起扣住，等 AI 答案回来改写再放行。
+            if (g_holdCmd) SBMsgC(g_holdCmd, "release");
+            g_holdCmd = SBMsgC(cmd, "retain");
+            if (g_holdConn) SBMsgC(g_holdConn, "release");
+            g_holdConn = SBMsgC(self, "retain");
+            g_holdSel = _cmd;
+            SBLogSync("OBS hold cmd=%p", (void *)g_holdCmd);
+        }
         if (reply && !strcmp(cn, "SAUIAddViews")) {
             // 只留最后一条（多相位时以后的为准），旧的直接放行结掉，避免堆积悬挂。
             if (g_heldReply) {
