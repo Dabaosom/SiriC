@@ -226,6 +226,12 @@ static void sbAccAppend(const char *piece, size_t n) {
     memcpy(g_acc + g_accLen, piece, n);
     g_accLen += n;
     g_acc[g_accLen] = 0;
+    // 1.8.95：停用「流式首句先开口」。
+    // 它走的是出站 AddViews（SBSubmitAceNoFlush），实测和入站改写那条在 132ms 内
+    // 交错进同一条请求（20:05:00.313 PART / 20:05:00.445 rewrite），UI 侧会把其中
+    // 一条判成重复丢掉，结果两条都不出声。改成只留改写这一条，
+    // 代价只是首句要等整段答案回来才念。
+    return;
     if (g_spoke) return;
 
     // 动作指令（一行 JSON）绝不能拿去念，见到就放弃“先说话”，留给收尾统一处理
