@@ -1603,9 +1603,18 @@ static void SBOnText(id text, id conn) {
             return;
         } else {
             // 1.8.81：AI 分支里先过一遍本地白名单，只判定不执行（结论进日志）
+            // 1.8.85：open / home 不再送云端。SBRecog 的识别回调第一步就调了 g_origRec，
+            // 也就是说「打开微信」「回桌面」系统原生流程早就在本地跑完了；我们再请求一次
+            // 只会让用户多等 1.5 秒，还会把系统那条原生回答吞掉。这里直接放行：
+            // 不请求、不提交答案，并清掉冷却让系统自己的回答能正常上屏。
             char qact[16], qarg[128];
             if (SBQuickClassify(t, qact, (int)sizeof qact, qarg, (int)sizeof qarg)) {
-                SBLogSync("RT #%lu <%s> -> quick(%s|%s)", rid, t, qact, qarg);
+                if (!strcmp(qact, "open") || !strcmp(qact, "home")) {
+                    SBLogSync("RT #%lu <%s> -> quick(%s|%s) pass-native", rid, t, qact, qarg);
+                    SBCoolClear();
+                    return;
+                }
+                SBLogSync("RT #%lu <%s> -> quick(%s|%s) cloud", rid, t, qact, qarg);
             } else if (SBQuickSensitive(t)) {
                 SBLogSync("RT #%lu <%s> -> cloud(sensitive)", rid, t);
             } else {
