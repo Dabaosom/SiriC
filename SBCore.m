@@ -496,12 +496,31 @@ static id g_cxAns[SB_CTX_MAX];
 static int g_cxN = 0;
 static time_t g_cxLast = 0;
 
+// 1.8.101：最近一次动作落脚的 App（只记我们自己打开/回桌面的），供下一句 prompt 用。
+// 用户「去拼多多…」→「奶茶」这种跨句场景，模型以前完全不知道手机停在哪个 App，
+// 只能靠猜（于是把「奶茶」猜成了打开美团）。
+static char g_actApp[64] = "";
+static time_t g_actAppAt = 0;
+static pthread_mutex_t g_cxLock = PTHREAD_MUTEX_INITIALIZER;
+
+void SBNoteActApp(const char *name) {
+    if (!name) return;
+    size_t n = strlen(name);
+    if (n >= sizeof g_actApp) n = sizeof g_actApp - 1;
+    if (n) memcpy(g_actApp, name, n);
+    g_actApp[n] = 0;
+    g_actAppAt = time(NULL);
+    SBLogSync("CTX actApp=%s", g_actApp[0] ? g_actApp : "home");
+}
+
 static void sbCtxClear(void) {
+    pthread_mutex_lock(&g_cxLock);
     for (int i = 0; i < g_cxN; i++) {
         if (g_cxUser[i]) { SBMsgC(g_cxUser[i], "release"); g_cxUser[i] = nil; }
         if (g_cxAns[i]) { SBMsgC(g_cxAns[i], "release"); g_cxAns[i] = nil; }
     }
     g_cxN = 0;
+    pthread_mutex_unlock(&g_cxLock);
 }
 
 static void sbCtxAppend(id prompt, id answer) {
@@ -533,6 +552,7 @@ static void sbCtxAppend(id prompt, id answer) {
         }
         if (cut) keep = cut;
     }
+    pthread_mutex_lock(&g_cxLock);
     if (g_cxN >= SB_CTX_MAX) {
         if (g_cxUser[0]) SBMsgC(g_cxUser[0], "release");
         if (g_cxAns[0]) SBMsgC(g_cxAns[0], "release");
@@ -543,7 +563,18 @@ static void sbCtxAppend(id prompt, id answer) {
     g_cxAns[g_cxN] = SBMsgC(keep, "copy");
     g_cxN++;
     g_cxLast = time(NULL);
-    SBLogSync("CTX append n=%d", g_cxN);
+    int cn = g_cxN;
+    pthread_mutex_unlock(&g_cxLock);
+    SBLogSync("CTX append n=%d", cn);
+}
+
+// 1.8.101：给「动作轮」用的入口——把用户原话 + 一句动作摘要存进历史。
+// 以前只有闲聊轮调 sbCtxAppend，执行动作的轮次整轮不进历史，下一句就断链了。
+static void sbCtxAppendText(const char *q, const char *a) {
+    if (!q || !*q || !a || !*a) return;
+    id p = SBStr(q);
+    id an = SBStr(a);
+    if (p && an) sbCtxAppend(p, an);
 }
 
 // ============ 长期记忆（1.6.23）============
@@ -696,19 +727,40 @@ id SBMessagesFor(id prompt) {
                 if (m2) { base = m2; SBLogSync("MEM inject n=%d", g_memN); }
             }
         }
+        // 1.8.101：把「手机现在停在哪个 App」当事实喂进去。
+        // 1.8.97 停掉执行结果回灌后，模型彻底丢了这条信息，只能靠猜。
+        if (g_actApp[0]) {
+            char nb[260];
+            nb[0] = 0;
+            long age = (long)(time(NULL) - g_actAppAt);
+            if (age >= 0 && age < 600)
+                snprintf(nb, sizeof nb,
+                         "。当前状态：你刚才把手机切到了「%s」，现在还停在那里。"
+                         "用户如果只说一个名词（比如「奶茶」「手机」「耳机」），就在这个App里搜这个词，"
+                         "不要换App；只有用户明确说出别的App名字时才换。",
+                         g_actApp);
+            if (nb[0]) {
+                id n2 = SBStr(nb);
+                id b2 = n2 ? ((id (*)(id, SEL, id))objc_msgSend)(base, sel_registerName("stringByAppendingString:"), n2) : nil;
+                if (b2) { base = b2; SBLogSync("CTX actApp inject=%s", g_actApp); }
+            }
+        }
         id sd = SBDict2(base, SBStr("content"), SBStr("system"), SBStr("role"));
         if (sd) ((void (*)(id, SEL, id, unsigned long))objc_msgSend)(arr, sel_registerName("insertObject:atIndex:"), sd, 0UL);
     }
 
-    for (int i = 0; i < g_cxN; i++) {
+    pthread_mutex_lock(&g_cxLock);
+    int turns = g_cxN;
+    for (int i = 0; i < turns; i++) {
         id m1 = SBDict2(g_cxUser[i], SBStr("content"), SBStr("user"), SBStr("role"));
         id m2 = SBDict2(g_cxAns[i], SBStr("content"), SBStr("assistant"), SBStr("role"));
         if (m1) ((void (*)(id, SEL, id))objc_msgSend)(arr, sel_registerName("addObject:"), m1);
         if (m2) ((void (*)(id, SEL, id))objc_msgSend)(arr, sel_registerName("addObject:"), m2);
     }
+    pthread_mutex_unlock(&g_cxLock);
     id mc = SBDict2(prompt, SBStr("content"), SBStr("user"), SBStr("role"));
     if (mc) ((void (*)(id, SEL, id))objc_msgSend)(arr, sel_registerName("addObject:"), mc);
-    SBLogSync("CTX build turns=%d", g_cxN);
+    SBLogSync("CTX build turns=%d", turns);
     return arr;
 }
 
@@ -1150,6 +1202,20 @@ static void *sbUiThread(void *p) {
     }
 
     SBLogSync("UI done step=%d out=%s", j->depth, out);
+
+    // 1.8.101：动作轮也写进历史。以前只有闲聊轮进 ctx，所以「打开拼多多」这一整轮
+    // 是隐形的，用户接着说「奶茶」，模型看到的是白纸，只能瞎猜（于是跳去美团）。
+    {
+        char doTxt[160];
+        doTxt[0] = 0;
+        sbJsonStr(j->json, "\"do\"", 4, doTxt, sizeof doTxt);
+        if (!doTxt[0]) sbJsonStr(j->json, "\"text\"", 6, doTxt, sizeof doTxt);
+        char sum[260];
+        snprintf(sum, sizeof sum, "（在手机上执行：%s → %s）",
+                 doTxt[0] ? doTxt : "动作",
+                 strstr(out, "\"ok\":0") ? "有一步没做成" : "成功");
+        sbCtxAppendText(j->orig, sum);
+    }
 
     // 1.8.71：先把"执行完成"记下来，再去动 UI / 回灌。
     // 1.8.69 顺序反了：UI done 之后先做 SBSiriPresentShow（可能卡住），
@@ -1608,6 +1674,39 @@ static id sbClipAugment(const char *t) {
     return r;
 }
 
+// 1.8.101：收尾话短路。「还有别的要做的吗」之后用户说「没有了」，以前会被当成
+// 新任务发去云端（日志里 TEXT q=<退下> 也走了 TASK start ai），白等 1.5 秒还占一次会话。
+static int sbQuitTry(const char *s) {
+    if (!s || !*s) return 0;
+    const char *p = SBStripWake(s);
+    if (!p || !*p) return 0;
+    char buf[64];
+    size_t n = 0;
+    while (*p && n < sizeof(buf) - 1) {
+        if (*p == ' ' || *p == '\t') break;
+        if (!strncmp(p, "，", 3) || !strncmp(p, "。", 3) ||
+            !strncmp(p, "！", 3) || !strncmp(p, "？", 3)) break;
+        buf[n++] = *p++;
+    }
+    buf[n] = 0;
+    if (!n || n > 12) return 0;   // 只认短口令，长句照常往下走
+    static const char *kQuit[] = {
+        "退下", "退出", "不用了", "算了", "没了", "没有了", "没别的",
+        "没别的事", "没事了", "拜拜", "结束", "不用", "好退下", NULL
+    };
+    for (int i = 0; kQuit[i]; i++) {
+        if (!strcmp(buf, kQuit[i])) {
+            SBLogSync("RT quit <%s>", buf);
+            g_gen++;
+            g_reqBusy = NO;
+            SBAISetPending(NO);
+            SBCoolClear();
+            return 1;
+        }
+    }
+    return 0;
+}
+
 static void SBOnText(id text, id conn) {
 #if SB_STAGE >= 2
     SBProbeOnce();
@@ -1623,6 +1722,8 @@ static void SBOnText(id text, id conn) {
     if (!t || !*t) return;
     // 1.6.19：念读/等答案途中来一句“停”，直接结束本轮（放行回执 → 关窗 → 停念）
     if (SBInterruptTry(t)) return;
+    // 1.8.101：收尾话（退下/没有了/算了）直接收，不发云端
+    if (sbQuitTry(t)) return;
     // 1.8.60：每句新话先弃掉上一轮（作废在途答案 / 取消网络 / 放行回执 / 清 busy），
     // 否则上一轮的异步结果（快捷指令超时提示、旧 AI 答案）会塞进这一轮的窗口。
     SBAbandonTurn("new text");
