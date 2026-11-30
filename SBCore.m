@@ -992,7 +992,13 @@ void SBSayAsyncGen(const char *text, id conn, int gen) {
     j->conn = SBMsgC(conn, "retain");
     j->text = strdup(text);
     j->gen = gen;
-    dispatch_async_f(dispatch_get_main_queue(), j, sbSayRun);
+    // 1.8.92：不能回主队列。sbSayRun 里会同步调 AFConnection._handleCommand:reply:，
+    // 实测在主线程上与该方法内部的主队列等待互锁 —— 日志就停在这一行，主屏一起卡死
+    // （19:18:39.790 SUBMIT call addviews 之后全无输出即此症）。
+    // 改到独立串行队列：顺序仍然串行，但不再占用主线程。
+    static dispatch_queue_t q = NULL;
+    if (!q) q = dispatch_queue_create("com.doubao.say", NULL);
+    dispatch_async_f(q, j, sbSayRun);
 }
 
 void SBSayAsync(const char *text, id conn) { SBSayAsyncGen(text, conn, g_gen); }
@@ -1450,6 +1456,7 @@ static void SBDoAnswer(void *ctx) {
     g_busy = NO;
     g_reqBusy = NO;
     const char *a = job->answer ? (const char *)SBMsgC(job->answer, "UTF8String") : NULL;
+    int acted = 0;
     if (!a || !*a) {
         const char *e = job->err ? (const char *)SBMsgC(job->err, "UTF8String") : "?";
         SBLog("RES fail %s", e);
@@ -1460,7 +1467,8 @@ static void SBDoAnswer(void *ctx) {
     } else {
         SBLogSync("RES answer len=%lu +%llums", (unsigned long)strlen(a), SBNetElapsedMs());
         // 1.6.6：先看是不是结构化动作指令（模型按系统提示只会输出一行 JSON）。
-        int acted = sbTryAct(a, job->conn, job);
+        int acted0 = sbTryAct(a, job->conn, job);
+        acted = acted0;
         // 1.6.5：只有真的出了答案才记入上下文（失败轮不进历史，避免污染下一轮）。
         if (!acted && job->gen == g_gen) sbCtxAppend(job->prompt, job->answer);
 #if SB_STAGE >= 4 && SB_NET_SUBMIT
@@ -1509,7 +1517,11 @@ static void SBDoAnswer(void *ctx) {
     if (job->prompt) SBMsgC(job->prompt, "release");
     free(job);
     // 1.6.25：答案已经呈现，再守 2 秒——系统自己那句往往晚这一两百毫秒才到。
-    SBCoolStart(2.0);
+    // 1.8.92：执行类（ui/app/shortcut）不能开冷却。冷却会把 SAUIAddViews /
+    // SAPreSynthesizeTTS 一律吞掉，而我们刚交给原生管线的那句「好的」正要从这里过，
+    // 一吞就是「说了不出声」，还会连累系统自己的命令。
+    if (!acted) SBCoolStart(2.0);
+    else SBLogSync("COOL skip act");
 }
 
 static void SBOnAnswer(void *ctx, id answer, id err) {
