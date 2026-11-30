@@ -305,6 +305,26 @@ BOOL SBRouteNative(id text) {
         }
     }
 
+    // 1.8.86：给谁发消息/发微信/发短信 —— 整句放行给系统原生。
+    // 实测「打开微信给臭屁果媳妇发消息」被判 ai，绕云端 1.7 秒后我们自己拆
+    // open → tap → type 去拼，而系统 Siri 原生就会连着做。这类社交发送只要
+    // 认出发送动词 + 指向人，就交给系统，别抢。排除带「怎么/帮我写」的（那是在问方法）。
+    static const char *kMsgVerb[] = { "发消息", "发微信", "发短信", "发个消息", "发个微信",
+                                      "发条消息", "发条微信", "发送给", "发消息给", NULL };
+    static const char *kMsgTo[] = { "给", "跟", "和", "告诉", "转告", NULL };
+    {
+        int hasVerb = 0, hasTo = 0;
+        for (int i = 0; kMsgVerb[i]; i++) if (strstr(s, kMsgVerb[i])) { hasVerb = 1; break; }
+        if (hasVerb && !strstr(s, "怎么") && !strstr(s, "帮我写") && !strstr(s, "草稿")) {
+            for (int i = 0; kMsgTo[i]; i++) if (strstr(s, kMsgTo[i])) { hasTo = 1; break; }
+            if (hasTo) {
+                SBLog("ROUTE native msg-send");
+                sbWhySet("msg-send");
+                return YES;
+            }
+        }
+    }
+
     // 裸「打开 / 关闭」：只说动词不点对象，不进原生
     for (int ov = 0; kOpenVerb[ov]; ov++) {
         size_t on = strlen(kOpenVerb[ov]);
