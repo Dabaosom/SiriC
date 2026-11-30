@@ -190,3 +190,10 @@ int  SBSiriReopenPanel(void);     // 1.8.74：动作后重新请求 Siri 面板�
 int  SBSiriPresentVisibleState(void); // 1.8.72：面板可见状态（只读）
 long SBSiriPVCStateNow(void);     // 1.8.75：最近一次 pvc setPresentationState: 值（-1=未调过）
 int  SBResultPending(void);       // 1.8.76：结果仓里未展示的条数
+
+// ===== 1.8.105 统一中文匹配层（SBMatch.m）=====
+// ASR 同音/近音容错、序数与口语外壳剥离；所有「文案 → 匹配」都走这里，别各写一套 strstr。
+int  SBFuzzyContains(const char *text, const char *kw);      // 含目标（同音算命中），1=命中
+int  SBFuzzyScore(const char *a, const char *b);             // 相似度 0..100
+int  SBStripOrdinal(const char *s, char *out, int sz);       // 剥「第一个/第2条」→ 返回序号(-1=无)，out=实体词
+void SBStripFill(const char *s, char *out, int sz);          // 去「请/帮我/一下/吧」等口语壳
