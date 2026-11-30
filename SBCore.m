@@ -1052,7 +1052,7 @@ static id sbClipText(void) { return sbClipReadCached(); }
 // 现在它可以下发 {"action":"ui","verb":"tap","text":"设置"}，由 SpringBoard 进程内的
 // SBExec 直接调用观察层执行，结果压成一行回灌给模型，模型据此继续下一步或直接回答。
 #define SB_UI_MARK "【执行结果】"
-#define SB_UI_CAP 10
+#define SB_UI_CAP 4
 
 static int g_uiDepth = 0;
 static int g_uiCap = SB_UI_CAP;
@@ -1172,6 +1172,21 @@ static void *sbUiThread(void *p) {
                   j->depth, SBSiriPVCStateNow());
     } else {
         SBLogSync("UI siri still visible step=%d", j->depth);
+    }
+
+    // 1.8.93：失败直接收口，绝不回灌。
+    // 原来的链路是「回执 ok=0 → 带着原指令再问模型 → 模型再给一次同样的动作」，
+    // 一条指令能一路执行到 SB_UI_CAP 次才停（19:35 那次连滑 5 次就是这么来的）。
+    if (strstr(out, "\"ok\":0")) {
+        SBLogSync("UI fail stop step=%d out=%s", j->depth, out);
+        if (j->conn) {
+            SBSayAsyncGen("这一步没做成，我先停下", j->conn, SBGenNow());
+            SBMsgC(j->conn, "release");
+            j->conn = NULL;
+        }
+        g_uiRunning = 0;
+        free(j->json); free(j->orig); free(j);
+        return NULL;
     }
 
     const char *q = j->orig ? j->orig : "";
