@@ -212,3 +212,5 @@ int SBPyPrefixStrip(const char *text, const char *pySeq, char *out, int sz); // 
 void SBSetLastRecognized(id recognized);
 int  SBLastCandidateTexts(char out[][192], int max);         // 返回条数（含 best）
 void SBInstallTextRequestHooks(void);                        // 打字输入（Type to Siri）入口
+int  SBLocalGestureTry(const char *s);                       // 文本 → 本地手势（命中即执行，返回 1）
+int  SBForceAIWanted(const char *s);                         // 是否命中「用AI执行」前缀
