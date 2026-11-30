@@ -1507,15 +1507,25 @@ static void SBDoAnswer(void *ctx) {
                 }
             }
             if (a && sbResGate(g_taskId, a, "final")) {
-                // 1.8.94：先试入站改写 —— 扣着系统自己那条 SAUIAddViews，把内容换成我们的答案
-                // 再原样放行。它落在活跃请求内，Siri 自己的 TTS 会念，所以一定有声音。
-                if (SBObsRewriteHeld(job->answer, speak)) {
-                    SBLogSync("RES rewrite native ok len=%lu", (unsigned long)strlen(a));
-                } else {
-                    sbResReplayPending(job->conn);   // 1.8.80：先把欠着的那条补显
-                    id cmd = SBAceAddViewsSplitRef(job->answer, speak, g_partRef);
-                    if (g_partRef) SBLogSync("ACE ref reuse=%d", cmd ? 1 : 0);
-                    if (cmd) SBSubmitAce(cmd, job->conn);
+                sbResReplayPending(job->conn);   // 1.8.80：先把欠着的那条补显
+                id cmd = SBAceAddViewsSplitRef(job->answer, speak, g_partRef);
+                if (g_partRef) SBLogSync("ACE ref reuse=%d", cmd ? 1 : 0);
+                if (cmd) {
+                    // 1.8.96：改回「不结账提交」—— 这是历史上唯一真的会念出来的路径
+                    // （1.6.10/1.6.11 的实测：noFlush 时窗口还留着，Siri 才会朗读）。
+                    // 一旦 SBFlushHeldReply 放行原生 reply，本轮就算结束，之后提交只上屏不出声。
+                    // 所以这里只提交、不结账，把结账推到后面自己掌握（8 秒兜底）。
+                    SBSubmitAceNoFlush(cmd, job->conn);
+                    int fgen = g_gen;
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)),
+                                   dispatch_get_main_queue(), ^{
+                        if (g_gen != fgen) {
+                            SBLogSync("RES flush after speak skip gen=%d now=%d", fgen, g_gen);
+                            return;
+                        }
+                        SBLogSync("RES flush after speak");
+                        SBFlushHeldReply();
+                    });
                 }
             } else {
                 // 1.8.76：重复或面板不在 => 不提交到已结束的请求，结果已在仓里
