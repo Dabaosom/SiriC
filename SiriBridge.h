@@ -183,6 +183,7 @@ id  SBRoutineNamesCSV(void);      // 已保存步骤名清单，形如「看无�
 void SBUiTraceReset(void);        // 新一轮用户话开始时把本轮动作轨迹降级为上一轮
 int  SBUiContextText(char *buf, int sz);  // 前台App + 本轮已做 + 上一轮，供回灌使用
 void SBNoteActApp(const char *name);       // 1.8.101：记下动作最后落脚的 App，供下一句 prompt
+const char *SBActAppName(void);            // 1.8.102：读回来（search 没给 app 时用它）
 int  SBSiriVisible(void);         // 1=Siri 面板还在屏幕上（会挡住屏幕，动作前要等它收）
 int  SBSiriPVCReady(void);        // 1.8.72：是否已抓到 SiriPresentationViewController
 int  SBSiriReopenPanel(void);     // 1.8.74：动作后重新请求 Siri 面板呈现
