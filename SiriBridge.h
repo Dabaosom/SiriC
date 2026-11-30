@@ -106,6 +106,7 @@ void SBFlushHeldReply(void);
 // 这段时间仍要吞，否则原生那句会叠在 AI 答案上；冷却期吞完立刻回执（不按住）。
 void SBCoolStart(double secs);
 BOOL SBCooling(void);
+void SBCoolClear(void);
 void SBNetCancel(void);
 int SBNetKeepSiri(void);          // 1.8.64：keep_siri 开关（sb.conf）
 int SBTaskStateNow(void);         // 1.8.64：当前任务状态（0=空闲）
