@@ -1157,6 +1157,11 @@ int SBUiExec(const char *json, char *out, int outSz) {
     return 0;
 
 trace:
-    if (step[0] && strstr(out, "\"ok\":1")) exTraceAdd(step);
+    if (step[0] && strstr(out, "\"ok\":1")) {
+        exTraceAdd(step);
+        // 1.8.101：记下"手机最后停在哪"，供下一句 prompt 用（跨句别再跳 App）
+        if (!strcmp(verb, "open") && app[0]) SBNoteActApp(app);
+        else if (!strcmp(verb, "home")) SBNoteActApp("");
+    }
     return 0;
 }
