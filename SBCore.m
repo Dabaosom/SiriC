@@ -1740,39 +1740,52 @@ static void *sbGesThread(void *p) {
     return NULL;
 }
 
-// 1.8.106：手势判定收紧 —— 老写法拿 2 字关键词做「容错 1 字」的模糊包含，
-// 误报面太大：实测「看一下美团里」被判成 down（"下美" vs "下翻" 只差一个字），
-// 于是在主屏往下滑 → 打开搜索 → 出现联系人建议，看起来就像"被听成联系人"。
-// 现在改成：「有动作字 + 有方向字」两条同时成立才算手势。
+// 1.8.107：手势判定改为音素结构匹配。
+// 不再枚举「往上滑 / 上滑 / 上华 / 晚上滑」—— 只问两件事：
+//   ① 有没有「动作音」（hua=滑/划/华/画/花，fan=翻，gun=滚，sao=扫，tui=推）
+//   ② 有没有「方向音」（shang=上，xia=下，zuo=左，you=右）
+// 同音字共享拼音组，所以 ASR 错成哪个字都不影响判定；以后新增同音也不需要改代码。
 static int sbGesDir(const char *p, int inTask) {
     if (!p || !*p) return -1;
-    // 长句不猜（12 个汉字以上一定是正常指令，不是手势）
-    if (strlen(p) > 36) return -1;
-
-    static const char *kAct[] = { "滑", "划", "华", "画", "花", "翻", "滚", "扫", "推", NULL };
-    int hasAct = 0;
-    for (int i = 0; kAct[i]; i++) if (strstr(p, kAct[i])) { hasAct = 1; break; }
+    if (strlen(p) > 36) return -1;   // 长句不猜
 
     static const char *kHome[] = { "桌面", "主屏", "首页", NULL };
     for (int i = 0; kHome[i]; i++) if (strstr(p, kHome[i])) return 5;
     if (strstr(p, "返回") || strstr(p, "退回")) return 4;
 
+    int hasAct = SBHasPy(p, "hua") || SBHasPy(p, "fan") || SBHasPy(p, "gun")
+              || SBHasPy(p, "sao") || SBHasPy(p, "tui");
+
+    int pu = SBFindPyPos(p, "shang");
+    int pd = SBFindPyPos(p, "xia");
+    int pl = SBFindPyPos(p, "zuo");
+    int pr = SBFindPyPos(p, "you");
+
     if (!hasAct) {
-        // 接续态特有：ASR 把「往上滑」听成「晚上好 / 晚上滑」
-        if (inTask && (strstr(p, "晚上好") || strstr(p, "晚上谈话"))) return 0;
+        // 接续态兜底：短句里只有方向音、且没有任何动词音 —— 接续任务时用户几乎只会说动作词。
+        // 「晚上好」在接续态也算上滑（ASR 把「往上滑」听成「晚上好」是实测高发）。
+        // 但有动词音就不算：「看一下」= kan+yixia，不能被当成下滑。
+        static const char *kVerb[] = {
+            "kan", "da", "dian", "zhao", "sou", "cha", "xie", "fa", "mai",
+            "kai", "guan", "xuan", "shuo", "wen", "ting", NULL
+        };
+        int hasVerb = 0;
+        for (int i = 0; kVerb[i]; i++) if (SBHasPy(p, kVerb[i])) { hasVerb = 1; break; }
+        if (inTask && !hasVerb && SBHanCount(p) <= 5) {
+            if (pu >= 0 && pd < 0) return 0;
+            if (pd >= 0 && pu < 0) return 1;
+            if (pl >= 0) return 2;
+            if (pr >= 0) return 3;
+        }
         return -1;
     }
 
-    const char *pu = strstr(p, "上");
-    const char *pd = strstr(p, "下");
-    const char *pl = strstr(p, "左");
-    const char *pr = strstr(p, "右");
-    // 同时出现上下时按后出现的为准（「从上往下」→ down）
-    if (pu && pd) return (pd > pu) ? 1 : 0;
-    if (pd) return 1;
-    if (pu) return 0;
-    if (pl) return 2;
-    if (pr) return 3;
+    // 上下同时出现按后出现的为准（「从上往下」→ down）
+    if (pu >= 0 && pd >= 0) return (pd > pu) ? 1 : 0;
+    if (pd >= 0) return 1;
+    if (pu >= 0) return 0;
+    if (pl >= 0) return 2;
+    if (pr >= 0) return 3;
     return -1;
 }
 
@@ -1809,7 +1822,9 @@ static int sbGestureTry(const char *s) {
         snprintf(t->nm, sizeof t->nm, "home");
     }
 
-    SBLogSync("GEST <%s> -> %s inTask=%d", p, t->nm, inTask);
+    char pybuf[192];
+    SBPySeq(p, pybuf, (int)sizeof pybuf);
+    SBLogSync("GEST <%s> py=<%s> -> %s inTask=%d", p, pybuf, t->nm, inTask);
     pthread_t th;
     if (pthread_create(&th, NULL, sbGesThread, t) == 0) pthread_detach(th);
     else free(t);
@@ -1904,6 +1919,17 @@ static const char *sbForceAIPrefix(const char *s) {
         while (*r == ' ' || *r == '\t') r++;
         if (*r) return r;
     }
+    // 1.8.107：音素兜底 —— ASR 实测把「用AI」听成「用AR / 用爱 / 用哎」，
+    // 汉字表怎么加都追不上，这里按拼音接住：yong/rang/zou + ai(或 a 开头的字母词)
+    {
+        static char pbuf[512];
+        static const char *KP[] = { "yong ai", "rang ai", "zou ai", "jiao gei ai", NULL };
+        for (int i = 0; KP[i]; i++) {
+            if (SBPyPrefixStrip(p, KP[i], pbuf, (int)sizeof pbuf) > 0 && pbuf[0]) {
+                return pbuf;
+            }
+        }
+    }
     return NULL;
 }
 
@@ -1914,6 +1940,11 @@ static void SBOnText(id text, id conn) {
     const char *t = text ? (const char *)SBMsgC(text, "UTF8String") : NULL;
     SBLog("TEXT len=%lu", t ? (unsigned long)strlen(t) : 0UL);
     if (t) SBLogSync("TEXT q=<%s>", t);
+    if (t && *t) {
+        char pyb[192];
+        SBPySeq(t, pyb, (int)sizeof pyb);
+        SBLogSync("TEXT py=<%s>", pyb);
+    }
 #if SB_STAGE == 2
     static int probed = 0;
     if (!probed) { probed = 1; sbConstructProbe(); }
@@ -1935,7 +1966,23 @@ static void SBOnText(id text, id conn) {
     // 1.8.101：收尾话（退下/没有了/算了）直接收，不发云端
     if (!forceAI && sbQuitTry(t)) return;
     // 1.8.104：手势本地直通（上滑/下滑/返回…），不发云端、不等 1.5 秒
-    if (!forceAI && sbGestureTry(t)) return;
+    // 1.8.107：best 判不出来时，用 ASR 的其它候选兜底 —— best 听错、次优候选听对是常态
+    if (!forceAI) {
+        int gest = sbGestureTry(t);
+        if (!gest) {
+            char cb[6][192];
+            int nc = SBLastCandidateTexts(cb, 6);
+            for (int i = 0; i < nc; i++) {
+                if (!strcmp(cb[i], t)) continue;
+                if (sbGestureTry(cb[i])) {
+                    SBLogSync("CAND #%d <%s> -> gest", i, cb[i]);
+                    gest = 1;
+                    break;
+                }
+            }
+        }
+        if (gest) return;
+    }
     // 1.8.104：接续任务里的「搜索X」在本 App 内直通，避免被判成"搜索某个 App"跳 App Store
     if (!forceAI && sbContSearchTry(t)) return;
     // 1.8.60：每句新话先弃掉上一轮（作废在途答案 / 取消网络 / 放行回执 / 清 busy），
@@ -2214,6 +2261,15 @@ static void *sbProbeSiriClassesThread(void *arg) {
     return NULL;
 }
 
+// 1.8.107：延迟扫描文本入口 —— 启动瞬间 Siri 相关类可能还没加载，
+// 等 12 秒（SpringBoard 已稳定、用户多半已唤醒过一次 Siri）再扫，只读、不 swizzle。
+static void *sbEntryScanThread(void *p) {
+    (void)p;
+    sleep(12);
+    SBInstallTextRequestHooks();
+    return NULL;
+}
+
 static int sbProbeRequested(void) {
     return access(SB_HOME_DIR "/dumpcls", F_OK) == 0;
 }
@@ -2259,6 +2315,10 @@ static void SBBoot(void) {
     sbStageMarker(recOk ? 0x5B31 : 0x5B32);
     SBSetTextFunc(SBOnText);
     sbStageMarker(0x5B41);
+    {
+        pthread_t eth;
+        if (pthread_create(&eth, NULL, sbEntryScanThread, NULL) == 0) pthread_detach(eth);
+    }
 
     SBSignalGuard();
     SBObserveInstall();
