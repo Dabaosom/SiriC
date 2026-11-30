@@ -778,6 +778,7 @@ typedef struct {
     char *text;
     time_t at;
     int shown;
+    int gen;          // 1.8.88：这条属于哪一轮；跨轮的欠条不补显，否则新会话会冒出旧话
 } SBResultRec;
 
 static SBResultRec g_res[SB_RES_MAX];
@@ -824,6 +825,7 @@ static void sbResKeep(unsigned long task, const char *text, const char *kind) {
     r->len = strlen(text);
     r->at = time(NULL);
     r->shown = 0;
+    r->gen = g_gen;   // 1.8.88：记轮次，补显时只认同一轮
     snprintf(r->kind, sizeof r->kind, "%s", kind ? kind : "-");
     pend = 0;
     for (int i = 0; i < SB_RES_MAX; i++) if (g_res[i].text) pend++;
@@ -883,6 +885,14 @@ static void sbResReplayPending(id conn) {
     for (int i = 0; i < SB_RES_MAX; i++) {
         SBResultRec *r = &g_res[i];
         if (!r->text || r->shown) continue;
+        // 1.8.88：跨轮的欠条一律不补。实测「结束会话后重新拉起，Siri 又把上一轮的答案
+        // 念/显示一遍」，就是这里把旧结果捞出来重提交。同一轮内（gen 相同）照旧补显。
+        if (r->gen != g_gen) {
+            SBLogSync("RES replay drop stale task=%lu gen=%d now=%d age=%lds",
+                      r->task, r->gen, g_gen, (long)(time(NULL) - r->at));
+            free(r->text); r->text = NULL; r->shown = 1;
+            continue;
+        }
         if (r->kind[0] && strcmp(r->kind, "part") == 0) continue;
         if (idx < 0 || r->at < best) { idx = i; best = r->at; }
     }
@@ -1473,7 +1483,16 @@ static void SBDoAnswer(void *ctx) {
                 if (cmd) SBSubmitAce(cmd, job->conn);
             } else {
                 // 1.8.76：重复或面板不在 => 不提交到已结束的请求，结果已在仓里
-                SBFlushHeldReply();
+                // 1.8.88：但回执不能当场放。首段（PART）已经提交、Siri 正在念这句，
+                // 这里秒 flush 会把音频会话掐掉 —— 用户听感就是「第二阶段起全哑」。
+                // 延迟 1.5 秒再结账，让这句话念完；带轮次校验，用户已说下一句就跳过。
+                int fgen = g_gen;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1500 * NSEC_PER_MSEC)),
+                               dispatch_get_main_queue(), ^{
+                    if (g_gen != fgen) { SBLogSync("RES flush skip gen=%d now=%d", fgen, g_gen); return; }
+                    SBLogSync("RES flush delayed");
+                    SBFlushHeldReply();
+                });
             }
             if (rest) free(rest);
         }
