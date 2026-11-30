@@ -205,6 +205,55 @@ static int sbInterestingSel(const char *sn) {
     return 0;
 }
 
+// ===== 1.8.107：文本请求接管 =====
+// 设备实测 AFConnection 上的真实入口（type=v24@0:8@16）：
+//   startRequestWithText:            ← Type-to-Siri 打字请求走这条
+//   startRequestWithInfo:            / startRequestWithAceCommand:
+// 以前只挂语音识别回调，打字和部分短句根本不经过那里，插件看不到。
+// 现在挂 startRequestWithText:：先抽文本，本地手势能处理就吞掉（不让系统去猜联系人），
+// 处理不了再原样放行给系统，行为不变。
+static IMP g_origTxT = NULL;
+
+static const char *sbArgText(id arg, char *buf, int sz) {
+    if (!arg) return NULL;
+    if (SBClassIs(arg, "NSString")) {
+        const char *cs = (const char *)SBMsgC(arg, "UTF8String");
+        if (cs && *cs) { snprintf(buf, (size_t)sz, "%s", cs); return buf; }
+    }
+    static const char *kSel[] = { "text", "speechText", "correctedText", "utterance", NULL };
+    for (int i = 0; kSel[i]; i++) {
+        if (!SBHasSelC(arg, kSel[i])) continue;
+        id v = ((id (*)(id, SEL))objc_msgSend)(arg, sel_registerName(kSel[i]));
+        if (SBClassIs(v, "NSString")) {
+            const char *cs = (const char *)SBMsgC(v, "UTF8String");
+            if (cs && *cs) { snprintf(buf, (size_t)sz, "%s", cs); return buf; }
+        }
+    }
+    return NULL;
+}
+
+static void sbTxT(id self, SEL _cmd, id arg) {
+    char buf[512];
+    const char *cs = sbArgText(arg, buf, (int)sizeof buf);
+    if (cs && *cs) {
+        SBLogSync("TXTI <%s>", cs);
+        char pyb[192];
+        SBPySeq(cs, pyb, (int)sizeof pyb);
+        SBLogSync("TXTI py=<%s>", pyb);
+        if (SBLocalGestureTry(cs)) {
+            SBAbandonTurn("txt gest");     // 吞掉原生请求，面板要自己收，否则滑动会打在面板上
+            SBLogSync("TXTI gest handled -> native suppressed");
+            return;                       // 不让系统把「往上滑」当找人
+        }
+        if (SBForceAIWanted(cs)) {
+            SBLogSync("TXTI force-ai -> route to cloud");
+            SBSetLastRecognized(nil);
+            if (g_textFn) { g_textFn(SBStr(cs), self); return; }
+        }
+    }
+    if (g_origTxT) ((void (*)(id, SEL, id))g_origTxT)(self, _cmd, arg);
+}
+
 void SBInstallTextRequestHooks(void) {
     static const char *kCls[] = {
         "AFConnection", "SiriUISiriSession", "AFConnectionClientServiceDelegate",
@@ -223,6 +272,22 @@ void SBInstallTextRequestHooks(void) {
                   method_getTypeEncoding(ms[j]) ? method_getTypeEncoding(ms[j]) : "?");
         }
         free(ms);
+    }
+    // 真正挂上打字入口（只挂这一条，其它只记录名字，确认后再逐条接）
+    {
+        Class ac = objc_getClass("AFConnection");
+        if (ac) {
+            Method m = class_getInstanceMethod(ac, sel_registerName("startRequestWithText:"));
+            if (m) {
+                g_origTxT = method_getImplementation(m);
+                method_setImplementation(m, (IMP)sbTxT);
+                SBLogSync("HOOK txt=startRequestWithText:");
+            } else {
+                SBLogSync("HOOK txt missing");
+            }
+        } else {
+            SBLogSync("HOOK txt no AFConnection");
+        }
     }
     SBLog("ENTRY scan done");
 }
