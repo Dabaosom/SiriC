@@ -102,6 +102,9 @@ void SBSelfTestDump(const char *tag);
 BOOL SBAIPending(void);
 void SBAISetPending(BOOL v);
 void SBFlushHeldReply(void);
+// 1.8.94：入站改写 —— 把扣住的原生 SAUIAddViews 换成我们的答案再放行，
+// 走原生渲染 + 原生 TTS，这是唯一能既上屏又出声的通道。
+int SBObsRewriteHeld(id text, id speak);
 // 1.6.25：冷却窗 —— AI 答案已提交，但系统自己的回答可能晚几百毫秒才下发，
 // 这段时间仍要吞，否则原生那句会叠在 AI 答案上；冷却期吞完立刻回执（不按住）。
 void SBCoolStart(double secs);
