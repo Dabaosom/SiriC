@@ -1164,69 +1164,41 @@ static void *sbUiThread(void *p) {
         *j->done = 1;
     }
 
-    // 1.8.77：撤销"重开面板再提交"——1.8.76 实测 21:16:46 的 SUBMIT 在
-    // AFConnection._handleCommand:reply: 里不返回，主线程被堵死、整份日志停摆。
-    // 面板已收就不重开，结果交给本地朗读。
+    // 1.8.97：执行完不再回灌 AI（那会把原指令再发给模型，导致重复执行），
+    // 改成「把面板重新拉回来，问一句，然后停在这儿等用户下一句话」。
+    // 动作执行期间面板必须完全不在前台，否则 AX 看到的是面板、点不到 App 元素；
+    // 面板本来就在你说完 0.37 秒后退场了（pvcstate=5），所以这里只管事后拉起。
+    BOOL okAll = !strstr(out, "\"ok\":0");
+    const char *askTxt = okAll ? "还有别的要做的吗" : "这一步没做成";
+    SBLogSync("UI ask reopen ok=%d", okAll ? 1 : 0);
     if (!SBSiriVisible()) {
-        SBLogSync("UI siri gone step=%d pvcstate=%ld no-reopen",
-                  j->depth, SBSiriPVCStateNow());
+        SBSiriReopenPanel();
+        // 关键：必须等面板真的出现再提交。1.8.76 的死锁就是「重开后立刻提交」——
+        // present 还在主队列上跑，_handleCommand:reply: 也在等主队列，直接互锁。
+        for (int i = 0; i < 25 && !SBSiriVisible(); i++) usleep(100000);
+    }
+    SBLogSync("UI ask visible=%d pvcstate=%ld", SBSiriVisible(), SBSiriPVCStateNow());
+    if (SBSiriVisible() && j->conn) {
+        id connR = SBMsgC(j->conn, "retain");
+        const char *cp = strdup(askTxt);
+        // 提交放后台队列：面板刚起来时主队列很忙，这条路不结账，
+        // 面板会留在原地等你下一句（结账早了面板立刻收，用户就接不上了）。
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+            id t = cp ? SBStr(cp) : nil;
+            id cmd = t ? SBAceAddViews(t) : nil;
+            if (cmd) { SBLogSync("UI ask submit"); SBSubmitAceNoFlush(cmd, connR); }
+            else SBLogSync("UI ask no cmd");
+            SBMsgC(connR, "release");
+            if (cp) free((void *)cp);
+        });
     } else {
-        SBLogSync("UI siri still visible step=%d", j->depth);
+        SBLogSync("UI ask giveup vis=%d conn=%d", SBSiriVisible(), j->conn ? 1 : 0);
+        if (j->conn) SBSayAsyncGen(askTxt, j->conn, SBGenNow());
     }
-
-    // 1.8.93：失败直接收口，绝不回灌。
-    // 原来的链路是「回执 ok=0 → 带着原指令再问模型 → 模型再给一次同样的动作」，
-    // 一条指令能一路执行到 SB_UI_CAP 次才停（19:35 那次连滑 5 次就是这么来的）。
-    if (strstr(out, "\"ok\":0")) {
-        SBLogSync("UI fail stop step=%d out=%s", j->depth, out);
-        if (j->conn) {
-            SBSayAsyncGen("这一步没做成，我先停下", j->conn, SBGenNow());
-            SBMsgC(j->conn, "release");
-            j->conn = NULL;
-        }
-        g_uiRunning = 0;
-        free(j->json); free(j->orig); free(j);
-        return NULL;
-    }
-
-    const char *q = j->orig ? j->orig : "";
-    char ctx[900];
-    ctx[0] = 0;
-    SBUiContextText(ctx, (int)sizeof ctx);
-    size_t need = strlen(out) + strlen(q) + strlen(ctx) + 1000;
-    char *fb = calloc(1, need);
-    if (!fb) {
-        if (j->conn) SBMsgC(j->conn, "release");
-        g_uiRunning = 0;
-        free(j->json); free(j->orig); free(j);
-        return NULL;
-    }
-    if (j->depth >= g_uiCap) {
-        snprintf(fb, need,
-                 SB_UI_MARK "第%d步 返回=%s\n用户原话：%.300s\n上下文：%.500s\n"
-                 "步数已到上限：不要再输出动作JSON，直接用一句话（不超过60字）告诉用户当前结果。",
-                 j->depth, out, q, ctx);
-    } else {
-        snprintf(fb, need,
-                 SB_UI_MARK "第%d步 返回=%s\n用户原话：%.300s\n上下文：%.500s\n"
-                 "继续：还需要操作就再只输出一行 ui 动作JSON；已经完成就直接用一句话（不超过60字）回复用户，不要再输出JSON。",
-                 j->depth, out, q, ctx);
-    }
-    sbUtf8Trim(fb);   // 1.8.63：别让截断留下半个汉字
-
-    SBFbJob *f = calloc(1, sizeof(SBFbJob));
-    if (!f) {
-        if (j->conn) SBMsgC(j->conn, "release");
-        g_uiRunning = 0;
-        free(fb); free(j->json); free(j->orig); free(j);
-        return NULL;
-    }
-    f->conn = j->conn;           // 所有权转移，不再 release
-    f->text = fb;
-    g_uiRunning = 0;             // 1.8.61：动作执行完毕，放开单飞锁再回灌下一步
-    SBTaskState(1, "ui-feedback");
-    dispatch_async_f(dispatch_get_main_queue(), f, sbUiFeedbackRun);
-
+    if (j->conn) SBMsgC(j->conn, "release");
+    j->conn = NULL;
+    g_uiRunning = 0;
+    SBTaskState(0, "ui-done");
     free(j->json); free(j->orig); free(j);
     return NULL;
 }
