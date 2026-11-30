@@ -63,6 +63,7 @@ typedef int  (*AXValueGetValueFn)(CFTypeRef, int, void *);
 typedef AXEl (*AXSysCreateFn)(void);
 typedef int  (*AXGetPidFn)(AXEl, int *);
 typedef int  (*AXCopyNamesFn)(AXEl, CFArrayRef *);
+typedef int  (*AXSetAttrFn)(AXEl, CFStringRef, CFTypeRef);
 
 static AXCreateAppPidFn        g_axCreateApp = NULL;
 static AXCopyAttrFn            g_axCopyAttr = NULL;
@@ -79,6 +80,7 @@ static AXValueGetValueFn       g_axValueGet = NULL;
 static AXSysCreateFn           g_axSysCreate = NULL;
 static AXGetPidFn              g_axGetPid = NULL;
 static AXCopyNamesFn           g_axCopyNames = NULL;
+static AXSetAttrFn             g_axSetAttr = NULL;   // 1.8.102：往输入框写文字
 static void                   *g_axHandle = NULL;
 static int                     g_axTargetPid = 0;   // ap 命令手工指定目标进程
 static int                     g_axSkipFrontCheck = 0;  // actf 强制跳过"是否在屏幕上"的预检
@@ -271,6 +273,9 @@ static int axResolve(void) {
     if (!g_axGetPid && h) g_axGetPid = (AXGetPidFn)dlsym(h, "AXUIElementGetPid");
     g_axCopyNames = (AXCopyNamesFn)dlsym(RTLD_DEFAULT, "AXUIElementCopyAttributeNames");
     if (!g_axCopyNames && h) g_axCopyNames = (AXCopyNamesFn)dlsym(h, "AXUIElementCopyAttributeNames");
+    // 1.8.102：写值（搜索框填词）。公开 API，AXUIElementSetAttributeValue。
+    g_axSetAttr = (AXSetAttrFn)dlsym(RTLD_DEFAULT, "AXUIElementSetAttributeValue");
+    if (!g_axSetAttr && h) g_axSetAttr = (AXSetAttrFn)dlsym(h, "AXUIElementSetAttributeValue");
 
     SBLogSync("AX sym create=%d copy=%d hit=%d timeout=%d setEn=%d en=%d client=%d over=%d assoc=%d front=%d h=%d",
               g_axCreateApp ? 1 : 0, g_axCopyAttr ? 1 : 0, g_axHitTest ? 1 : 0,
@@ -1609,6 +1614,82 @@ static void axHitPid(float x, float y) {
 // 严格四态：no-pid / no-element / not-found / multiple / ok + changed
 static int axOnScreenPid(int rcOut[3]);
 
+// 1.8.102：往当前 App 的输入框里写文字（搜索框填词）。只负责"填进去"，
+// 由 SBExec 的 search 动词决定填完要不要再点搜索。选目标：role 含 TextField/SearchField。
+static void axSetText(const char *target, const char *text) {
+    char comm[64] = { 0 };
+    int pid = 0;
+    int byPid = 1;
+    for (const char *p = target; *p; p++) if (*p < '0' || *p > '9') { byPid = 0; break; }
+    if (byPid) pid = atoi(target);
+    else pid = axPidByQuery(target, comm, sizeof(comm));
+
+    SBLogSync("SETTEXT start target=%s pid=%d text='%.40s' setattr=%d",
+              target, pid, text ? text : "", g_axSetAttr ? 1 : 0);
+    if (pid <= 0 || !text || !*text || !g_axSetAttr) {
+        FILE *f = fopen(AX_ACT_FILE, "w");
+        if (f) {
+            fprintf(f, "{\"ok\":0,\"reason\":\"%s\",\"pid\":%d}\n",
+                    pid <= 0 ? "no-pid" : "no-setattr", pid);
+            fclose(f);
+        }
+        return;
+    }
+
+    axActivate();
+    if (g_axSkipFrontCheck == 0) {
+        int rcs[3];
+        int onp = axOnScreenPid(rcs);
+        if (onp != pid) {
+            SBLogSync("SETTEXT fail not-front pid=%d onscreen=%d", pid, onp);
+            FILE *f = fopen(AX_ACT_FILE, "w");
+            if (f) { fprintf(f, "{\"ok\":0,\"reason\":\"not-front\",\"pid\":%d}\n", pid); fclose(f); }
+            return;
+        }
+    }
+
+    g_axTargetPid = pid;
+    AXEl app = axAppElement(pid);
+    if (!app) {
+        SBLogSync("SETTEXT fail no-element pid=%d", pid);
+        FILE *f = fopen(AX_ACT_FILE, "w");
+        if (f) { fprintf(f, "{\"ok\":0,\"reason\":\"no-element\",\"pid\":%d}\n", pid); fclose(f); }
+        return;
+    }
+
+    CFStringRef key = axStr("AXValue");
+    CFStringRef val = axStr(text);
+    int fields = 0, done = 0, rcLast = -999;
+    CFTypeRef arr = axCopy(app, (CFStringRef)(uintptr_t)3015);
+    long n = (arr && CFGetTypeID(arr) == CFArrayGetTypeID()) ? (long)CFArrayGetCount((CFArrayRef)arr) : -1;
+    for (long i = 0; i < n && !done; i++) {
+        AXEl el = (AXEl)CFArrayGetValueAtIndex((CFArrayRef)arr, i);
+        if (!el) continue;
+        AXElInfo info;
+        axInfoOf(el, &info);
+        if (!strstr(info.role, "TextField") && !strstr(info.role, "SearchField")) continue;
+        if (!info.hasFrame || info.h <= 1) continue;
+        fields++;
+        rcLast = g_axSetAttr(el, key, val);
+        SBLogSync("SETTEXT field#%d role=%s ident=%.40s at=%g,%g rc=%d",
+                  fields, info.role, info.ident, info.x, info.y, rcLast);
+        if (rcLast == 0) done = 1;
+    }
+    if (arr) CFRelease(arr);
+    if (key) CFRelease(key);
+    if (val) CFRelease(val);
+
+    SBLogSync("SETTEXT done ok=%d fields=%d rc=%d", done, fields, rcLast);
+    FILE *f = fopen(AX_ACT_FILE, "w");
+    if (f) {
+        fprintf(f, "{\"ok\":%d,\"reason\":\"%s\",\"pid\":%d,\"fields\":%d,\"rc\":%d}\n",
+                done ? 1 : 0,
+                done ? "set" : (fields ? "set-failed" : "no-field"),
+                pid, fields, rcLast);
+        fclose(f);
+    }
+}
+
 static void axAct(const char *target, const char *label) {
     char comm[64] = { 0 };
     int pid = 0;
@@ -2606,6 +2687,19 @@ static int axHandleLine(char *line) {
         while (*rest == ' ') rest++;
         if (target[0] && rest[0]) axQuery(target, rest, isTap);
         else SBLogSync("FQ usage: %s <app名或pid> label=子串[&traits=..][&region=x1,y1,x2,y2][&idx=N]", isTap ? "tapq" : "findq");
+        return 1;
+    }
+
+    if (!strncmp(op, "settext ", 8)) {
+        // 1.8.102：settext <app名或pid> <要填的文字>
+        char target[128] = { 0 };
+        const char *rest = op + 8;
+        while (*rest == ' ') rest++;
+        int ti = 0;
+        while (*rest && *rest != ' ' && ti < 127) target[ti++] = *rest++;
+        while (*rest == ' ') rest++;
+        if (target[0] && rest[0]) axSetText(target, rest);
+        else SBLogSync("SETTEXT usage: settext <app名或pid> <文字>");
         return 1;
     }
 
