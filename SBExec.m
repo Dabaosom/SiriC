@@ -342,25 +342,28 @@ static int exRunHome(char *out, int sz) {
 // ---------------- 1.8.44：语义手势（不传坐标也能执行） ----------------
 // 坐标一律用 0~1 归一化，SBTouch 内部按屏幕宽高换算，换机型不用改。
 static int exGesture(const char *verb, double x, double y, double ms, char *out, int sz) {
-    int rc = 0;
+    // 1.8.93：SBTouch* 是 Unix 约定 —— 返回 0 才是成功（只有入队失败才 -1）。
+    // 这里原来直接当布尔用，手势明明滑了却回 {"ok":0}，上层判成失败后又回灌原指令，
+    // 模型再给一次同样的动作，就成了同一句话连滑好几次。
+    int rc = 0;   // 这里 0 = 还没做，1 = 成功
     double dur = ms > 0 ? ms : 0;
-    if (!strcmp(verb, "up"))            rc = SBTouchSwipe(0.5, 0.78, 0.5, 0.28, (int)(dur ? dur : 300));
-    else if (!strcmp(verb, "down"))     rc = SBTouchSwipe(0.5, 0.28, 0.5, 0.78, (int)(dur ? dur : 300));
-    else if (!strcmp(verb, "left"))     rc = SBTouchSwipe(0.85, 0.5, 0.18, 0.5, (int)(dur ? dur : 300));
-    else if (!strcmp(verb, "right"))    rc = SBTouchSwipe(0.15, 0.5, 0.82, 0.5, (int)(dur ? dur : 300));
-    else if (!strcmp(verb, "scrollup")) rc = SBTouchSwipe(0.5, 0.62, 0.5, 0.44, (int)(dur ? dur : 260));
-    else if (!strcmp(verb, "scrolldown")) rc = SBTouchSwipe(0.5, 0.44, 0.5, 0.62, (int)(dur ? dur : 260));
-    else if (!strcmp(verb, "tapcenter")) rc = SBTouchTap(0.5, 0.5);
+    if (!strcmp(verb, "up"))            rc = (SBTouchSwipe(0.5, 0.78, 0.5, 0.28, (int)(dur ? dur : 300)) == 0);
+    else if (!strcmp(verb, "down"))     rc = (SBTouchSwipe(0.5, 0.28, 0.5, 0.78, (int)(dur ? dur : 300)) == 0);
+    else if (!strcmp(verb, "left"))     rc = (SBTouchSwipe(0.85, 0.5, 0.18, 0.5, (int)(dur ? dur : 300)) == 0);
+    else if (!strcmp(verb, "right"))    rc = (SBTouchSwipe(0.15, 0.5, 0.82, 0.5, (int)(dur ? dur : 300)) == 0);
+    else if (!strcmp(verb, "scrollup")) rc = (SBTouchSwipe(0.5, 0.62, 0.5, 0.44, (int)(dur ? dur : 260)) == 0);
+    else if (!strcmp(verb, "scrolldown")) rc = (SBTouchSwipe(0.5, 0.44, 0.5, 0.62, (int)(dur ? dur : 260)) == 0);
+    else if (!strcmp(verb, "tapcenter")) rc = (SBTouchTap(0.5, 0.5) == 0);
     else if (!strcmp(verb, "double")) {
         double cx = (x > 0 && x <= 1) ? x : 0.5;
         double cy = (y > 0 && y <= 1) ? y : 0.5;
-        rc = SBTouchTap(cx, cy);
+        rc = (SBTouchTap(cx, cy) == 0);
         exSleepMs(110);
-        rc = SBTouchTap(cx, cy) && rc;
+        rc = (SBTouchTap(cx, cy) == 0) && rc;
     } else if (!strcmp(verb, "long")) {
         double cx = (x > 0 && x <= 1) ? x : 0.5;
         double cy = (y > 0 && y <= 1) ? y : 0.5;
-        rc = SBTouchLongPress(cx, cy, (int)(dur ? dur : 900));
+        rc = (SBTouchLongPress(cx, cy, (int)(dur ? dur : 900)) == 0);
     } else {
         exSet(out, sz, "{\"ok\":0,\"err\":\"unknown-gesture\"}");
         return 0;
@@ -641,7 +644,7 @@ static int exRunStep(const char *step, char *out, int sz) {
     }
     if (!strcmp(verb, "back")) {
         int rc = SBTouchSwipe(4, 480, 380, 480, 500);
-        snprintf(out, (size_t)sz, "{\"ok\":%d,\"gesture\":\"back\"}", rc ? 1 : 0);
+        snprintf(out, (size_t)sz, "{\"ok\":%d,\"gesture\":\"back\"}", rc == 0 ? 1 : 0);
         return 0;
     }
     if (!strcmp(verb, "sleep")) {
@@ -662,7 +665,7 @@ static int exRunStep(const char *step, char *out, int sz) {
         int ms = 500;
         sscanf(rest, "%lf %lf %lf %lf %d", &a, &b, &c, &d, &ms);
         int rc = SBTouchSwipe(a, b, c, d, ms);
-        snprintf(out, (size_t)sz, "{\"ok\":%d,\"gesture\":\"swipe\"}", rc ? 1 : 0);
+        snprintf(out, (size_t)sz, "{\"ok\":%d,\"gesture\":\"swipe\"}", rc == 0 ? 1 : 0);
         return 0;
     }
     if (!strcmp(verb, "tap")) {
@@ -670,7 +673,7 @@ static int exRunStep(const char *step, char *out, int sz) {
         double a = 0, b = 0;
         if (sscanf(rest, "%lf %lf", &a, &b) == 2) {
             int rc = SBTouchTap(a, b);
-            snprintf(out, (size_t)sz, "{\"ok\":%d,\"gesture\":\"tap\",\"x\":%.0f,\"y\":%.0f}", rc ? 1 : 0, a, b);
+            snprintf(out, (size_t)sz, "{\"ok\":%d,\"gesture\":\"tap\",\"x\":%.0f,\"y\":%.0f}", rc == 0 ? 1 : 0, a, b);
         } else if (rest[0]) {
             return exRunTapq(rest, "", out, sz);
         } else {
@@ -1126,17 +1129,17 @@ int SBUiExec(const char *json, char *out, int outSz) {
     if (!strcmp(verb, "open")) { exRunOpen(app, out, outSz); goto trace; }
     if (!strcmp(verb, "back")) {
         int rc = SBTouchSwipe(4, 480, 380, 480, 500);
-        snprintf(out, (size_t)outSz, "{\"ok\":%d,\"verb\":\"back\"}", rc ? 1 : 0);
+        snprintf(out, (size_t)outSz, "{\"ok\":%d,\"verb\":\"back\"}", rc == 0 ? 1 : 0);
         goto trace;
     }
     if (!strcmp(verb, "swipe")) {
         int rc = SBTouchSwipe(x, y, x2, y2, (int)ms);
-        snprintf(out, (size_t)outSz, "{\"ok\":%d,\"verb\":\"swipe\"}", rc ? 1 : 0);
+        snprintf(out, (size_t)outSz, "{\"ok\":%d,\"verb\":\"swipe\"}", rc == 0 ? 1 : 0);
         goto trace;
     }
     if (!strcmp(verb, "tapxy")) {
         int rc = SBTouchTap(x, y);
-        snprintf(out, (size_t)outSz, "{\"ok\":%d,\"verb\":\"tapxy\",\"x\":%.0f,\"y\":%.0f}", rc ? 1 : 0, x, y);
+        snprintf(out, (size_t)outSz, "{\"ok\":%d,\"verb\":\"tapxy\",\"x\":%.0f,\"y\":%.0f}", rc == 0 ? 1 : 0, x, y);
         goto trace;
     }
     if (!strcmp(verb, "flow")) {
