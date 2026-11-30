@@ -50,6 +50,13 @@ BOOL SBCooling(void) {
     return NO;
 }
 
+// 1.8.85：这一轮交给系统原生处理（开 App / 回桌面）时必须清掉冷却，
+// 否则上一轮 AI 答案留下的冷却窗会把系统这条原生回答一起吞掉 —— 用户眼里就是「没声音」。
+void SBCoolClear(void) {
+    g_coolTv.tv_sec = 0;
+    g_coolTv.tv_usec = 0;
+}
+
 // 快捷指令分支要用：原生这条 AddViews 到底来没来（来了说明已被我们吞下，
 // 此时才安全地提交自己的答案，否则可能和稍后到达的原生回答撞车）。
 int SBShimSwallowCount(void) { return g_swallow; }
