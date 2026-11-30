@@ -1,8 +1,8 @@
 Package: com.doubao.siribridge
 Name: SiriBridge
-Version: 1.8.107
+Version: 1.8.108
 Architecture: iphoneos-arm64e
-Description: Siri AI bridge - phonetic gesture intent + multi-candidate ASR (1.8.107)
+Description: Siri AI bridge - phonetic gesture + multi-candidate + text request hook (1.8.108)
 Maintainer: doubao
 Author: doubao
 Section: Tweaks
