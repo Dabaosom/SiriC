@@ -50,6 +50,10 @@ const char *SBLastRouteWhy(void);
 #define SB_ROUTE_NATIVE       3
 int SBRoutePlan(id text, char *why, int whySz, char *scName, int scSz);
 unsigned long SBRouteNextSeq(void);
+// 1.8.81：本地快速分流白名单。命中返回 1，act 为 open/tap/home/swipe，arg 为参数。
+// SBQuickSensitive 判断一句话里是否含支付/发送/删除等必须走云端的词。
+int  SBQuickClassify(const char *raw, char *act, int actSz, char *arg, int argSz);
+BOOL SBQuickSensitive(const char *s);
 BOOL SBInterruptTry(const char *s);
 void SBTurnOnScreen(BOOL v);
 const char *SBStripWake(const char *s);
