@@ -1,5 +1,6 @@
 #import "SiriBridge.h"
 #include <string.h>
+#include <stdio.h>
 
 //  L1：先调原实现，再取文本。
 //  SASSpeechRecognized 上有 af_bestTextInterpretation；其 recognition 指向 SASRecognition，
@@ -8,6 +9,7 @@
 static SBTextFn g_textFn = NULL;
 static IMP g_origRec = NULL;
 static IMP g_origDel = NULL;
+static id  g_lastRec = nil;     // 1.8.107：最近一次识别对象（SBOnText 里取多候选用）
 
 void SBSetTextFunc(SBTextFn fn) { g_textFn = fn; }
 
@@ -83,6 +85,7 @@ static id SBTextFrom(id recognized) {
 
 static void sbRec(id self, SEL _cmd, id recognition) {
     if (g_origRec) ((void (*)(id, SEL, id))g_origRec)(self, _cmd, recognition);
+    SBSetLastRecognized(recognition);
 #if SB_STAGE >= 2
     Class cls = object_getClass(recognition);
     SBLog("R2 cls=%s", cls ? class_getName(cls) : "(nil)");
@@ -119,12 +122,109 @@ static id SBConnectionFromIvars(id obj) {
 
 static void sbDel(id self, SEL _cmd, id recognition) {
     if (g_origDel) ((void (*)(id, SEL, id))g_origDel)(self, _cmd, recognition);
+    SBSetLastRecognized(recognition);
 #if SB_STAGE >= 2
     id t = SBTextFrom(recognition);
     if (t && g_textFn) g_textFn(t, SBConnectionFromIvars(self));
 #else
     SBLog("RECOG del hit recog=%p del=%p", (void *)recognition, (void *)self);
 #endif
+}
+
+// ===== 1.8.107：多候选 =====
+// 系统 ASR 一般给多条候选（同一句被听成几个版本），以前只取 best 一条，
+// best 一错就整句判错。这里把 best + 每个 interpretation 都收成一条候选。
+void SBSetLastRecognized(id recognized) { g_lastRec = recognized; }
+
+static int sbPushCand(char out[][192], int n, int max, const char *s) {
+    if (!s || !*s || n >= max) return n;
+    for (int i = 0; i < n; i++) if (!strcmp(out[i], s)) return n;
+    snprintf(out[n], 192, "%s", s);
+    return n + 1;
+}
+
+static int sbCandFromInterp(id interp, char *buf, int sz) {
+    if (!interp) return 0;
+    id tokens = sbGet(interp, "tokens");
+    unsigned long nt = sbCount(tokens);
+    int used = 0;
+    for (unsigned long k = 0; k < nt && used < sz - 2; k++) {
+        id tok = sbAt(tokens, k);
+        id s = sbGet(tok, "text");
+        const char *cs = s ? (const char *)SBMsgC(s, "UTF8String") : NULL;
+        if (!cs || !*cs) continue;
+        used += snprintf(buf + used, (size_t)(sz - used), "%s%s", used ? " " : "", cs);
+    }
+    return used;
+}
+
+int SBLastCandidateTexts(char out[][192], int max) {
+    if (!out || max <= 0) return 0;
+    int n = 0;
+    id rec = g_lastRec;
+    if (!rec) return 0;
+
+    id best = sbGet(rec, "af_bestTextInterpretation");
+    if (SBClassIs(best, "NSString")) {
+        n = sbPushCand(out, n, max, (const char *)SBMsgC(best, "UTF8String"));
+    }
+
+    id rc = sbGet(rec, "recognition");
+    id phrases = sbGet(rc, "phrases");
+    unsigned long np = sbCount(phrases);
+    for (unsigned long i = 0; i < np && n < max; i++) {
+        id phrase = sbAt(phrases, i);
+        id interps = sbGet(phrase, "interpretations");
+        unsigned long ni = sbCount(interps);
+        for (unsigned long j = 0; j < ni && n < max; j++) {
+            char buf[192];
+            if (sbCandFromInterp(sbAt(interps, j), buf, (int)sizeof buf) > 0) {
+                n = sbPushCand(out, n, max, buf);
+            }
+        }
+    }
+    SBLog("CAND n=%d", n);
+    return n;
+}
+
+// ===== 1.8.107：文本请求入口（打字 / Type-to-Siri）=====
+// 只读扫描：把 AFConnection / SiriUISiriSession 上所有「疑似文本入口」的方法名打出来，
+// 不做 swizzle。拿到真实名字后再精确挂，避免盲挂导致 SpringBoard 崩。
+static int sbInterestingSel(const char *sn) {
+    static const char *K[] = {
+        "Text", "text", "SpeechRecogni", "Recognition", "startRequest", "StartRequest",
+        "sendCommand", "SendCommand", "RequestWithInfo", "RequestWithOptions", NULL
+    };
+    for (int i = 0; K[i]; i++) {
+        if (strstr(sn, K[i])) {
+            // 排除明显无关的（observe value 之类）
+            if (strstr(sn, "observeValueForKeyPath")) return 0;
+            return 1;
+        }
+    }
+    return 0;
+}
+
+void SBInstallTextRequestHooks(void) {
+    static const char *kCls[] = {
+        "AFConnection", "SiriUISiriSession", "AFConnectionClientServiceDelegate",
+        "SASSpeechRecognized", NULL
+    };
+    for (int i = 0; kCls[i]; i++) {
+        Class c = objc_getClass(kCls[i]);
+        if (!c) { SBLog("ENTRY cls=%s missing", kCls[i]); continue; }
+        unsigned int n = 0;
+        Method *ms = class_copyMethodList(c, &n);
+        if (!ms) continue;
+        for (unsigned int j = 0; j < n; j++) {
+            const char *sn = sel_getName(method_getName(ms[j]));
+            if (!sbInterestingSel(sn)) continue;
+            SBLog("ENTRY cls=%s sel=%s type=%s", kCls[i], sn,
+                  method_getTypeEncoding(ms[j]) ? method_getTypeEncoding(ms[j]) : "?");
+        }
+        free(ms);
+    }
+    SBLog("ENTRY scan done");
 }
 
 BOOL SBInstallRecognitionHook(Class connClass, Class delClass) {
