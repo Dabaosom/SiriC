@@ -197,3 +197,18 @@ int  SBFuzzyContains(const char *text, const char *kw);      // 含目标（同�
 int  SBFuzzyScore(const char *a, const char *b);             // 相似度 0..100
 int  SBStripOrdinal(const char *s, char *out, int sz);       // 剥「第一个/第2条」→ 返回序号(-1=无)，out=实体词
 void SBStripFill(const char *s, char *out, int sz);          // 去「请/帮我/一下/吧」等口语壳
+
+// ===== 1.8.107 音素级意图对齐（SBMatch.m）=====
+// 同音字自动归并：问「有没有动作音 / 方向音」，而不是枚举具体写法。
+int SBFindPyPos(const char *text, const char *pyName);       // 该读音的汉字序号，无则 -1
+int SBHasPy(const char *text, const char *pyName);           // 1=含该读音的字
+int SBHanCount(const char *text);                            // 汉字个数
+int SBPySeq(const char *text, char *out, int sz);            // 转成拼音串（日志用）
+int SBPyPrefixLen(const char *text, const char *pySeq);      // 句首音素匹配长度（0=不匹配）
+int SBPyPrefixStrip(const char *text, const char *pySeq, char *out, int sz); // 剥句首音素前缀
+
+// ===== 1.8.107 识别入口：多候选 + 最近一次识别对象（SBRecog.m）=====
+// 系统 ASR 一般给多个候选，以前只取 best 一条；现在 best 不中时可回退到其它候选。
+void SBSetLastRecognized(id recognized);
+int  SBLastCandidateTexts(char out[][192], int max);         // 返回条数（含 best）
+void SBInstallTextRequestHooks(void);                        // 打字输入（Type to Siri）入口
