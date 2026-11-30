@@ -1840,8 +1840,33 @@ static void *sbProbeSiriClassesThread(void *arg) {
         "SiriActivationConnection",
         "SiriActivationContext",
         "SiriPresentationService",
+        // 1.8.98：重开面板要补 requestOptions，先把这些候选类型摊开看参数类型
+        "SiriRequestOptions",
+        "AFRequestInfo",
+        "AFRequestOptions",
+        "SiriPresentationRequestOptions",
+        "SiriPresentationRequestOptionsType",
+        "SiriPresentationActivationRequest",
         NULL
     };
+    // 1.8.98：AFConnection 上跟 request / present / option 有关的方法，带类型编码
+    {
+        Class c = objc_getClass("AFConnection");
+        if (c) {
+            unsigned mc = 0;
+            Method *ms = class_copyMethodList(c, &mc);
+            for (unsigned k = 0; k < mc; k++) {
+                const char *sn = sel_getName(method_getName(ms[k]));
+                if (!sn) continue;
+                if (sbContainsCI(sn, "request") || sbContainsCI(sn, "present") ||
+                    sbContainsCI(sn, "option") || sbContainsCI(sn, "start")) {
+                    const char *enc = method_getTypeEncoding(ms[k]);
+                    SBLogCrit("PROBER AFConnection -%s %s", sn, enc ? enc : "?");
+                }
+            }
+            free(ms);
+        }
+    }
     for (int i = 0; names[i]; i++) {
         Class c = objc_getClass(names[i]);
         SBLogCrit("PROBE class %s exists=%d", names[i], c ? 1 : 0);
@@ -1855,8 +1880,11 @@ static void *sbProbeSiriClassesThread(void *arg) {
             if (sbContainsCI(sn, "present") || sbContainsCI(sn, "activat") || sbContainsCI(sn, "begin") ||
                 sbContainsCI(sn, "start") || sbContainsCI(sn, "show") || sbContainsCI(sn, "dismiss") ||
                 sbContainsCI(sn, "wake") || sbContainsCI(sn, "host") || sbContainsCI(sn, "window") ||
-                sbContainsCI(sn, "session") || sbContainsCI(sn, "mode") || sbContainsCI(sn, "request")) {
-                SBLogCrit("PROBEM %s -%s", names[i], sn);
+                sbContainsCI(sn, "session") || sbContainsCI(sn, "mode") || sbContainsCI(sn, "request") ||
+                sbContainsCI(sn, "init") || sbContainsCI(sn, "option") || sbContainsCI(sn, "context")) {
+                // 1.8.98：带上类型编码，才能看清每个参数到底是什么类
+                const char *enc = method_getTypeEncoding(ms[k]);
+                SBLogCrit("PROBEM %s -%s %s", names[i], sn, enc ? enc : "?");
             }
         }
         free(ms);
