@@ -1841,6 +1841,7 @@ typedef struct {
     int hasRegion; float rx1, ry1, rx2, ry2;
     int pick;   // 0=默认(多条即报 multiple) 1=area(取面积最大) 2=first 3=last
     int hasSel, selIdx;   // 1.8.105：显式指定第 N 个命中（「第二个」用这个）
+    int hasClick;         // 1.8.105：只要屏幕中部可点区域内的元素（「点第一个结果」用这个）
 } AxQ;
 
 typedef struct {
@@ -1880,6 +1881,8 @@ static int axQParse(const char *spec, AxQ *q) {
         } else if (!strncmp(k, "sel", 3)) {
             q->hasSel = 1;
             q->selIdx = atoi(v);
+        } else if (!strncmp(k, "clickable", 9)) {
+            q->hasClick = 1;
         } else return 0;
         p = amp ? amp + 1 : NULL;
     }
@@ -1893,6 +1896,9 @@ static int axQMatch(const AxQ *q, int i, const char *lbl, const char *tr, CGPoin
     if (q->hasTraits && !axCaseContains(tr, q->traits)) return 0;
     if (q->idx >= 0 && i != q->idx) return 0;
     if (q->hasRegion && !(c.x >= q->rx1 && c.x <= q->rx2 && c.y >= q->ry1 && c.y <= q->ry2)) return 0;
+    // 1.8.105：「点第一个结果」这类没有明确文案的指令，只要落在内容区中部的元素
+    // （避开状态栏导航栏、避开底部 Siri/手势条），自上而下第一个就是用户看到的第一个
+    if (q->hasClick && !(c.x > 12 && c.x < 418 && c.y > 110 && c.y < 830)) return 0;
     return 1;
 }
 
@@ -1904,6 +1910,8 @@ static int axQCollect(AXEl app, const AxQ *q, AxQRes *r) {
     for (long i = 0; i < n; i++) {
         AXEl el = (AXEl)CFArrayGetValueAtIndex((CFArrayRef)arr, i);
         if (!el) continue;
+        // 1.8.105：子元素也压超时，失效元素立刻失败，不各等 6 秒
+        if (g_axTimeout) g_axTimeout(el, 0.4f);
         char lbl[120]; axLabelOf(el, lbl, sizeof(lbl));
         r->n0++; r->h0 += (int)strlen(lbl);
 
@@ -1987,6 +1995,22 @@ static void axQuery(const char *target, const char *spec, int doTap) {
         FILE *f = fopen(path, "w");
         if (f) { fprintf(f, "{\"ok\":0,\"mode\":\"%s\",\"reason\":\"no-element\",\"pid\":%d}\n", mode, pid); fclose(f); }
         return;
+    }
+
+    // 1.8.105：tap 前先确认目标 App 真在前台。
+    // 后台 App 的元素全部失效，逐个查询会各等 6 秒（41 个元素 = 4 分钟），
+    // 这就是「点第一个没反应、随后整机卡住」的真因。前置判掉，一行日志就返回。
+    if (doTap && !g_axSkipFrontCheck) {
+        int rcs0[3] = { 0, 0, 0 };
+        int onp = axOnScreenPid(rcs0);
+        if (onp != pid) {
+            SBLogSync("FQ fail reason=not-front pid=%d onscreen=%d rc=%d,%d,%d",
+                      pid, onp, rcs0[0], rcs0[1], rcs0[2]);
+            FILE *f = fopen(AX_ACT_FILE, "w");
+            if (f) { fprintf(f, "{\"ok\":0,\"mode\":\"tapq\",\"reason\":\"not-front\",\"pid\":%d,\"onscreen\":%d,\"spec\":\"%s\"}\n", pid, onp, spec); fclose(f); }
+            CFRelease(app);
+            return;
+        }
     }
 
     AxQRes r;
