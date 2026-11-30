@@ -13,6 +13,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <ctype.h>
 #include "py_table.inc"
 
 typedef struct { uint32_t cp; int py; } SBU;
@@ -177,6 +178,121 @@ int SBStripOrdinal(const char *s, char *out, int sz) {
     while (*after == ' ' || *after == '\t') after++;
     if (out && sz > 0) snprintf(out, (size_t)sz, "%s", after);
     return ord;
+}
+
+// ===== 1.8.107：音素级意图对齐 =====
+// 不再枚举「往上滑 / 上滑 / 上华 / 晚上滑」，只问两个问题：
+//   这句话里有没有「动作音」？有没有「方向音」？
+// 同音字天然共享拼音组，所以 ASR 错成哪个字都无所谓 —— 这是结构匹配，不是补丁。
+
+static int sbPyGrp(const char *name) {
+    if (!name || !*name) return 0;
+    for (int i = 0; i < SB_PY_N; i++) if (!strcmp(kPyStr[i], name)) return i + 1;
+    return 0;
+}
+
+// 文本里是否有读作 pyName 的字（返回汉字序号，没有 -1）
+int SBFindPyPos(const char *text, const char *pyName) {
+    if (!text || !pyName) return -1;
+    int g = sbPyGrp(pyName);
+    if (!g) return -1;
+    SBU a[192];
+    int n = sbDecode(text, a, 192);
+    for (int i = 0; i < n; i++) if (a[i].py == g) return i;
+    return -1;
+}
+
+int SBHasPy(const char *text, const char *pyName) {
+    return SBFindPyPos(text, pyName) >= 0;
+}
+
+// 文本里有多少个汉字（判断"短口令"用）
+int SBHanCount(const char *text) {
+    if (!text) return 0;
+    SBU a[192];
+    return sbDecode(text, a, 192);
+}
+
+// 把文本转成空格分隔的拼音串（只想在日志里看清 ASR 到底听成了什么）
+int SBPySeq(const char *text, char *out, int sz) {
+    if (out && sz > 0) out[0] = 0;
+    if (!text || !out || sz <= 4) return 0;
+    SBU a[192];
+    int n = sbDecode(text, a, 192);
+    int used = 0;
+    for (int i = 0; i < n && used < sz - 2; i++) {
+        if (a[i].py > 0 && a[i].py <= SB_PY_N) {
+            used += snprintf(out + used, (size_t)(sz - used), "%s%s",
+                             used ? " " : "", kPyStr[a[i].py - 1]);
+        } else if (a[i].cp < 0x80) {
+            used += snprintf(out + used, (size_t)(sz - used), "%s%c",
+                             used ? " " : "", (char)a[i].cp);
+        }
+    }
+    return used;
+}
+
+// 按音素序列匹配句首：pySeq 形如 "yong ai"（空格分隔每个音）。
+// 返回匹配到的字数（0=不匹配）。ASCII 单词只比首字母 —— ASR 把 "AI" 听成 "AR/A/爱" 都能接住。
+int SBPyPrefixLen(const char *text, const char *pySeq) {
+    if (!text || !pySeq || !*pySeq) return 0;
+    SBU a[96];
+    int n = sbDecode(text, a, 96);
+    if (!n) return 0;
+    char tmp[96];
+    snprintf(tmp, sizeof tmp, "%s", pySeq);
+    const char *w[8];
+    int nw = 0;
+    char *save = NULL;
+    for (char *t = strtok_r(tmp, " ", &save); t && nw < 8; t = strtok_r(NULL, " ", &save)) w[nw++] = t;
+    if (!nw || nw > n) return 0;
+    for (int i = 0; i < nw; i++) {
+        const char *word = w[i];
+        if (strlen(word) == 1 && (unsigned char)word[0] < 0x80) {
+            uint32_t lo = (uint32_t)tolower((unsigned char)word[0]);
+            uint32_t up = (uint32_t)toupper((unsigned char)word[0]);
+            if (a[i].cp != lo && a[i].cp != up) return 0;
+        } else {
+            int g = sbPyGrp(word);
+            if (!g || a[i].py != g) return 0;
+        }
+    }
+    return nw;
+}
+
+// 剥掉句首音素前缀（"用AI执行…" / "用AR执行…" / "用爱执行…"），返回剥掉的字数
+int SBPyPrefixStrip(const char *text, const char *pySeq, char *out, int sz) {
+    if (out && sz > 0) out[0] = 0;
+    int k = SBPyPrefixLen(text, pySeq);
+    if (k <= 0) return 0;
+    const unsigned char *p = (const unsigned char *)text;
+    int skipped = 0;
+    while (*p && skipped < k) {
+        if (*p < 0x80) p++;
+        else if ((*p & 0xE0) == 0xC0 && p[1]) p += 2;
+        else if ((*p & 0xF0) == 0xE0 && p[1] && p[2]) p += 3;
+        else if ((*p & 0xF8) == 0xF0 && p[1] && p[2] && p[3]) p += 4;
+        else p++;
+        skipped++;
+    }
+    // 「用AR」里剩下的 R 这类尾巴
+    while (*p && (unsigned char)*p < 0x80 && isalpha(*p)) p++;
+    while (*p == ' ' || *p == '\t') p++;
+    if (p[0] == 0xEF && p[1] == 0xBC && p[2] == 0x8C) p += 3;   // ，
+    if (*p == ',' || *p == ':') p++;
+    while (*p == ' ' || *p == '\t') p++;
+    // 「用AI 执行 X」「用AI 来 X」：动作壳一起去掉
+    static const char *kShell[] = { "执行", "来执行", "来", "帮我执行", "帮我", NULL };
+    for (int i = 0; kShell[i]; i++) {
+        size_t L = strlen(kShell[i]);
+        if (!strncmp((const char *)p, kShell[i], L) && p[L]) {
+            p += L;
+            while (*p == ' ' || *p == '\t') p++;
+            break;
+        }
+    }
+    snprintf(out, (size_t)sz, "%s", (const char *)p);
+    return k;
 }
 
 // 去口语外壳（不动中间内容，只削头尾），便于和 label 对齐
