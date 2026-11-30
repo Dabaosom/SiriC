@@ -776,7 +776,12 @@ static int exRunStep(const char *step, char *out, int sz) {
         }
         return 0;
     }
-    if (!strcmp(verb, "open")) return exRunOpen(rest, out, sz);
+    if (!strcmp(verb, "open")) {
+        // 1.8.103：flow / do 走的也是这里，成功就把「最后停在哪个 App」记下来
+        int rc = exRunOpen(rest, out, sz);
+        if (strstr(out, "\"ok\":1") && rest[0]) SBNoteActApp(rest);
+        return rc;
+    }
     if (!strcmp(verb, "act")) {
         char app[96], text[160];
         app[0] = text[0] = 0;
