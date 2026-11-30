@@ -1221,6 +1221,12 @@ static int sbUiStart(const char *brace, id conn, SBJob *job) {
     g_uiDepth++;
     SBLogSync("UI step=%d", g_uiDepth);
     SBTaskState(2, "ui-exec");
+    // 1.8.89：动作前先应一声。
+    // Siri 的答话只能挂在「当前这条请求」上：面板一收（执行动作必须先收面板才能点 App），
+    // 那条 AFConnection 就作废了，执行完再提交只会入库、不出声，用户听到的永远是「干完没反应」。
+    // 所以趁面板还在，先把「好的」交给原生管线念出去，让用户确认指令被接住了；
+    // 真正的执行结果留到下一轮（或下次唤醒）呈现。
+    SBSayAsync("好的", conn);
     SBUiJob *j = calloc(1, sizeof(SBUiJob));
     if (!j) { g_uiRunning = 0; return 0; }
     j->conn = SBMsgC(conn, "retain");
