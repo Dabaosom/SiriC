@@ -1511,11 +1511,29 @@ static int axPidByQuery(const char *q, char *commOut, size_t cap) {
         { "信息", "MobileSMS" }, { "相册", "MobileSlideShow" }, { "时钟", "MobileTimer" },
         { "相机", "Camera" }, { "日历", "MobileCal" }, { "备忘录", "MobileNotes" },
         { "地图", "Maps" }, { "邮件", "MobileMail" }, { "音乐", "Music" },
-        { "微信", "WeChat" }, { "抖音", "Aweme" }, { "Safari", "MobileSafari" }
+        { "微信", "WeChat" }, { "抖音", "Aweme" }, { "Safari", "MobileSafari" },
+        // 1.8.105：常用三方 App 的进程名（p_comm），原来是空表，导致 findq 美团 直接 no-pid
+        { "美团", "imeituan" }, { "美团外卖", "imeituan" }, { "淘宝", "Taobao" },
+        { "天猫", "Taobao" }, { "拼多多", "pinduoduo" }, { "小红书", "xhs" },
+        { "微博", "weibo" }, { "知乎", "zhihu" }, { "哔哩哔哩", "BiliUniverse" },
+        { "B站", "BiliUniverse" }, { "高德", "amap" }, { "高德地图", "amap" },
+        { "饿了么", "eleme" }, { "大众点评", "dianping" }, { "京东", "JD" },
+        { "闲鱼", "Xianyu" }, { "支付宝", "Alipay" }, { "QQ", "QQ" },
+        { "钉钉", "DingTalk" }, { "飞书", "Feishu" }, { "网易云音乐", "NeteaseCloudMusic" },
+        { "腾讯视频", "TencentVideo" }, { "爱奇艺", "iQIYI" }, { "优酷", "YouKu" },
+        { "快手", "Kwai" }, { "今日头条", "News" }, { "百度", "Baidu" },
     };
     const char *want = q;
     for (size_t i = 0; i < sizeof(al) / sizeof(al[0]); i++) {
         if (!strcmp(q, al[i][0])) { want = al[i][1]; break; }
+    }
+    // 1.8.105：表里没有的中文名，用已装应用反查 bundle（美团、盒马、山姆…都能落到进程名）
+    if (want == q) {
+        char bun[160] = { 0 };
+        if (SBAxisBundleForName(q, bun, sizeof bun) && bun[0]) {
+            const char *dot = strrchr(bun, '.');
+            want = (dot && dot[1]) ? dot + 1 : bun;
+        }
     }
     if (strchr(want, '.')) {
         const char *dot = strrchr(want, '.');
@@ -1822,6 +1840,7 @@ typedef struct {
     int idx;
     int hasRegion; float rx1, ry1, rx2, ry2;
     int pick;   // 0=默认(多条即报 multiple) 1=area(取面积最大) 2=first 3=last
+    int hasSel, selIdx;   // 1.8.105：显式指定第 N 个命中（「第二个」用这个）
 } AxQ;
 
 typedef struct {
@@ -1858,6 +1877,9 @@ static int axQParse(const char *spec, AxQ *q) {
             else if (!strcmp(v, "first")) q->pick = 2;
             else if (!strcmp(v, "last")) q->pick = 3;
             else return 0;
+        } else if (!strncmp(k, "sel", 3)) {
+            q->hasSel = 1;
+            q->selIdx = atoi(v);
         } else return 0;
         p = amp ? amp + 1 : NULL;
     }
@@ -1865,7 +1887,9 @@ static int axQParse(const char *spec, AxQ *q) {
 }
 
 static int axQMatch(const AxQ *q, int i, const char *lbl, const char *tr, CGPoint c) {
-    if (q->hasLabel && !axCaseContains(lbl, q->label)) return 0;
+    // 1.8.105：文案匹配走 SBFuzzyContains —— 精确子串优先，失败再按同音/近音近似
+    // （ASR 把「芝士奶盖四季春」听成「芝士奶盖四计春」也要能对上）
+    if (q->hasLabel && !axCaseContains(lbl, q->label) && !SBFuzzyContains(lbl, q->label)) return 0;
     if (q->hasTraits && !axCaseContains(tr, q->traits)) return 0;
     if (q->idx >= 0 && i != q->idx) return 0;
     if (q->hasRegion && !(c.x >= q->rx1 && c.x <= q->rx2 && c.y >= q->ry1 && c.y <= q->ry2)) return 0;
@@ -1948,6 +1972,14 @@ static void axQuery(const char *target, const char *spec, int doTap) {
         return;
     }
 
+    // 1.8.105：Siri 面板还在屏幕上时点击会打在面板上（实测 UI siri hidden=0 就往下走），
+    // 点之前先等它收，最多 2.5 秒；超时记一笔但仍然点（交给上层判断）。
+    if (doTap && SBSiriVisible()) {
+        int w = 0;
+        for (; w < 25 && SBSiriVisible(); w++) usleep(100000);
+        SBLogSync("FQ wait panel gone=%d after=%dms", SBSiriVisible() ? 0 : 1, w * 100);
+    }
+
     axActivate();
     AXEl app = axAppElement(pid);
     if (!app) {
@@ -1986,9 +2018,14 @@ static void axQuery(const char *target, const char *spec, int doTap) {
         if (onp != pid) reason = "not-front";
     }
 
-    // 选点：pick=area 取 frame 面积最大，first/last 取首末，未指定则多条即 multiple（不猜）
+    // 选点：sel=N 指定命中序号；pick=area 取 frame 面积最大，first/last 取首末，未指定则多条即 multiple（不猜）
     int sel = 0;
-    if (!reason && r.count > 1 && q.pick) {
+    if (!reason && r.count > 1 && q.hasSel) {
+        sel = q.selIdx;
+        if (sel < 0) sel = 0;
+        if (sel >= r.count) sel = r.count - 1;
+        SBLogSync("FQ pick sel=%d of %d label='%s'", sel, r.count, r.lbl[sel]);
+    } else if (!reason && r.count > 1 && q.pick) {
         if (q.pick == 1) {
             float best = -1;
             for (int k = 0; k < r.count; k++) {
@@ -2000,7 +2037,7 @@ static void axQuery(const char *target, const char *spec, int doTap) {
         }
         SBLogSync("FQ pick mode=%d sel=%d label='%s'", q.pick, sel, r.lbl[sel]);
     }
-    if (!reason && r.count > 1 && !q.pick) reason = "multiple";
+    if (!reason && r.count > 1 && !q.pick && !q.hasSel) reason = "multiple";
 
     if (reason) {
         SBLogSync("FQ fail reason=%s pid=%d spec='%s' hits=%d", reason, pid, spec, r.count);
@@ -2017,8 +2054,23 @@ static void axQuery(const char *target, const char *spec, int doTap) {
     }
 
     CGPoint pt = r.ct[sel];
-    int tap = SBTouchTap(pt.x, pt.y);
-    SBLogSync("FQ tap pid=%d spec='%s' sel=%d at=%g,%g rc=%d", pid, spec, sel, pt.x, pt.y, tap);
+    // 1.8.105：优先走无障碍 AXPress（发给目标 App 自己处理），物理点击会被 Siri 面板挡住；
+    // AXPress 不成功（元素不支持）再退回物理点。
+    int axrc = -1;
+    if (g_axAction) {
+        CFTypeRef arrT = axCopy(app, (CFStringRef)(uintptr_t)3015);
+        if (arrT && CFGetTypeID(arrT) == CFArrayGetTypeID() &&
+            r.idx[sel] >= 0 && r.idx[sel] < CFArrayGetCount((CFArrayRef)arrT)) {
+            AXEl hit = (AXEl)CFArrayGetValueAtIndex((CFArrayRef)arrT, r.idx[sel]);
+            if (hit) axrc = g_axAction(hit, CFSTR("AXPress"));
+        }
+        if (arrT) CFRelease(arrT);
+    }
+    if (axrc == 0) {
+        SBLogSync("FQ tap via AXPress pid=%d spec='%s' sel=%d at=%g,%g", pid, spec, sel, pt.x, pt.y);
+    }
+    int tap = (axrc == 0) ? 0 : SBTouchTap(pt.x, pt.y);
+    SBLogSync("FQ tap pid=%d spec='%s' sel=%d at=%g,%g rc=%d ax=%d", pid, spec, sel, pt.x, pt.y, tap, axrc);
     usleep(1200000);
 
     int n1 = 0, h1 = 0;
