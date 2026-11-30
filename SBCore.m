@@ -513,6 +513,12 @@ void SBNoteActApp(const char *name) {
     SBLogSync("CTX actApp=%s", g_actApp[0] ? g_actApp : "home");
 }
 
+const char *SBActAppName(void) {
+    if (!g_actApp[0]) return "";
+    if (time(NULL) - g_actAppAt > 1200) return "";   // 超过 20 分钟当无效
+    return g_actApp;
+}
+
 static void sbCtxClear(void) {
     pthread_mutex_lock(&g_cxLock);
     for (int i = 0; i < g_cxN; i++) {
@@ -685,6 +691,7 @@ id SBMessagesFor(id prompt) {
             "do 里用你自己的话写要做什么，要几步就写几句、用逗号隔开；不用挑动词，不用算坐标，插件会翻译。"
             "执行完会收到【执行结果】，看结果再决定下一步，或者一句话把结果告诉用户。"
             "不确定屏幕上有啥，就先 {\"action\":\"ui\",\"do\":\"看一眼\"}；不确定App名字，发 {\"action\":\"ui\",\"do\":\"我会哪些\"} 或 {\"action\":\"ui\",\"verb\":\"apps\"}。"
+            "在某个App里搜东西（买东西、找视频、找店、找商品），发 {\"action\":\"ui\",\"verb\":\"search\",\"app\":\"拼多多\",\"text\":\"奶茶\"}，别打开别的App，也别说自己不会打字。"
             "一件事做完想下次一键重来，发 {\"action\":\"ui\",\"do\":\"记住 开蓝牙\"}；下次直接 {\"action\":\"ui\",\"do\":\"重放 开蓝牙\"}。"
             ""
             "每条【执行结果】带一行「上下文：前台=… 本轮=… 上一轮=…」，那就是你的记忆：知道现在停在哪个App、走到第几步。"
