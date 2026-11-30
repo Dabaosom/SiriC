@@ -82,9 +82,9 @@ static int sbDist(const SBU *a, int na, const SBU *b, int nb, int cap) {
     return prev[nb];
 }
 
-// 容错预算：短词更严（避免「开微信」命中「开微店」），长句更松
+// 容错预算：2 字以内只认同音（错一个字就换意思了），越长的句子越松
 static int sbTol(int n) {
-    if (n <= 2) return 1;
+    if (n <= 2) return 0;
     if (n <= 4) return 1;
     if (n <= 7) return 2;
     return 3;
