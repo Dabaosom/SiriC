@@ -1717,6 +1717,137 @@ static int sbQuitTry(const char *s) {
     return 0;
 }
 
+// 1.8.104：手势词表。手势是有限词汇，本地直通、不发云端，免得「往上滑」被 ASR 听成
+// 「晚上好」之后又变成一次新会话。「晚上好/晚上滑」这类只在接续任务窗口里才当上滑，
+// 平时说「晚上好」还是问候。
+typedef struct { double x1, y1, x2, y2; int ms; int home; char nm[8]; } SBGesTask;
+
+static void *sbGesThread(void *p) {
+    SBGesTask *t = (SBGesTask *)p;
+    if (!t) return NULL;
+    // 面板还在前台就滑不到 App 上；等它收（与执行层同一套 2.5 秒上限）
+    if (SBSiriVisible()) {
+        for (int i = 0; i < 25 && SBSiriVisible(); i++) usleep(100000);
+    }
+    int rc = 0;
+    if (t->home) {
+        SBAxisExec("home2");
+    } else {
+        rc = SBTouchSwipe(t->x1, t->y1, t->x2, t->y2, t->ms);
+    }
+    SBLogSync("GEST done <%s> rc=%d vis=%d", t->nm, rc, SBSiriVisible());
+    free(t);
+    return NULL;
+}
+
+static int sbGestureTry(const char *s) {
+    if (!s || !*s) return 0;
+    const char *p = SBStripWake(s);
+    if (!p || !*p) return 0;
+    if (strlen(p) > 40) return 0;
+    const char *act = SBActAppName();
+    int inTask = (act && act[0]) ? 1 : 0;
+    SBGesTask *t = calloc(1, sizeof(SBGesTask));
+    if (!t) return 0;
+
+    if (strstr(p, "往上滑") || strstr(p, "向上滑") || strstr(p, "上滑") ||
+        strstr(p, "往上翻") || strstr(p, "划上去") || strstr(p, "上翻") ||
+        (inTask && (strstr(p, "晚上好") || strstr(p, "晚上滑") || strstr(p, "晚上话")))) {
+        t->x1 = 215; t->y1 = 760; t->x2 = 215; t->y2 = 220; t->ms = 350;
+        snprintf(t->nm, sizeof t->nm, "up");
+    } else if (strstr(p, "往下滑") || strstr(p, "向下滑") || strstr(p, "下滑") ||
+               strstr(p, "往下翻") || strstr(p, "划下来") || strstr(p, "下翻")) {
+        t->x1 = 215; t->y1 = 220; t->x2 = 215; t->y2 = 760; t->ms = 350;
+        snprintf(t->nm, sizeof t->nm, "down");
+    } else if (strstr(p, "往左滑") || strstr(p, "向左滑") || strstr(p, "左滑")) {
+        t->x1 = 380; t->y1 = 470; t->x2 = 40; t->y2 = 470; t->ms = 300;
+        snprintf(t->nm, sizeof t->nm, "left");
+    } else if (strstr(p, "往右滑") || strstr(p, "向右滑") || strstr(p, "右滑")) {
+        t->x1 = 40; t->y1 = 470; t->x2 = 380; t->y2 = 470; t->ms = 300;
+        snprintf(t->nm, sizeof t->nm, "right");
+    } else if (!strcmp(p, "返回") || !strcmp(p, "后退") || !strcmp(p, "退回去") ||
+               strstr(p, "滑回去")) {
+        t->x1 = 4; t->y1 = 480; t->x2 = 380; t->y2 = 480; t->ms = 500;
+        snprintf(t->nm, sizeof t->nm, "back");
+    } else if (strstr(p, "回桌面") || strstr(p, "回主屏") || strstr(p, "回首页")) {
+        t->home = 1;
+        snprintf(t->nm, sizeof t->nm, "home");
+    } else {
+        free(t);
+        return 0;
+    }
+
+    SBLogSync("GEST <%s> -> %s inTask=%d", p, t->nm, inTask);
+    pthread_t th;
+    if (pthread_create(&th, NULL, sbGesThread, t) == 0) pthread_detach(th);
+    else free(t);
+    SBCoolClear();
+    SBAISetPending(NO);
+    return 1;
+}
+
+// 1.8.104：接续任务里的「搜索X」本地直通。
+// 以前规则层把「搜索和平精英」判成 app:和平精英+搜索 交系统，系统就去 App Store 搜，
+// 于是跳到 App Store。现在只要还停在某个 App 里，就把关键词交给 search 动词本 App 内搜。
+typedef struct { char cmd[400]; } SBCsTask;
+
+static void *sbCsThread(void *p) {
+    SBCsTask *t = (SBCsTask *)p;
+    if (t) {
+        SBAxisExec(t->cmd);
+        free(t);
+    }
+    return NULL;
+}
+
+static int sbContSearchTry(const char *s) {
+    const char *act = SBActAppName();
+    if (!act || !act[0]) return 0;
+    if (!s || !*s) return 0;
+    if (strlen(s) > 80) return 0;
+    if (strstr(s, "打开") || strstr(s, "关掉")) return 0;   // 有打开/关闭动作，交给正常路由
+    if (strstr(s, "怎么") || strstr(s, "为什么") || strstr(s, "如何")) return 0;
+
+    const char *hit = NULL;
+    static const char *kSv[] = { "搜索一下", "搜索", "搜一下", "搜搜", "查一下", "查找", "找一下", NULL };
+    for (int i = 0; kSv[i]; i++) {
+        const char *q = strstr(s, kSv[i]);
+        if (q) { hit = q + strlen(kSv[i]); break; }
+    }
+    if (!hit) {
+        const char *q = strstr(s, "搜");
+        if (q) hit = q + 3;
+    }
+    if (!hit || !*hit) return 0;
+
+    // 去掉前导空格标点、尾部语气词
+    while (*hit == ' ' || *hit == '\t') hit++;
+    if (!strncmp(hit, "一下", 6)) hit += 6;
+    while (*hit == ' ' || *hit == '\t') hit++;
+    char kw[96];
+    size_t kn = 0;
+    while (hit[kn] && kn < sizeof kw - 1) {
+        if (!strncmp(hit + kn, "一下", 6) || !strncmp(hit + kn, "看看", 6) ||
+            !strncmp(hit + kn, "吧", 3) || !strncmp(hit + kn, "啊", 3)) break;
+        if (hit[kn] == ' ' || hit[kn] == '\t') break;
+        kw[kn] = hit[kn]; kn++;
+    }
+    kw[kn] = 0;
+    if (kn < 3 || kn > 60) return 0;   // 至少一个字（中文 3 字节）
+
+    SBCsTask *t = calloc(1, sizeof(SBCsTask));
+    if (!t) return 0;
+    snprintf(t->cmd, sizeof t->cmd,
+             "ui {\"verb\":\"search\",\"app\":\"%s\",\"text\":\"%s\"}", act, kw);
+    SBLogSync("GEST search cont app=%s kw=%s", act, kw);
+    pthread_t th;
+    if (pthread_create(&th, NULL, sbCsThread, t) == 0) pthread_detach(th);
+    else { free(t); return 0; }
+    SBCoolClear();
+    SBAISetPending(NO);
+    return 1;
+}
+
 static void SBOnText(id text, id conn) {
 #if SB_STAGE >= 2
     SBProbeOnce();
@@ -1734,6 +1865,10 @@ static void SBOnText(id text, id conn) {
     if (SBInterruptTry(t)) return;
     // 1.8.101：收尾话（退下/没有了/算了）直接收，不发云端
     if (sbQuitTry(t)) return;
+    // 1.8.104：手势本地直通（上滑/下滑/返回…），不发云端、不等 1.5 秒
+    if (sbGestureTry(t)) return;
+    // 1.8.104：接续任务里的「搜索X」在本 App 内直通，避免被判成"搜索某个 App"跳 App Store
+    if (sbContSearchTry(t)) return;
     // 1.8.60：每句新话先弃掉上一轮（作废在途答案 / 取消网络 / 放行回执 / 清 busy），
     // 否则上一轮的异步结果（快捷指令超时提示、旧 AI 答案）会塞进这一轮的窗口。
     SBAbandonTurn("new text");
