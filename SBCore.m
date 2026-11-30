@@ -1243,12 +1243,12 @@ static int sbUiStart(const char *brace, id conn, SBJob *job) {
     g_uiDepth++;
     SBLogSync("UI step=%d", g_uiDepth);
     SBTaskState(2, "ui-exec");
-    // 1.8.89：动作前先应一声。
-    // Siri 的答话只能挂在「当前这条请求」上：面板一收（执行动作必须先收面板才能点 App），
-    // 那条 AFConnection 就作废了，执行完再提交只会入库、不出声，用户听到的永远是「干完没反应」。
-    // 所以趁面板还在，先把「好的」交给原生管线念出去，让用户确认指令被接住了；
-    // 真正的执行结果留到下一轮（或下次唤醒）呈现。
-    SBSayAsync("好的", conn);
+    // 1.8.94：撤掉「好的」预提交。
+    // 1.8.89 的设想是「趁面板还在先应一声」，但日志实测（19:51:36.751）
+    //   SAY 好的 → 同一毫秒 UI siri gone before act vis=0 pvcstate=5
+    // 执行类动作必须先收面板才能点屏幕/开 App，等我们提交那一刻面板已经 pvcstate=5，
+    // 出站塞进去的 AddViews 只入库、不出声，纯属白占一次提交通道。
+    // 执行前的应答这个机制上不存在，反馈只能放在执行后的新一轮里。
     SBUiJob *j = calloc(1, sizeof(SBUiJob));
     if (!j) { g_uiRunning = 0; return 0; }
     j->conn = SBMsgC(conn, "retain");
@@ -1507,10 +1507,16 @@ static void SBDoAnswer(void *ctx) {
                 }
             }
             if (a && sbResGate(g_taskId, a, "final")) {
-                sbResReplayPending(job->conn);   // 1.8.80：先把欠着的那条补显
-                id cmd = SBAceAddViewsSplitRef(job->answer, speak, g_partRef);
-                if (g_partRef) SBLogSync("ACE ref reuse=%d", cmd ? 1 : 0);
-                if (cmd) SBSubmitAce(cmd, job->conn);
+                // 1.8.94：先试入站改写 —— 扣着系统自己那条 SAUIAddViews，把内容换成我们的答案
+                // 再原样放行。它落在活跃请求内，Siri 自己的 TTS 会念，所以一定有声音。
+                if (SBObsRewriteHeld(job->answer, speak)) {
+                    SBLogSync("RES rewrite native ok len=%lu", (unsigned long)strlen(a));
+                } else {
+                    sbResReplayPending(job->conn);   // 1.8.80：先把欠着的那条补显
+                    id cmd = SBAceAddViewsSplitRef(job->answer, speak, g_partRef);
+                    if (g_partRef) SBLogSync("ACE ref reuse=%d", cmd ? 1 : 0);
+                    if (cmd) SBSubmitAce(cmd, job->conn);
+                }
             } else {
                 // 1.8.76：重复或面板不在 => 不提交到已结束的请求，结果已在仓里
                 // 1.8.88：但回执不能当场放。首段（PART）已经提交、Siri 正在念这句，
