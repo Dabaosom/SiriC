@@ -1,4 +1,1 @@
-{ Filter = (
-    { Bundles = ( "com.apple.springboard" ); },
-    { Executables = ( "assistantd" ); }
-); }
+{ Filter = { Bundles = ( "com.apple.springboard" ); Executables = ( "assistantd" ); }; }
