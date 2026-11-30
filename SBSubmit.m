@@ -35,7 +35,21 @@ static void sbSubmitRun(void *p) {
         if (!j->isTTS) SBTurnOnScreen(YES);
         // 1.5.4：回答已进原生管线，这时才把原生那条命令的回执补上，收掉这一轮。
         // 1.6.11：流式首句走 noFlush，只上屏+说话，不结账，回执照旧挂着。
-        if (!j->isTTS && !j->noFlush) SBFlushHeldReply();
+        // 1.8.87：不再「提交完立刻结账」。实测日志
+        //   ACE addviews ok → RES main submit siri=1 pvc=1 → OBS held reply flush
+        // 三行连在一起时，Siri 一收到 reply 就认为本轮了结、撤掉音频会话，
+        // 我们那条 AddViews 只上屏不朗读（用户听感就是「第二阶段开始全没声音」）。
+        // 延迟 600ms 再放行，先让 Siri 消费我们的答案、把朗读启动起来。带轮次号，
+        // 用户中途说下一句时旧的 flush 直接作废，不会把新一轮的回执提前结掉。
+        if (!j->isTTS && !j->noFlush) {
+            int gen = SBGenNow();
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(600 * NSEC_PER_MSEC)),
+                           dispatch_get_main_queue(), ^{
+                if (SBGenNow() != gen) { SBLogSync("SUBMIT flush skip gen=%d now=%d", gen, SBGenNow()); return; }
+                SBLogSync("SUBMIT flush delayed");
+                SBFlushHeldReply();
+            });
+        }
     } @catch (id e) {
         const char *n = e ? (const char *)SBMsgC(e, "name") : NULL;
         (void)n;
