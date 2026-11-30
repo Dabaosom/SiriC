@@ -737,7 +737,10 @@ id SBMessagesFor(id prompt) {
         // 1.8.101：把「手机现在停在哪个 App」当事实喂进去。
         // 1.8.97 停掉执行结果回灌后，模型彻底丢了这条信息，只能靠猜。
         if (g_actApp[0]) {
-            char nb[260];
+            // 1.8.103：缓冲原来是 260，那段中文有 280+ 字节，snprintf 会把一个汉字切一半，
+            // SBStr 遇到非法 UTF-8 直接返回 nil → 整段注入静默丢失（1.8.102 实测日志里
+            // 只有 CTX build，没有 CTX actApp inject，就是这个原因）。这里放大到 640。
+            char nb[640];
             nb[0] = 0;
             long age = (long)(time(NULL) - g_actAppAt);
             if (age >= 0 && age < 600)
