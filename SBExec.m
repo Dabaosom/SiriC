@@ -293,7 +293,10 @@ static int exRunOpen(const char *app, char *out, int sz) {
     if (!app || !app[0]) { exSet(out, sz, "{\"ok\":0,\"err\":\"need-app\"}"); return 0; }
     snprintf(cmd, sizeof cmd, "openapp %s", app);
     SBAxisExec(cmd);
-    exSleepMs(4500);
+    // 1.8.84：openapp 返回时已经用「界面树 n>0」确认过启动（最多内部轮询 5 秒），
+    // 这里原来还固定再睡 4.5 秒是纯浪费——一条「打开微信」要 7.8 秒，其中 4.5 秒耗在这。
+    // 只给 300ms 让启动动画与界面稳定，拿不到前台就交给 launchfile 兜底。
+    exSleepMs(300);
     SBAxisExec("whereami");
     int haveWhere = exReadWhere(state, sizeof state, &pid, name, sizeof name);
     int landed = haveWhere && (strcmp(state, "app") == 0);
