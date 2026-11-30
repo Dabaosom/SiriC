@@ -1740,6 +1740,27 @@ static void *sbGesThread(void *p) {
     return NULL;
 }
 
+// 1.8.105：手势方向归一 —— 不再逐字面 strstr，全部走同音容错
+// 「上滑 / 上华 / 上划 / 上画」「下滑 / 下华 / 下划」都能落到同一个方向。
+static int sbGesDir(const char *p, int inTask) {
+    static const char *kDown[] = { "往下", "向下", "下翻", "下滑", "下滚", "下划", NULL };
+    static const char *kUp[]   = { "往上", "向上", "上翻", "上滑", "上滚", "上划", NULL };
+    static const char *kLeft[] = { "往左", "向左", "左滑", NULL };
+    static const char *kRight[]= { "往右", "向右", "右滑", NULL };
+    static const char *kBack[] = { "返回", "后退", "退回去", "滑回去", NULL };
+    static const char *kHome[] = { "回桌面", "回主屏", "回首页", "回到桌面", NULL };
+    for (int i = 0; kDown[i]; i++)  if (SBFuzzyContains(p, kDown[i]))  return 1;
+    for (int i = 0; kUp[i]; i++)    if (SBFuzzyContains(p, kUp[i]))    return 0;
+    for (int i = 0; kLeft[i]; i++)  if (SBFuzzyContains(p, kLeft[i]))  return 2;
+    for (int i = 0; kRight[i]; i++) if (SBFuzzyContains(p, kRight[i])) return 3;
+    for (int i = 0; kBack[i]; i++)  if (SBFuzzyContains(p, kBack[i]))  return 4;
+    for (int i = 0; kHome[i]; i++)  if (SBFuzzyContains(p, kHome[i]))  return 5;
+    // 接续态特有：ASR 把「往上滑」听成「晚上好 / 晚上滑 / 晚上话」
+    if (inTask && (SBFuzzyContains(p, "晚上好") || strstr(p, "晚上滑") || strstr(p, "晚上话")))
+        return 0;
+    return -1;
+}
+
 static int sbGestureTry(const char *s) {
     if (!s || !*s) return 0;
     const char *p = SBStripWake(s);
@@ -1750,31 +1771,27 @@ static int sbGestureTry(const char *s) {
     SBGesTask *t = calloc(1, sizeof(SBGesTask));
     if (!t) return 0;
 
-    if (strstr(p, "往上滑") || strstr(p, "向上滑") || strstr(p, "上滑") ||
-        strstr(p, "往上翻") || strstr(p, "划上去") || strstr(p, "上翻") ||
-        (inTask && (strstr(p, "晚上好") || strstr(p, "晚上滑") || strstr(p, "晚上话")))) {
+    int dir = sbGesDir(p, inTask);
+    if (dir < 0) { free(t); return 0; }
+
+    if (dir == 0) {
         t->x1 = 215; t->y1 = 760; t->x2 = 215; t->y2 = 220; t->ms = 350;
         snprintf(t->nm, sizeof t->nm, "up");
-    } else if (strstr(p, "往下滑") || strstr(p, "向下滑") || strstr(p, "下滑") ||
-               strstr(p, "往下翻") || strstr(p, "划下来") || strstr(p, "下翻")) {
+    } else if (dir == 1) {
         t->x1 = 215; t->y1 = 220; t->x2 = 215; t->y2 = 760; t->ms = 350;
         snprintf(t->nm, sizeof t->nm, "down");
-    } else if (strstr(p, "往左滑") || strstr(p, "向左滑") || strstr(p, "左滑")) {
+    } else if (dir == 2) {
         t->x1 = 380; t->y1 = 470; t->x2 = 40; t->y2 = 470; t->ms = 300;
         snprintf(t->nm, sizeof t->nm, "left");
-    } else if (strstr(p, "往右滑") || strstr(p, "向右滑") || strstr(p, "右滑")) {
+    } else if (dir == 3) {
         t->x1 = 40; t->y1 = 470; t->x2 = 380; t->y2 = 470; t->ms = 300;
         snprintf(t->nm, sizeof t->nm, "right");
-    } else if (!strcmp(p, "返回") || !strcmp(p, "后退") || !strcmp(p, "退回去") ||
-               strstr(p, "滑回去")) {
+    } else if (dir == 4) {
         t->x1 = 4; t->y1 = 480; t->x2 = 380; t->y2 = 480; t->ms = 500;
         snprintf(t->nm, sizeof t->nm, "back");
-    } else if (strstr(p, "回桌面") || strstr(p, "回主屏") || strstr(p, "回首页")) {
+    } else {
         t->home = 1;
         snprintf(t->nm, sizeof t->nm, "home");
-    } else {
-        free(t);
-        return 0;
     }
 
     SBLogSync("GEST <%s> -> %s inTask=%d", p, t->nm, inTask);
