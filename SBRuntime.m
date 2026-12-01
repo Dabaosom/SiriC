@@ -105,6 +105,7 @@ static int rtFrontPid(void) {
             }
         }
     }
+    SBLogSync("RT frontpid ac=%d inst=%d app=%d", ac ? 1 : 0, inst ? 1 : 0, app ? 1 : 0);
     if (!app) return 0;
 
     SEL sp = sel_registerName("processIdentifier");
@@ -272,28 +273,39 @@ int SBRunTool(const char *name, const char *argsJson, int taskId, char *out, int
         }
         // 前台 pid 只从 SpringBoard 对象图取（SBApplicationController.frontmostApplication），
         // 不碰 AX。实测 axFrontApp 在设置前台时会拖死进程，这条链必须绕开。
-        int fpid = rtFrontPid();
-        // 主屏时 frontmostApplication 会指回 SpringBoard 自己。绝不能拿它去查 AX：
-        // 1.8.10 的 matrix 80613（SpringBoard pid）就是这么被 watchdog 杀的。
-        if (fpid == (int)getpid()) {
-            SBLogSync("RT find_element: front is SpringBoard itself, skip AX");
-            rtOut(out, sz, taskId, "failed", NULL, "NO_FRONT_APP", "front is SpringBoard itself, no app UI to query");
-            return 0;
+        // target 两种来源：调用方显式给的 app 名（最稳，走 axPidByQuery 的进程名匹配），
+        // 或前台 pid（走 SpringBoard 对象图，拿不到就如实报错，绝不去猜）。
+        char appName[128];
+        appName[0] = 0;
+        rtJsonStr(argsJson, "app", appName, (int)sizeof appName);
+
+        char target[192];
+        if (appName[0]) {
+            snprintf(target, sizeof target, "%s", appName);
+            SBLogSync("RT find_element app=<%s>", appName);
+        } else {
+            int fpid = rtFrontPid();
+            if (fpid == (int)getpid()) {
+                SBLogSync("RT find_element: front is SpringBoard itself, skip AX");
+                rtOut(out, sz, taskId, "failed", NULL, "NO_FRONT_APP", "front is SpringBoard itself, pass app name instead");
+                return 0;
+            }
+            if (fpid <= 0) {
+                SBLogSync("RT find_element: no front app");
+                rtOut(out, sz, taskId, "failed", NULL, "NO_FRONT_APP", "no frontmost application, pass app name instead");
+                return 0;
+            }
+            snprintf(target, sizeof target, "%d", fpid);
         }
-        if (fpid <= 0) {
-            SBLogSync("RT find_element: no front app");
-            rtOut(out, sz, taskId, "failed", NULL, "NO_FRONT_APP", "no frontmost application");
-            return 0;
-        }
-        SBLogSync("RT find_element text=<%s> pid=%d", text, fpid);
+        SBLogSync("RT find_element text=<%s> target=%s", text, target);
 
         const char *cmdPath = SB_HOME_DIR "/ax.cmd";
         const char *resPath = SB_HOME_DIR "/ax_query.json";
 
         unlink(resPath);
 
-        char cmd[320];
-        snprintf(cmd, sizeof cmd, "findq %d label=%s\n", fpid, text);
+        char cmd[360];
+        snprintf(cmd, sizeof cmd, "findq %s label=%s\n", target, text);
 
         FILE *cf = fopen(cmdPath, "w");
         if (!cf) {
