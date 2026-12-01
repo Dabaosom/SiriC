@@ -1971,18 +1971,10 @@ static void axQuery(const char *target, const char *spec, int doTap) {
     }
 
     char comm[64] = { 0 };
-    int pid = 0;
-    // 1.8.118：target 允许写 front，表示「当前前台 App」。
-    // 交给 ax 线程自己解析，调用方（Runtime/Agent）不需要也不应该自己去碰 axFrontApp。
-    if (!strcmp(target, "front")) {
-        AXFront fr;
-        fr.pid = 0;
-        fr.bundle[0] = 0;
-        if (axFrontApp(&fr) == 0) pid = fr.pid;
-        SBLogSync("FQ target=front pid=%d bundle=%s", pid, fr.bundle);
-    } else {
-        pid = axQTargetPid(target, comm, sizeof(comm));
-    }
+    // 1.8.119：target 一律走「纯数字 pid」或 axPidByQuery（sysctl 进程枚举 + p_comm 匹配）。
+    // 不要在这里调 axFrontApp —— 它在设置这类 App 前台时会走 _accessibilityFrontMostApplication
+    // 拖死 SpringBoard（1.8.119 实测：主屏 axFrontApp 失败快路径 425ms 返回，设置前台直接卡死）。
+    int pid = axQTargetPid(target, comm, sizeof(comm));
     SBLogSync("FQ start mode=%s target=%s pid=%d spec='%s'", mode, target, pid, spec);
     if (pid <= 0) {
         SBLogSync("FQ fail reason=no-pid target=%s", target);
