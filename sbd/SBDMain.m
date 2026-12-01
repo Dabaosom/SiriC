@@ -29,7 +29,7 @@
 #define SBD_HOME        "/var/mobile/Library/SiriBridge"
 #define SBD_SOCK_PATH   SBD_HOME "/sbd.sock"
 #define SBD_LOG_PATH    SBD_HOME "/sbd.log"
-#define SBD_VER         "0.3.0"
+#define SBD_VER         "0.4.0"
 
 // 0.3.0（Phase C）：反向指令通道 —— SpringBoard 连上来发 hello 注册成 executor，
 // daemon 需要执行 UI 动作时写 {"op":"exec","id":N,"json":...} 过去，等它回 execres。
@@ -315,6 +315,36 @@ static void sbdHandle(int fd, NSDictionary *req) {
     if ([op isEqualToString:@"jobreload"]) {
         int n = SBDJobsReload();
         sbdWriteLine(fd, @{ @"op": @"jobreload", @"rc": @(n), @"count": @(n) });
+        return;
+    }
+    // ---- 任务增删改（界面 / 语音创建走这几个）----
+    if ([op isEqualToString:@"jobput"]) {
+        id job = req[@"job"];
+        int rc = [job isKindOfClass:[NSDictionary class]] ? SBDJobsPut(job) : 0;
+        sbdLog("SBD jobput rc=%d", rc);
+        sbdWriteLine(fd, @{ @"op": @"jobput", @"rc": @(rc),
+                            @"jobs": SBDJobsList() ?: @[] });
+        return;
+    }
+    if ([op isEqualToString:@"jobdel"]) {
+        NSString *jid = req[@"id"];
+        int rc = SBDJobsDel(jid);
+        sbdWriteLine(fd, @{ @"op": @"jobdel", @"rc": @(rc),
+                            @"id": jid ?: @"", @"jobs": SBDJobsList() ?: @[] });
+        return;
+    }
+    if ([op isEqualToString:@"jobon"] || [op isEqualToString:@"joboff"]) {
+        NSString *jid = req[@"id"];
+        int on = [op isEqualToString:@"jobon"] ? 1 : 0;
+        int rc = SBDJobsSetEnabled(jid, on);
+        sbdWriteLine(fd, @{ @"op": op, @"rc": @(rc),
+                            @"id": jid ?: @"", @"enabled": @(on),
+                            @"jobs": SBDJobsList() ?: @[] });
+        return;
+    }
+    if ([op isEqualToString:@"jobraw"]) {
+        sbdWriteLine(fd, @{ @"op": @"jobraw",
+                            @"raw": SBDJobsRaw(20000) ?: @"" });
         return;
     }
 
