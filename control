@@ -1,8 +1,8 @@
 Package: com.doubao.siribridge
 Name: SiriBridge
-Version: 1.8.114
+Version: 1.8.115
 Architecture: iphoneos-arm64e
-Description: Siri AI bridge - phase5 ui tree tool (1.8.114)
+Description: Siri AI bridge - uitree timeout+tool test channel (1.8.115)
 Maintainer: doubao
 Author: doubao
 Section: Tweaks
