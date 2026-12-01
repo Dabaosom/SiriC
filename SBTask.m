@@ -175,3 +175,70 @@ long long SBQuotaAdd(const char *respJson) {
     pthread_mutex_unlock(&g_qLock);
     return v;
 }
+
+// ============ 1.8.145：屏幕控制权令牌 ============
+// 要解决的问题不是「代码会不会同时跑」，而是「谁有权改屏幕」。
+// 之前的三层冲突：
+//   1) 两个 Agent 线程同时跑（SBAgentStart 无互斥，SBAgBusy 零调用）
+//   2) 触摸队列不记归属，两个任务的点击按到达顺序混着发
+//   3) 用户手势与合成触摸共用一条 IOHID 通道，互相不知道对方存在
+// 这里只处理 1 和 2；3 需要识别真实触摸源，风险更高，单独做。
+
+static int g_gateOwner = SB_OWNER_NONE;
+static int g_gateWaiters = 0;
+static pthread_mutex_t g_gateLock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_gateCond = PTHREAD_COND_INITIALIZER;
+
+const char *SBGateOwnerName(int o) {
+    switch (o) {
+        case SB_OWNER_AGENT:  return "agent";
+        case SB_OWNER_NATIVE: return "native";
+        case SB_OWNER_USER:   return "user";
+        default:              return "none";
+    }
+}
+
+int SBGateOwner(void) {
+    pthread_mutex_lock(&g_gateLock);
+    int o = g_gateOwner;
+    pthread_mutex_unlock(&g_gateLock);
+    return o;
+}
+
+// 同 owner 重复获取视为可重入，直接放行（Agent 内部不会嵌套，但调试通道可能同一时刻再要一次）
+int SBGateAcquire(int owner, int timeoutMs) {
+    if (owner == SB_OWNER_NONE) return 0;
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec  += timeoutMs / 1000;
+    ts.tv_nsec += (long)(timeoutMs % 1000) * 1000000L;
+    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
+
+    pthread_mutex_lock(&g_gateLock);
+    while (g_gateOwner != SB_OWNER_NONE && g_gateOwner != owner) {
+        if (timeoutMs <= 0) { pthread_mutex_unlock(&g_gateLock); return 0; }
+        int rc = pthread_cond_timedwait(&g_gateCond, &g_gateLock, &ts);
+        if (rc != 0) {   // ETIMEDOUT
+            pthread_mutex_unlock(&g_gateLock);
+            SBLogSync("GATE acquire timeout, held by %s", SBGateOwnerName(g_gateOwner));
+            return 0;
+        }
+    }
+    if (g_gateOwner == SB_OWNER_NONE) {
+        g_gateOwner = owner;
+        g_gateWaiters = 0;
+        SBLogSync("GATE acquired by %s", SBGateOwnerName(owner));
+    }
+    pthread_mutex_unlock(&g_gateLock);
+    return 1;
+}
+
+void SBGateRelease(int owner) {
+    pthread_mutex_lock(&g_gateLock);
+    if (g_gateOwner == owner) {
+        g_gateOwner = SB_OWNER_NONE;
+        SBLogSync("GATE released by %s", SBGateOwnerName(owner));
+    }
+    pthread_cond_broadcast(&g_gateCond);
+    pthread_mutex_unlock(&g_gateLock);
+}
