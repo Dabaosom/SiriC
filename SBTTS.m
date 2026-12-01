@@ -93,6 +93,71 @@ static id sbPickZhVoice(void) {
     return g_bestVoice;
 }
 
+// 1.8.157：音色试听。把设备上所有中文音色挨个念同一句，用户听完挑一个。
+// AVSpeechSynthesizer 对同一个实例的多次 speakUtterance 会自然排队，不用手工延时。
+void SBTTSSample(void) {
+    void *p = g_ttsSend ? g_ttsSend : dlsym(RTLD_DEFAULT, "objc_msgSend");
+    if (!p) { SBLogSync("SAYP sample no msgSend"); return; }
+    g_ttsSend = p;
+    void *h = dlopen("/System/Library/Frameworks/AVFAudio.framework/AVFAudio", RTLD_LAZY | RTLD_GLOBAL);
+    if (!h) dlopen("/System/Library/Frameworks/AVFoundation.framework/AVFoundation", RTLD_LAZY | RTLD_GLOBAL);
+
+    Class utt = objc_getClass("AVSpeechUtterance");
+    Class voi = objc_getClass("AVSpeechSynthesisVoice");
+    if (!utt || !voi) { SBLogSync("SAYP sample no cls"); return; }
+
+    sbTTSAudioUp();
+    if (!g_saySyn) g_saySyn = SBMsgC(SBNewC("AVSpeechSynthesizer"), "retain");
+    if (!g_saySyn) { SBLogSync("SAYP sample no synth"); return; }
+    ((void (*)(id, SEL, long))p)(g_saySyn, sel_registerName("stopSpeakingAtBoundary:"), 0L);
+
+    id all = ((id (*)(id, SEL))p)((id)voi, sel_registerName("speechVoices"));
+    if (!all) { SBLogSync("SAYP sample list nil"); return; }
+    unsigned long n = ((unsigned long (*)(id, SEL))p)(all, sel_registerName("count"));
+
+    id list[48]; int sc[48]; int cnt = 0;
+    for (unsigned long i = 0; i < n && cnt < 48; i++) {
+        id v = ((id (*)(id, SEL, unsigned long))p)(all, sel_registerName("objectAtIndex:"), i);
+        if (!v) continue;
+        const char *lang = sbUTF8(((id (*)(id, SEL))p)(v, sel_registerName("language")));
+        const char *idf  = sbUTF8(((id (*)(id, SEL))p)(v, sel_registerName("identifier")));
+        if (!lang || strncmp(lang, "zh", 2) != 0) continue;
+        int s = 0;
+        if (strstr(lang, "zh-CN")) s += 10;
+        if (idf) {
+            if (strstr(idf, "premium")) s += 40;
+            else if (strstr(idf, "enhanced")) s += 25;
+            else if (strstr(idf, "super-compact")) s += 2;
+            else if (strstr(idf, "compact")) s += 5;
+        }
+        list[cnt] = v; sc[cnt] = s; cnt++;
+    }
+    // 高分在前
+    for (int a = 0; a < cnt; a++) {
+        for (int b = a + 1; b < cnt; b++) {
+            if (sc[b] > sc[a]) {
+                int ts = sc[a]; sc[a] = sc[b]; sc[b] = ts;
+                id tv = list[a]; list[a] = list[b]; list[b] = tv;
+            }
+        }
+    }
+    int max = cnt > 8 ? 8 : cnt;
+    SBLogSync("SAYP sample cnt=%d play=%d", cnt, max);
+    for (int i = 0; i < max; i++) {
+        const char *nm = sbUTF8(((id (*)(id, SEL))p)(list[i], sel_registerName("name")));
+        char buf[320];
+        snprintf(buf, sizeof(buf), "第%d种，%s。今天天气不错，我来帮你处理这件事。", i + 1, nm ? nm : "声音");
+        id u = ((id (*)(id, SEL, id))p)((id)utt, sel_registerName("speechUtteranceWithString:"), SBStr(buf));
+        if (!u) continue;
+        SBSetC(u, "setVoice:", list[i]);
+        ((void (*)(id, SEL, float))p)(u, sel_registerName("setVolume:"), 1.0f);
+        ((void (*)(id, SEL, float))p)(u, sel_registerName("setRate:"), 0.53f);
+        ((void (*)(id, SEL, id))p)(g_saySyn, sel_registerName("speakUtterance:"), u);
+        SBMsgC(u, "release");
+        SBLogSync("SAYP sample %d %s sc=%d", i + 1, nm ? nm : "-", sc[i]);
+    }
+}
+
 // 1.8.155：正式播报入口。念 AI 的回复，不依赖 Siri 面板、不另起请求。
 void SBTTSSpeak(const char *text) {
     if (!text || !*text) return;
