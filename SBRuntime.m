@@ -63,7 +63,7 @@ static __attribute__((unused)) const char *rtReadStr(const char *p, char *out, i
     return p;
 }
 
-static __attribute__((unused)) void rtEsc(const char *in, char *out, int sz) {
+static void rtEsc(const char *in, char *out, int sz) {
     if (!out || sz <= 0) return;
     int u = 0;
     for (const char *p = in; p && *p && u < sz - 8; p++) {
@@ -74,6 +74,25 @@ static __attribute__((unused)) void rtEsc(const char *in, char *out, int sz) {
         else out[u++] = (char)c;
     }
     out[u] = 0;
+}
+
+// 读一个数字型参数（坐标用）
+static int rtJsonNum(const char *json, const char *key, double *out) {
+    if (!json || !key || !out) return 0;
+    char pat[64];
+    snprintf(pat, sizeof pat, "\"%s\"", key);
+    const char *p = strstr(json, pat);
+    if (!p) return 0;
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    if (*p != ':') return 0;
+    p++;
+    while (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') p++;
+    char *end = NULL;
+    double v = strtod(p, &end);
+    if (!end || end == p) return 0;
+    *out = v;
+    return 1;
 }
 
 // 前台 App 的 pid：只走 SpringBoard 自己的对象图（SBApplicationController / SBWorkspace），
@@ -371,6 +390,41 @@ int SBRunTool(const char *name, const char *argsJson, int taskId, char *out, int
                  "{\"found\":%s,\"count\":%d,\"x\":%.0f,\"y\":%.0f,\"label\":\"%s\"}",
                  count > 0 ? "true" : "false", count, cx, cy, esc);
         SBLogSync("RT find_element found=%d count=%d at=%.0f,%.0f", count > 0, count, cx, cy);
+        rtOut(out, sz, taskId, "success", res, NULL, NULL);
+        return 1;
+    }
+
+    // Phase 5 第三个模块：坐标点击。
+    // SBTouchTap 只是入队，由 tc 线程发 IOHID 事件，任意线程调用都安全，不碰 AX。
+    // 只报「已投递 + 队列结果」，点击是否生效必须由调用方截图确认，执行层不自证成功。
+    if (!strcmp(name, "tap_screen")) {
+        double x = 0, y = 0;
+        if (!rtJsonNum(argsJson, "x", &x) || !rtJsonNum(argsJson, "y", &y)) {
+            rtOut(out, sz, taskId, "failed", NULL, "BAD_ARGS", "x and y required");
+            return 0;
+        }
+        if (x <= 0 || y <= 0 || x > 2000 || y > 3000) {
+            SBLogSync("RT tap_screen out of range %.0f,%.0f", x, y);
+            rtOut(out, sz, taskId, "failed", NULL, "BAD_ARGS", "coordinates out of screen range");
+            return 0;
+        }
+        if (!SBTouchReady()) {
+            SBLogSync("RT tap_screen: touch not ready (%s)", SBTouchStatus());
+            rtOut(out, sz, taskId, "failed", NULL, "TOUCH_NOT_READY", SBTouchStatus());
+            return 0;
+        }
+        SBLogSync("RT tap_screen at %.0f,%.0f", x, y);
+        int rc = SBTouchTap(x, y);
+        if (rc != 0) {
+            rtOut(out, sz, taskId, "failed", NULL, "TOUCH_QUEUE_FULL", "touch queue full");
+            return 0;
+        }
+        // 给 tc 线程一点时间把 down/up 发完，再如实返回「已投递」
+        usleep(320000);
+        char res[220];
+        snprintf(res, sizeof res,
+                 "{\"dispatched\":true,\"x\":%.0f,\"y\":%.0f,\"note\":\"已投递点击，是否生效需截图确认\"}",
+                 x, y);
         rtOut(out, sz, taskId, "success", res, NULL, NULL);
         return 1;
     }
