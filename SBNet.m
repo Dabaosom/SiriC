@@ -38,9 +38,12 @@ static char g_cModel[64]  = SB_MODEL;
 static char g_cKey[256]   = SB_KEY;
 static long long g_cMaxTok = SB_MAXTOK;
 static int g_cKeepSiri = 1;      // 1.8.48：回答完不自动收起 Siri，等用户自己关（sb.conf: keep_siri=0 关掉）
+// 1.8.153：任务收尾另起一轮播报的开关（sb.conf: speak_fresh=0 关掉，回到"只上屏"的老行为）
+static int g_cSpeakFresh = 1;
 static time_t g_confAt = 0;
 
 int SBNetKeepSiri(void) { return g_cKeepSiri; }
+int SBNetSpeakFresh(void) { return g_cSpeakFresh; }
 
 static void sbLoadConf(void) {    // 每 10 秒才重读一次，避免每个请求都碰磁盘
     time_t now = time(NULL);
@@ -72,6 +75,7 @@ static void sbLoadConf(void) {    // 每 10 秒才重读一次，避免每个请
         else if (!strcmp(k, "key")) { strncpy(g_cKey, v, sizeof(g_cKey)-1); n++; }
         else if (!strcmp(k, "max_tokens")) { g_cMaxTok = atoll(v); n++; }
         else if (!strcmp(k, "keep_siri")) { g_cKeepSiri = atoi(v); n++; }
+        else if (!strcmp(k, "speak_fresh")) { g_cSpeakFresh = atoi(v); n++; }
     }
     fclose(f);
     SBLogSync("CONF load n=%d from=%s model=%s tok=%lld keep=%d",
