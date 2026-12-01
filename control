@@ -1,8 +1,8 @@
 Package: com.doubao.siribridge
 Name: SiriBridge
-Version: 1.8.136
+Version: 1.8.137
 Architecture: iphoneos-arm64e
-Description: Siri AI bridge - agent max steps 10 (1.8.136)
+Description: Siri AI bridge - 16 steps, ocr no preshot (1.8.137)
 Maintainer: doubao
 Author: doubao
 Section: Tweaks
