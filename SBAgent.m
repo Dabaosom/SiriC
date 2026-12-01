@@ -1,0 +1,239 @@
+//  SBAgent.m —— Phase 2：Agent Manager（Agent 循环）
+//  唯一职责：把「用户一句话」变成「模型+工具」的多轮循环，直到模型给出最终自然语言。
+//    用户 → 模型 → tool_calls → Runtime 执行 → 真实结果回灌 → 模型 → ...
+//  它不判断"这句话该干什么"，也不解析中文；那些全交给模型。
+
+#import "SiriBridge.h"
+#include <string.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <pthread.h>
+#include <time.h>
+
+#define SB_AG_MAX_STEPS 4
+#define SB_AG_MSG_CAP   24576
+#define SB_AG_BODY_CAP  32768
+#define SB_AG_RESP_CAP  65536
+#define SB_AG_CALL_MAX  4
+
+typedef struct { char *text; id conn; } SBAgJob;
+
+static void agAppend(char *dst, int cap, const char *piece) {
+    if (!dst || !piece) return;
+    size_t L = strlen(dst), P = strlen(piece);
+    if (L + P >= (size_t)cap - 1) return;
+    memcpy(dst + L, piece, P + 1);
+}
+
+static void agEscape(const char *in, char *out, int sz) {
+    if (!out || sz <= 0) return;
+    int u = 0;
+    for (const char *p = in; p && *p && u < sz - 8; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '"' || c == '\\') { out[u++] = '\\'; out[u++] = (char)c; }
+        else if (c == '\n') { out[u++] = '\\'; out[u++] = 'n'; }
+        else if (c == '\r') { }
+        else if (c == '\t') { out[u++] = ' '; }
+        else out[u++] = (char)c;
+    }
+    out[u] = 0;
+}
+
+// 从 p 指向的引号开始读一个 JSON 字符串，返回其后位置
+static const char *agReadStr(const char *p, char *out, int sz) {
+    if (!p || *p != '"') { if (out && sz) out[0] = 0; return p; }
+    p++;
+    int u = 0;
+    while (*p && *p != '"') {
+        if (*p == '\\' && p[1]) {
+            p++;
+            char c = *p;
+            if (c == 'n') c = '\n';
+            else if (c == 'r') c = ' ';
+            else if (c == 't') c = ' ';
+            if (u < sz - 1) out[u++] = c;
+            p++;
+            continue;
+        }
+        if (u < sz - 1) out[u++] = *p;
+        p++;
+    }
+    if (*p == '"') p++;
+    if (out && sz > 0) out[u < sz ? u : sz - 1] = 0;
+    return p;
+}
+
+// 解析 SBAdParse 的输出：{"content":"..","calls":[{"id":..,"name":..,"args":..}]}
+static int agScan(const char *parsed, char *content, int cSz,
+                  char ids[][96], char names[][48], char args[][1024], int max) {
+    if (content && cSz > 0) content[0] = 0;
+    if (!parsed) return 0;
+    const char *cc = strstr(parsed, "{\"content\":");
+    if (cc) agReadStr(cc + 11, content, cSz);
+
+    int n = 0;
+    const char *cp = strstr(parsed, "\"calls\":[");
+    if (!cp) return 0;
+    cp += 9;
+    while (*cp && *cp != ']' && n < max) {
+        const char *q = strstr(cp, "\"id\":");
+        if (!q) break;
+        const char *q2 = strstr(q, "\"name\":");
+        if (!q2) break;
+        const char *q3 = strstr(q2, "\"args\":");
+        if (!q3) break;
+        agReadStr(q + 5, ids[n], 96);
+        agReadStr(q2 + 7, names[n], 48);
+        cp = agReadStr(q3 + 7, args[n], 1024);
+        SBLogSync("AGENT call#%d %s args=%s", n, names[n], args[n]);
+        n++;
+    }
+    return n;
+}
+
+static const char *kAgSys =
+    "你是 iOS 上的语音执行助手。必须优先调用已注册的工具来完成用户指令，绝不能凭空编造执行结果。"
+    "每次拿到工具的真实返回后再决定下一步：任务完成就用一句简短中文口语回复（不超过30字）；"
+    "还需要动作就继续调用工具。涉及支付、发送消息、删除等不可逆操作前必须先向用户确认。";
+
+static void *agThread(void *p) {
+    SBAgJob *j = (SBAgJob *)p;
+    if (!j) return NULL;
+    int taskId = SBAgTaskNew(j->text);
+    SBAgTaskSet(taskId, SB_AG_THINKING, "");
+
+    char elems[SB_AG_MSG_CAP];
+    elems[0] = 0;
+    {
+        char sysEsc[1024], usrEsc[1024], tmp[2200];
+        agEscape(kAgSys, sysEsc, (int)sizeof sysEsc);
+        agEscape(j->text, usrEsc, (int)sizeof usrEsc);
+        snprintf(tmp, sizeof tmp, "{\"role\":\"system\",\"content\":\"%s\"}", sysEsc);
+        agAppend(elems, (int)sizeof elems, tmp);
+        snprintf(tmp, sizeof tmp, ",{\"role\":\"user\",\"content\":\"%s\"}", usrEsc);
+        agAppend(elems, (int)sizeof elems, tmp);
+    }
+
+    char tools[4096];
+    SBRegToolsJSON(tools, (int)sizeof tools);
+
+    char finalText[1024];
+    finalText[0] = 0;
+    int ok = 0;
+
+    for (int step = 0; step < SB_AG_MAX_STEPS; step++) {
+        char body[SB_AG_BODY_CAP];
+        snprintf(body, sizeof body,
+            "{\"model\":\"%s\",\"messages\":[%s],\"tools\":%s,\"tool_choice\":\"auto\",\"max_tokens\":%lld}",
+            SBAdModel(), elems, tools, SBAdMaxTok());
+
+        char resp[SB_AG_RESP_CAP];
+        int rc = SBAdPostRaw(body, 25.0, resp, (int)sizeof resp);
+        if (rc != 0) {
+            SBLogSync("AGENT post fail rc=%d step=%d", rc, step);
+            SBAgTaskSet(taskId, SB_AG_FAILED, "model unreachable");
+            snprintf(finalText, sizeof finalText, "连不上模型，稍后再试。");
+            break;
+        }
+
+        char parsed[16384];
+        SBAdParse(resp, parsed, (int)sizeof parsed);
+
+        char content[1600];
+        char ids[SB_AG_CALL_MAX][96], names[SB_AG_CALL_MAX][48], args[SB_AG_CALL_MAX][1024];
+        int nc = agScan(parsed, content, (int)sizeof content, ids, names, args, SB_AG_CALL_MAX);
+
+        if (nc <= 0) {
+            // 没有工具调用 = 模型认为任务结束
+            if (content[0]) snprintf(finalText, sizeof finalText, "%s", content);
+            else snprintf(finalText, sizeof finalText, "做完了。");
+            ok = 1;
+            SBAgTaskSet(taskId, SB_AG_COMPLETED, finalText);
+            break;
+        }
+
+        // 把 assistant 的 tool_calls 原样写回消息历史
+        {
+            char aesc[SB_AG_MSG_CAP / 2];
+            int u = 0;
+            for (int i = 0; i < nc && u < (int)sizeof aesc - 1600; i++) {
+                char sargs[1600];
+                agEscape(args[i], sargs, (int)sizeof sargs);
+                u += snprintf(aesc + u, sizeof aesc - u,
+                    "%s{\"id\":\"%s\",\"type\":\"function\",\"function\":{\"name\":\"%s\",\"arguments\":\"%s\"}}",
+                    i ? "," : "", ids[i], names[i], sargs);
+            }
+            char tmp[SB_AG_MSG_CAP];
+            snprintf(tmp, sizeof tmp, ",{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[%s]}", aesc);
+            agAppend(elems, (int)sizeof elems, tmp);
+        }
+
+        // 逐个执行，真实结果回灌
+        for (int i = 0; i < nc; i++) {
+            SBAgTaskSet(taskId, SB_AG_EXECUTING, names[i]);
+            char result[2048];
+            SBRunTool(names[i], args[i], taskId, result, (int)sizeof result);
+            SBLogSync("AGENT tool %s -> %s", names[i], result);
+
+            char resc[2200], tmp[2600];
+            agEscape(result, resc, (int)sizeof resc);
+            snprintf(tmp, sizeof tmp, ",{\"role\":\"tool\",\"tool_call_id\":\"%s\",\"content\":\"%s\"}", ids[i], resc);
+            agAppend(elems, (int)sizeof elems, tmp);
+        }
+    }
+
+    if (!ok && !finalText[0]) {
+        SBAgTaskSet(taskId, SB_AG_FAILED, "max steps");
+        snprintf(finalText, sizeof finalText, "这个任务我没走通。");
+    }
+
+    SBLogSync("AGENT final <%s>", finalText);
+    if (finalText[0]) SBSayAsyncGen(finalText, j->conn, SBGenNow());
+
+    free(j->text);
+    free(j);
+    return NULL;
+}
+
+int SBAgentStart(const char *userText, id conn) {
+    if (!userText || !*userText) return 0;
+    if (!SBRegCount()) SBRegBoot();
+    if (!SBAdReady()) { SBLogSync("AGENT no key in sb.conf"); return 0; }
+    SBAgJob *j = calloc(1, sizeof(SBAgJob));
+    if (!j) return 0;
+    j->text = strdup(userText);
+    j->conn = conn;
+    if (!j->text) { free(j); return 0; }
+    pthread_t th;
+    if (pthread_create(&th, NULL, agThread, j) != 0) { free(j->text); free(j); return 0; }
+    pthread_detach(th);
+    SBLogSync("AGENT start <%s>", userText);
+    return 1;
+}
+
+// 开关：sb.conf 里 agent=1 才走新链路
+int SBAgentEnabled(void) {
+    static int cached = -1;
+    static long long at = 0;
+    long long now = (long long)time(NULL);
+    if (cached >= 0 && now - at < 10) return cached;
+    at = now;
+    cached = 0;
+    const char *paths[3] = {
+        SB_HOME_DIR "/sb.conf",
+        "/rootfs/private/var/mobile/Library/SiriBridge/sb.conf",
+        "/var/mobile/Documents/aiassist/sb.conf"
+    };
+    for (int i = 0; i < 3; i++) {
+        FILE *f = fopen(paths[i], "r");
+        if (!f) continue;
+        char line[256];
+        while (fgets(line, sizeof line, f)) {
+            if (!strncmp(line, "agent=", 6)) { cached = atoi(line + 6); break; }
+        }
+        fclose(f);
+        break;
+    }
+    SBLogSync("AGENT flag=%d", cached);
+    return cached;
+}
