@@ -429,6 +429,63 @@ int SBRunTool(const char *name, const char *argsJson, int taskId, char *out, int
         return 1;
     }
 
+    // Phase 5 第四个模块：视觉定位（本地 Vision OCR）。
+    // 文档 Phase 5 的「视觉定位」：UI 树(dump)在本环境不可用，findq 又只能按 label 匹配，
+    // 第三方 App 大量元素没有 label（美团、蜜雪冰城那类界面），所以补一条「看画面认字」的路。
+    // 全本地 Vision，零网络，不碰 AX，跑在 Agent 线程。默认 2 倍采样出图提高中文识别率，
+    // 但对外坐标仍统一换算回点（430x932），和 find_element / tap_screen 一致。
+    if (!strcmp(name, "ocr_screen")) {
+        int maxItems = 40;
+        int reuse = 0;
+        const char *mp = argsJson ? strstr(argsJson, "\"max\"") : NULL;
+        if (mp) {
+            const char *c = strchr(mp, ':');
+            if (c) { int v = atoi(c + 1); if (v > 0 && v <= 80) maxItems = v; }
+        }
+        const char *rp = argsJson ? strstr(argsJson, "\"reuse\"") : NULL;
+        if (rp && strstr(rp, "true")) reuse = 1;
+
+        const char *jpgPath = SB_HOME_DIR "/shot.jpg";
+        const char *cmdPath = SB_HOME_DIR "/screen.cmd";
+        int haveShot = 0;
+
+        if (reuse) {
+            struct stat st;
+            if (stat(jpgPath, &st) == 0 && st.st_size > 2000) haveShot = 1;
+        }
+        if (!haveShot) {
+            unlink(jpgPath);
+            FILE *cf = fopen(cmdPath, "w");
+            if (!cf) {
+                SBLogSync("RT ocr_screen: cannot write screen.cmd");
+                rtOut(out, sz, taskId, "failed", NULL, "SHOT_CMD_WRITE_FAILED", "cannot write screen.cmd");
+                return 0;
+            }
+            fprintf(cf, "shot 860 1864\n");
+            fclose(cf);
+            for (int i = 0; i < 30; i++) {
+                usleep(100000);
+                if (access(jpgPath, F_OK) == 0) { haveShot = 1; break; }
+            }
+            if (!haveShot) {
+                unlink(cmdPath);
+                SBLogSync("RT ocr_screen: shot.jpg not produced in 3s");
+                rtOut(out, sz, taskId, "failed", NULL, "SHOT_TIMEOUT", "screen capture produced nothing in 3s");
+                return 0;
+            }
+        }
+
+        char buf[8192];
+        int ok = SBAVisionOCR(jpgPath, 430, 932, maxItems, buf, (int)sizeof buf);
+        SBLogSync("RT ocr_screen reuse=%d ok=%d", reuse, ok);
+        if (!ok) {
+            rtOut(out, sz, taskId, "failed", NULL, "OCR_FAILED", buf);
+            return 0;
+        }
+        rtOut(out, sz, taskId, "success", buf, NULL, NULL);
+        return 1;
+    }
+
     // 已注册但还没实现执行体的工具，必须如实报「未实现」，不能假装成功
     rtOut(out, sz, taskId, "failed", NULL, "TOOL_NOT_IMPLEMENTED", name);
     return 0;
