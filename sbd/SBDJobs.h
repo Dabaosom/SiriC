@@ -38,3 +38,10 @@ int SBDJobsFire(NSString *jobId, NSString *why);
 
 // 重新读取 jobs.json（改完配置不用重启 daemon）
 int SBDJobsReload(void);
+
+// 任务增删改（daemon 自己写 jobs.json，原子落盘 + 清运行态）
+// SBDJobsPut：同 id 整条替换，返回 1=新增 2=替换 0=参数不合法
+int SBDJobsPut(NSDictionary *job);
+int SBDJobsDel(NSString *jobId);            // 1=删掉 0=没这个 id
+int SBDJobsSetEnabled(NSString *jobId, int on);  // 1=改到 0=没这个 id
+NSString *SBDJobsRaw(int maxLen);           // jobs.json 原文（界面展示用）
