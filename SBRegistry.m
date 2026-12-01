@@ -60,12 +60,15 @@ int SBRegToolsJSON(char *out, int sz) {
 }
 
 // Phase 2 只注册一个工具，用它把「AI → Tool → Result → AI」整条链路验证通。
-// 其它能力（screenshot / get_ui_tree / tap / swipe）等这一步跑稳再逐个加。
+// 其它能力（tap / type_text / swipe）接在截图之后逐个加。
 void SBRegBoot(void) {
     if (g_toolN) return;
     SBRegAdd("open_app", "打开一个已安装的应用",
         "{\"type\":\"object\",\"properties\":{\"bundle_id\":{\"type\":\"string\",\"description\":\"应用 bundle id，例如 com.tencent.xin（微信）\"}},\"required\":[\"bundle_id\"]}");
-    // Phase 5 迁移的第一个只读能力：读前台 App 的界面元素（名字 + 屏幕坐标）
-    SBRegAdd("get_ui_tree", "读取当前前台应用的界面元素列表，返回每个元素的文字和屏幕坐标，用于决定下一步点哪里",
-        "{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\",\"description\":\"最多返回多少个元素，默认12，最大24\"}}}");
+    // Phase 5 迁移的第一个只读能力：截图。
+    // 不注册 get_ui_tree：AX 全树遍历在 SpringBoard 里 1.8.114~1.8.117 四次全部拖死进程
+    // （AX 语义树要求伪装请求方，日志一直是 client=0，这条链路在本环境不成立）。
+    // 改走 SBScreen 已验证的渲染服务器链路（实测 268ms），坐标口径是点（pt）。
+    SBRegAdd("screenshot", "截取当前屏幕，返回图片在设备上的保存路径和像素尺寸，用于查看当前界面",
+        "{\"type\":\"object\",\"properties\":{\"width\":{\"type\":\"integer\",\"description\":\"输出宽度（点），默认430\"},\"height\":{\"type\":\"integer\",\"description\":\"输出高度（点），默认932\"}}}");
 }
