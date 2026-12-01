@@ -6,7 +6,7 @@
     <string>com.doubao.siribridge.sbd</string>
     <key>ProgramArguments</key>
     <array>
-        <string>/var/jb/usr/libexec/sbd</string>
+        <string>/usr/libexec/sbd</string>
     </array>
     <key>RunAtLoad</key>
     <true/>
