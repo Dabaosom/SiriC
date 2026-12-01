@@ -2522,10 +2522,7 @@ static void SBBoot(void) {
         }
     }
     SBLog("BOOT done");
-    // 1.8.159：只念一句验证音色（音色由 sbPickZhVoice 优选 premium > enhanced > compact）。
-    // 不做批量试听 —— 1.8.158 一次排 8 句把 SpringBoard 崩进安全模式，那条路废弃。
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{ SBTTSTest(); });
+    // 1.8.162：去掉启动自播（原先 BOOT 后 6 秒会念一句测试音，注销/重启都会响一次）。
     // Phase A：独立进程握手。sbd 没装/没起来只会打一行 fail，不影响任何现有功能。
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(9 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
