@@ -1,8 +1,8 @@
 Package: com.doubao.siribridge
 Name: SiriBridge
-Version: 1.8.119
+Version: 1.8.120
 Architecture: iphoneos-arm64e
-Description: Siri AI bridge - screenshot + find_element tools (1.8.119)
+Description: Siri AI bridge - find_element via front pid, no AX front (1.8.120)
 Maintainer: doubao
 Author: doubao
 Section: Tweaks
