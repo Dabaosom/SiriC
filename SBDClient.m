@@ -22,7 +22,9 @@
 #include <stdio.h>
 
 #define SBD_SOCK_PATH "/var/mobile/Library/SiriBridge/sbd.sock"
-#define SBD_BIN       "/var/jb/usr/libexec/sbd"
+// 1.8.164：不能直接 spawn /var/jb/usr/libexec/sbd —— SpringBoard 的沙箱里这个越狱路径
+// 解析不到，posix_spawn 直接 rc=2 (ENOENT)。安装时把二进制复制到下面这个沙箱可见的位置。
+#define SBD_BIN       "/var/mobile/Library/SiriBridge/sbd.bin"
 #define SBD_PIDFILE   "/var/mobile/Library/SiriBridge/sbd.pid"
 #define SBD_OUT_PATH  "/var/mobile/Library/SiriBridge/sbd.out"
 #define SBD_ERR_PATH  "/var/mobile/Library/SiriBridge/sbd.err"
@@ -53,12 +55,24 @@ int SBDSpawn(void) {
     posix_spawn_file_actions_addopen(&fa, 1, SBD_OUT_PATH, O_WRONLY | O_CREAT | O_APPEND, 0644);
     posix_spawn_file_actions_addopen(&fa, 2, SBD_ERR_PATH, O_WRONLY | O_CREAT | O_APPEND, 0644);
 
-    char *argv[] = { (char *)SBD_BIN, NULL };
+    // 1.8.164：三处候选依次试，哪条路径在 SpringBoard 沙箱里能解析就用哪条。
+    static const char *bins[] = {
+        "/var/mobile/Library/SiriBridge/sbd.bin",
+        "/usr/libexec/sbd",
+        "/var/jb/usr/libexec/sbd",
+    };
     pid_t pid = 0;
-    int rc = posix_spawn(&pid, SBD_BIN, &fa, NULL, argv, environ);
+    int rc = -1;
+    for (unsigned i = 0; i < sizeof(bins) / sizeof(bins[0]); i++) {
+        char *argv[] = { (char *)bins[i], NULL };
+        pid = 0;
+        rc = posix_spawn(&pid, bins[i], &fa, NULL, argv, environ);
+        SBLogSync("SBD spawn try %s rc=%d pid=%d errno=%d",
+                  bins[i], rc, (int)pid, rc == 0 ? 0 : errno);
+        if (rc == 0) break;
+    }
     posix_spawn_file_actions_destroy(&fa);
 
-    SBLogSync("SBD spawn rc=%d pid=%d errno=%d", rc, (int)pid, rc == 0 ? 0 : errno);
     return rc == 0;
 }
 
