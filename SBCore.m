@@ -1123,7 +1123,8 @@ static void sbFreshRun(void *p) {
         SBSpeakFreshClear();
         return;
     }
-    if (!SBHasSelC(conn, "_startUIRequestWithText:completion:")) {
+    if (!SBHasSelC(conn, "startRequestWithText:") &&
+        !SBHasSelC(conn, "_startUIRequestWithText:completion:")) {
         SBLogSync("FRESH no sel");
         SBMsgC(conn, "release");
         SBSpeakFreshClear();
@@ -1135,9 +1136,16 @@ static void sbFreshRun(void *p) {
     if (!p_send) { SBLogSync("FRESH no msgSend"); SBMsgC(conn, "release"); SBSpeakFreshClear(); return; }
     id t = SBStr("任务完成了");
     if (!t) { SBMsgC(conn, "release"); SBSpeakFreshClear(); return; }
-    SEL s = sel_registerName("_startUIRequestWithText:completion:");
-    SBLogSync("FRESH fire gen=%d", gen);
-    ((void (*)(id, SEL, id, id))p_send)(conn, s, t, nil);
+    // 1.8.150：_startUIRequestWithText: 实测走 Breadcrumb 源（requestSource=20），
+    // Siri 只弹 1 秒面板就收，根本不发 assistantd 请求，也就没有 AddViews 可改写。
+    // startRequestWithText: 是标准文本请求入口，会自己建 requestInfo（Text 源）。
+    if (SBHasSelC(conn, "startRequestWithText:")) {
+        SBLogSync("FRESH fire text gen=%d", gen);
+        ((void (*)(id, SEL, id))p_send)(conn, sel_registerName("startRequestWithText:"), t);
+    } else {
+        SBLogSync("FRESH fire ui gen=%d", gen);
+        ((void (*)(id, SEL, id, id))p_send)(conn, sel_registerName("_startUIRequestWithText:completion:"), t, nil);
+    }
     // 8 秒兜底：Siri 一直没下发原生 AddViews（离线/服务异常）时清掉待播文本并放行窗口，
     // 免得面板一直挂着。
     int fgen = gen;
