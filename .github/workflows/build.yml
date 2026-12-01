@@ -34,6 +34,12 @@ jobs:
           make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide DEBUG=0
           ls -la packages/
 
+      - name: Build automation daemon package
+        working-directory: sbd
+        run: |
+          make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide DEBUG=0
+          ls -la packages/
+
       - uses: actions/upload-artifact@v4
         with:
           name: deb
@@ -41,3 +47,4 @@ jobs:
             packages/*.deb
             sbapp/packages/*.deb
             sbprobe/packages/*.deb
+            sbd/packages/*.deb
