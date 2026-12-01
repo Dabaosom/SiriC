@@ -1,8 +1,8 @@
 Package: com.doubao.siribridge
 Name: SiriBridge
-Version: 1.8.148
+Version: 1.8.149
 Architecture: iphoneos-arm64e
-Description: Siri AI bridge - fresh speak round for spoken replies (1.8.148)
+Description: Siri AI bridge - fresh speak on panel-gone path (1.8.149)
 Maintainer: doubao
 Author: doubao
 Section: Tweaks
