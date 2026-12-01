@@ -428,3 +428,28 @@ void SBHidProbe(void) {
     }
     SBLogSync("HID2 done");
 }
+
+// 1.8.119：前台 App 的 pid，只走 SpringBoard 自己的对象图（SBApplicationController / SBWorkspace），
+// 绝不碰 AX。axFrontApp 里那条 _accessibilityFrontMostApplication 在设置前台时会拖死进程。
+int SBHidFrontPid(void) {
+    Class ac = objc_getClass("SBApplicationController");
+    Class ws = objc_getClass("SBWorkspace");
+    id inst = nil, app = nil;
+    if (ac && class_respondsToSelector(object_getClass((id)ac), sel_registerName("sharedInstance")))
+        inst = ((id (*)(id, SEL))objc_msgSend)((id)ac, sel_registerName("sharedInstance"));
+    if (inst && class_respondsToSelector(object_getClass(inst), sel_registerName("frontmostApplication")))
+        app = ((id (*)(id, SEL))objc_msgSend)(inst, sel_registerName("frontmostApplication"));
+    if (!app && ws && class_respondsToSelector(object_getClass((id)ws), sel_registerName("mainWorkspace"))) {
+        id w = ((id (*)(id, SEL))objc_msgSend)((id)ws, sel_registerName("mainWorkspace"));
+        if (w && class_respondsToSelector(object_getClass(w), sel_registerName("frontmostApplication")))
+            app = ((id (*)(id, SEL))objc_msgSend)(w, sel_registerName("frontmostApplication"));
+    }
+    if (!app) return 0;
+    SEL sp = sel_registerName("processIdentifier");
+    if (((BOOL (*)(id, SEL))objc_msgSend)(app, sel_registerName("respondsToSelector:"), sp))
+        return (int)((int (*)(id, SEL))objc_msgSend)(app, sp);
+    SEL sp2 = sel_registerName("pid");
+    if (((BOOL (*)(id, SEL))objc_msgSend)(app, sel_registerName("respondsToSelector:"), sp2))
+        return (int)((int (*)(id, SEL))objc_msgSend)(app, sp2);
+    return 0;
+}
