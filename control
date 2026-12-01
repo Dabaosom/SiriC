@@ -1,6 +1,6 @@
 Package: com.doubao.siribridge
 Name: SiriBridge
-Version: 1.8.164
+Version: 1.8.165
 Architecture: iphoneos-arm64e
 Description: Siri AI bridge - automation daemon handshake (1.8.161)
 Maintainer: doubao
