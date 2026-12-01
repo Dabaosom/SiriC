@@ -995,9 +995,22 @@ static void sbSayRun(void *p) {
     id t = SBStr(j->text);
     if (t && sbResGate(g_taskId, j->text, "say")) {
         sbResReplayPending(j->conn);   // 1.8.80：先把欠着的那条补显
-        id cmd = SBAceAddViews(t);
-        if (cmd) SBSubmitAce(cmd, j->conn);
-        else SBFlushHeldReply();   // 1.6.9：ACE 没造出来时兜底结账，别把窗口挂到 12 秒超时
+        // 1.8.148：先抢「入站改写」通道 —— 原生 AddViews 还扣着就直接换内容放行，
+        // 走原生渲染 + 原生 TTS，这是唯一会念出来的路径（结账后提交只上屏，见 1.8.96 注）。
+        if (SBObsHeldAlive()) {
+            id t2 = SBStr(j->text);
+            if (t2 && SBObsRewriteHeld(t2, t2)) {
+                SBLogSync("SAY rewrite ok gen=%d", j->gen);
+                SBMsgC(j->conn, "release");
+                free(j->text);
+                free(j);
+                return;
+            }
+            SBLogSync("SAY rewrite miss -> fresh");
+        }
+        // 扣件已不在：这一轮早就被 12 秒兜底放行了，另起一轮播报请求。
+        SBLogSync("SAY fresh speak len=%lu", (unsigned long)strlen(j->text));
+        SBSpeakFresh(j->conn, j->text);
     } else {
         // 1.8.76：面板不在或重复 => 不提交到已结束的请求，结果已在仓里
         SBFlushHeldReply();
@@ -1061,6 +1074,88 @@ void SBSayAsyncGen(const char *text, id conn, int gen) {
     static dispatch_queue_t q = NULL;
     if (!q) q = dispatch_queue_create("com.doubao.say", NULL);
     dispatch_async_f(q, j, sbSayRun);
+}
+
+// 1.8.148：fresh 播报。
+// 问题：Agent 任务动辄几十秒，原来那一轮请求在 SBObserve 的 12 秒兜底时就放行结束了；
+// 之后往同一连接塞 AddViews 只上屏不朗读（1.8.96 的实测结论）。
+// 办法：另起一轮请求，让 Siri 自己下发一条原生 SAUIAddViews，我们在 SBObserve 里
+// 把它改写成真正的答案再放行 —— 那条走原生渲染 + 原生 TTS，才会真的念出来。
+static char *g_freshText = NULL;
+static pthread_mutex_t g_freshMx = PTHREAD_MUTEX_INITIALIZER;
+
+const char *SBSpeakFreshText(void) {
+    const char *r = NULL;
+    pthread_mutex_lock(&g_freshMx);
+    r = g_freshText;
+    pthread_mutex_unlock(&g_freshMx);
+    return r;
+}
+
+void SBSpeakFreshClear(void) {
+    pthread_mutex_lock(&g_freshMx);
+    if (g_freshText) { free(g_freshText); g_freshText = NULL; }
+    pthread_mutex_unlock(&g_freshMx);
+    SBAISetPending(NO);
+}
+
+typedef struct { id conn; int gen; } SBFreshJob;
+
+static void sbFreshRun(void *p) {
+    SBFreshJob *j = (SBFreshJob *)p;
+    id conn = j->conn;
+    int gen = j->gen;
+    free(j);
+    if (!conn) return;
+    if (gen != g_gen || !SBSpeakFreshText()) {
+        SBLogSync("FRESH drop stale gen=%d now=%d", gen, g_gen);
+        SBMsgC(conn, "release");
+        SBSpeakFreshClear();
+        return;
+    }
+    if (!SBHasSelC(conn, "_startUIRequestWithText:completion:")) {
+        SBLogSync("FRESH no sel");
+        SBMsgC(conn, "release");
+        SBSpeakFreshClear();
+        SBFlushHeldReply();
+        return;
+    }
+    static void *p_send = NULL;
+    if (!p_send) p_send = dlsym(RTLD_DEFAULT, "objc_msgSend");
+    if (!p_send) { SBLogSync("FRESH no msgSend"); SBMsgC(conn, "release"); SBSpeakFreshClear(); return; }
+    id t = SBStr("任务完成了");
+    if (!t) { SBMsgC(conn, "release"); SBSpeakFreshClear(); return; }
+    SEL s = sel_registerName("_startUIRequestWithText:completion:");
+    SBLogSync("FRESH fire gen=%d", gen);
+    ((void (*)(id, SEL, id, id))p_send)(conn, s, t, nil);
+    // 8 秒兜底：Siri 一直没下发原生 AddViews（离线/服务异常）时清掉待播文本并放行窗口，
+    // 免得面板一直挂着。
+    int fgen = gen;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (g_gen != fgen) return;
+        if (!SBSpeakFreshText()) return;   // 已被改写路径消费
+        SBLogSync("FRESH timeout fallback");
+        SBSpeakFreshClear();
+        SBFlushHeldReply();
+    });
+    SBMsgC(conn, "release");
+}
+
+void SBSpeakFresh(id conn, const char *text) {
+    if (!conn || !text || !*text) return;
+    pthread_mutex_lock(&g_freshMx);
+    if (g_freshText) free(g_freshText);
+    g_freshText = strdup(text);
+    pthread_mutex_unlock(&g_freshMx);
+    int gen = ++g_gen;
+    SBAISetPending(YES);
+    SBLogSync("FRESH start len=%lu gen=%d", (unsigned long)strlen(text), gen);
+    SBFreshJob *j = calloc(1, sizeof(SBFreshJob));
+    if (!j) { SBSpeakFreshClear(); return; }
+    j->conn = SBMsgC(conn, "retain");
+    j->gen = gen;
+    dispatch_async_f(dispatch_get_main_queue(), j, sbFreshRun);
 }
 
 void SBSayAsync(const char *text, id conn) { SBSayAsyncGen(text, conn, g_gen); }
