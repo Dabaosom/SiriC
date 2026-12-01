@@ -3,11 +3,37 @@
 //  绝不理解自然语言、绝不自己排执行顺序、绝不伪造成功。
 
 #import "SiriBridge.h"
+#import <objc/runtime.h>
+#import <objc/message.h>
 #include <string.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
 #include <sys/stat.h>
+
+// 1.8.130：给 input_text 用的「截图 + OCR」原子操作。
+// 输入框的编辑菜单是浮层，必须现拍一张才能看清「粘贴」在哪。
+static int rtShotAndOCR(char *ocrJson, int ocrSz, int maxItems) {
+    const char *jpgPath = SB_HOME_DIR "/shot.jpg";
+    const char *cmdPath = SB_HOME_DIR "/screen.cmd";
+    unlink(jpgPath);
+    FILE *cf = fopen(cmdPath, "w");
+    if (!cf) return 0;
+    fprintf(cf, "shot 860 1864\n");
+    fclose(cf);
+    int got = 0;
+    for (int i = 0; i < 30; i++) {
+        usleep(100000);
+        struct stat stq;
+        if (stat(jpgPath, &stq) == 0 && stq.st_size > 2000) { got = 1; break; }
+    }
+    if (!got) {
+        unlink(cmdPath);
+        SBLogSync("RT rtShotAndOCR: shot timeout");
+        return 0;
+    }
+    return SBAVisionOCR(jpgPath, 430, 932, maxItems, ocrJson, ocrSz);
+}
 
 // 极简 JSON 取值：只处理一层的 "key" : "value"
 static const char *rtJsonStr(const char *json, const char *key, char *buf, int sz) {
@@ -499,9 +525,13 @@ int SBRunTool(const char *name, const char *argsJson, int taskId, char *out, int
     }
 
     // Phase 5 第五个模块：文本输入。
-    // 走 AX 的 AXValue 写值，但只对「当前焦点元素」写：不遍历树、不查前台 pid
-    // （那两条是 1.8.114 / 1.8.119 两次拖死进程的路，见 axTypeIntoFocus 注释）。
-    // 必须先让输入框拿到焦点，所以接受可选 x/y，给了就先点一下再写。
+    //
+    // 1.8.129 先走了 AX 写值（AXUIElementSetAttributeValue），实测不通：
+    //   AXFocusedUIElement 返回 kAXErrorNoValue(-25212)，AX 在本进程没被激活（client=0），
+    //   连焦点元素都取不到，不是实现问题，是这条路整个堵死。好在没崩。
+    // 1.8.130 改走「剪贴板 + 长按菜单 + 点粘贴」，全程不碰 AX：
+    //   写剪贴板 → 点一下输入框聚焦 → 长按唤出编辑菜单 → 截图 OCR 找「粘贴」→ 点它。
+    //   只用 tap / longpress / OCR 三个已验证能力。代价是慢（约 3 秒）且可能弹系统粘贴授权。
     if (!strcmp(name, "input_text")) {
         char text[256];
         rtJsonStr(argsJson, "text", text, (int)sizeof text);
@@ -509,72 +539,85 @@ int SBRunTool(const char *name, const char *argsJson, int taskId, char *out, int
             rtOut(out, sz, taskId, "failed", NULL, "BAD_ARGS", "text required");
             return 0;
         }
+        if (!SBTouchReady()) {
+            rtOut(out, sz, taskId, "failed", NULL, "TOUCH_NOT_READY", SBTouchStatus());
+            return 0;
+        }
 
         double tx = 0, ty = 0;
         int hasXY = rtJsonNum(argsJson, "x", &tx) && rtJsonNum(argsJson, "y", &ty);
-        if (hasXY) {
-            if (!SBTouchReady()) {
-                rtOut(out, sz, taskId, "failed", NULL, "TOUCH_NOT_READY", SBTouchStatus());
-                return 0;
+        if (!hasXY) { tx = 215; ty = 320; }
+
+        Class PBC = objc_getClass("UIPasteboard");
+        if (!PBC) {
+            rtOut(out, sz, taskId, "failed", NULL, "PASTEBOARD_UNAVAILABLE", "UIPasteboard not found");
+            return 0;
+        }
+        id pb = ((id (*)(id, SEL))objc_msgSend)((id)PBC, sel_registerName("generalPasteboard"));
+        if (!pb) {
+            rtOut(out, sz, taskId, "failed", NULL, "PASTEBOARD_UNAVAILABLE", "generalPasteboard nil");
+            return 0;
+        }
+        @try {
+            ((void (*)(id, SEL, id))objc_msgSend)(pb, sel_registerName("setString:"), SBStr(text));
+        } @catch (id e) {
+            SBLogSync("RT input_text: setString threw");
+            rtOut(out, sz, taskId, "failed", NULL, "CLIPBOARD_WRITE_FAILED", "setString threw");
+            return 0;
+        }
+        SBLogSync("RT input_text clip len=%d at %.0f,%.0f", (int)strlen(text), tx, ty);
+
+        // 先点一下让输入框拿到焦点，再长按唤出编辑菜单
+        SBTouchTap(tx, ty);
+        usleep(450000);
+        SBTouchLongPress(tx, ty, 800);
+        usleep(950000);
+
+        char ocrBuf[8192];
+        if (!rtShotAndOCR(ocrBuf, (int)sizeof ocrBuf, 60)) {
+            SBLogSync("RT input_text: shot/ocr failed");
+            rtOut(out, sz, taskId, "failed", NULL, "MENU_OCR_FAILED", "cannot capture edit menu");
+            return 0;
+        }
+
+        // 在 OCR 结果里逐条找「粘贴」/Paste，取同一条目的 x、y
+        double px = -1, py = -1;
+        char found[64] = { 0 };
+        const char *cur = ocrBuf;
+        while ((cur = strstr(cur, "\"text\":\"")) != NULL) {
+            cur += 8;
+            char item[128] = { 0 };
+            int n = 0;
+            while (*cur && *cur != '"' && n < 127) item[n++] = *cur++;
+            const char *endP = strstr(cur, "}");
+            const char *xp = strstr(cur, "\"x\":");
+            const char *yp = strstr(cur, "\"y\":");
+            if (endP && xp && yp && xp < endP && yp < endP &&
+                (strstr(item, "粘贴") || strstr(item, "粘貼") || strstr(item, "Paste"))) {
+                px = atof(xp + 4);
+                py = atof(yp + 4);
+                snprintf(found, sizeof found, "%s", item);
+                break;
             }
-            SBTouchTap(tx, ty);
-            usleep(420000);   // 等焦点从点到输入框落定
-            SBLogSync("RT input_text tap %.0f,%.0f then type", tx, ty);
         }
 
-        const char *cmdPath = SB_HOME_DIR "/ax.cmd";
-        const char *resPath = SB_HOME_DIR "/ax_act.json";
-        unlink(resPath);
-
-        char cmd[400];
-        snprintf(cmd, sizeof cmd, "typefocus %s\n", text);
-        FILE *cf = fopen(cmdPath, "w");
-        if (!cf) {
-            SBLogSync("RT input_text: cannot write ax.cmd");
-            rtOut(out, sz, taskId, "failed", NULL, "AX_CMD_WRITE_FAILED", "cannot write ax.cmd");
-            return 0;
-        }
-        fputs(cmd, cf);
-        fclose(cf);
-
-        int got = 0;
-        for (int i = 0; i < 25; i++) {
-            usleep(100000);
-            if (access(resPath, F_OK) == 0) { got = 1; break; }
-        }
-        if (!got) {
-            unlink(cmdPath);
-            SBLogSync("RT input_text: ax_act.json not produced in 2.5s");
-            rtOut(out, sz, taskId, "failed", NULL, "TYPE_TIMEOUT", "ax type produced no result in 2.5s");
+        if (px < 0) {
+            SBLogSync("RT input_text: no paste item in menu OCR");
+            rtOut(out, sz, taskId, "failed", NULL, "NO_PASTE_MENU",
+                  "long press menu has no paste item (maybe no focus, or menu blocked)");
             return 0;
         }
 
-        char js[512];
-        js[0] = 0;
-        FILE *rf = fopen(resPath, "r");
-        if (rf) { size_t n = fread(js, 1, sizeof js - 1, rf); js[n] = 0; fclose(rf); }
-
-        const char *okp = strstr(js, "\"ok\":");
-        int okv = okp ? atoi(okp + 5) : 0;
-        char reason[64];
-        reason[0] = 0;
-        rtJsonStr(js, "reason", reason, (int)sizeof reason);
-        char role[80];
-        role[0] = 0;
-        rtJsonStr(js, "role", role, (int)sizeof role);
-        if (!okv) {
-            SBLogSync("RT input_text fail reason=%s role=%s", reason, role);
-            rtOut(out, sz, taskId, "failed", NULL, "TYPE_FAILED", reason[0] ? reason : "type failed");
-            return 0;
-        }
+        SBLogSync("RT input_text paste item '%s' at %.0f,%.0f", found, px, py);
+        SBTouchTap(px, py);
+        usleep(400000);
 
         char etxt[300];
         rtEsc(text, etxt, (int)sizeof etxt);
-        char res[520];
+        char res[460];
         snprintf(res, sizeof res,
-                 "{\"typed\":true,\"text\":\"%s\",\"role\":\"%s\",\"note\":\"已写入输入框，是否生效需截图确认\"}",
-                 etxt, role);
-        SBLogSync("RT input_text ok role=%s", role);
+                 "{\"typed\":true,\"text\":\"%s\",\"via\":\"clipboard+menu\",\"paste_at\":[%.0f,%.0f],\"note\":\"已点粘贴，是否生效需截图确认\"}",
+                 etxt, px, py);
         rtOut(out, sz, taskId, "success", res, NULL, NULL);
         return 1;
     }
