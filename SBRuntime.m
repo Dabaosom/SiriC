@@ -477,7 +477,11 @@ int SBRunTool(const char *name, const char *argsJson, int taskId, char *out, int
 
         char buf[8192];
         int ok = SBAVisionOCR(jpgPath, 430, 932, maxItems, buf, (int)sizeof buf);
-        SBLogSync("RT ocr_screen reuse=%d ok=%d", reuse, ok);
+        // 完整结果落一份 ocr.json：日志行有长度上限，长 JSON 会被截断，
+        // 而这份结果既要给 Agent，也要能事后审计，所以单独落盘。
+        FILE *of = fopen(SB_HOME_DIR "/ocr.json", "w");
+        if (of) { fwrite(buf, 1, strlen(buf), of); fclose(of); }
+        SBLogSync("RT ocr_screen reuse=%d ok=%d len=%d", reuse, ok, (int)strlen(buf));
         if (!ok) {
             rtOut(out, sz, taskId, "failed", NULL, "OCR_FAILED", buf);
             return 0;
