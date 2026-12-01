@@ -3043,16 +3043,23 @@ int SBAxisUITree(int limit, char *out, int sz) {
         "{\"ok\":1,\"app\":\"%s\",\"pid\":%d,\"total\":%ld,\"items\":[", fr.bundle, fr.pid, n);
     if (used < 0) used = 0;
     int cnt = 0;
+    int partial = 0;
+    double t0 = CFAbsoluteTimeGetCurrent();
     for (long i = 0; i < n && cnt < limit; i++) {
+        // 第八章：执行层必须有任务超时。整个工具 1.5 秒封顶，到点返回已拿到的部分。
+        if (CFAbsoluteTimeGetCurrent() - t0 > 1.5) { partial = 1; break; }
         AXEl el = (AXEl)CFArrayGetValueAtIndex((CFArrayRef)arr, i);
         if (!el) continue;
+        // 子元素不继承 app 元素的超时，必须逐个压到 0.25 秒，
+        // 否则单个节点就按系统默认（约 6 秒）卡住 SpringBoard。
+        if (g_axTimeout) g_axTimeout(el, 0.25f);
         char lbl[96];
         axLabelOf(el, lbl, sizeof lbl);
         if (!lbl[0]) continue;                  // 空标签的元素对模型没用，跳过
         CGPoint ctr = CGPointZero;
         CFTypeRef cp = axCopy(el, (CFStringRef)(uintptr_t)2007);
         if (cp) { axPointGet(cp, &ctr); CFRelease(cp); }
-        if (used > sz - 160) break;
+        if (used > sz - 160) { partial = 1; break; }
         char js[160];
         axEsc(js, sizeof js, lbl);
         int w = snprintf(out + used, (size_t)(sz - used),
@@ -3062,8 +3069,14 @@ int SBAxisUITree(int limit, char *out, int sz) {
         cnt++;
     }
     if (arr) CFRelease(arr);
-    if (used < sz - 8) snprintf(out + used, (size_t)(sz - used), "]}");
-    SBLogSync("AXT tree app=%s pid=%d total=%ld sent=%d", fr.bundle, fr.pid, n, cnt);
+    if (used < sz - 40) {
+        used += snprintf(out + used, (size_t)(sz - used),
+            "],\"partial\":%d,\"ms\":%d}", partial,
+            (int)((CFAbsoluteTimeGetCurrent() - t0) * 1000.0));
+    } else {
+        snprintf(out + used, (size_t)(sz - used), "]}");
+    }
+    SBLogSync("AXT tree app=%s pid=%d total=%ld sent=%d partial=%d", fr.bundle, fr.pid, n, cnt, partial);
     return 1;
 }
 
