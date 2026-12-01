@@ -223,7 +223,7 @@ static void *agCmdThread(void *p) {
                 SBAgentStart(buf, nil);
             }
         }
-        usleep(500000);
+        usleep(1000000);   // 1.8.111：500ms -> 1s，少一次常驻唤醒
     }
     return NULL;
 }
