@@ -27,7 +27,7 @@
 #define SBD_HOME        "/var/mobile/Library/SiriBridge"
 #define SBD_SOCK_PATH   SBD_HOME "/sbd.sock"
 #define SBD_LOG_PATH    SBD_HOME "/sbd.log"
-#define SBD_VER         "0.1.3"
+#define SBD_VER         "0.1.4"
 
 // 0.1.1：路径不再是常量。RootHide 下 daemon 的 /var/mobile 可能落不到 SpringBoard
 // 看到的那份目录上，所以启动时逐候选试探，谁可写就用谁；同时把每个失败原因打到
