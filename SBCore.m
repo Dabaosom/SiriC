@@ -1177,6 +1177,13 @@ static void sbFreshRun(void *p) {
 
 void SBSpeakFresh(id conn, const char *text) {
     if (!conn || !text || !*text) return;
+    // 1.8.153：sb.conf 里 speak_fresh=0 时退回老行为 —— 只上屏，不另起请求、不多弹面板。
+    if (!SBNetSpeakFresh()) {
+        SBLogSync("FRESH disabled by conf, screen only");
+        id cmd = SBAceAddViews(SBStr(text));
+        if (cmd) { SBSubmitAce(cmd, conn); SBMsgC(cmd, "release"); }
+        return;
+    }
     pthread_mutex_lock(&g_freshMx);
     if (g_freshText) free(g_freshText);
     g_freshText = strdup(text);
