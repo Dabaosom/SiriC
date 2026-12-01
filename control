@@ -1,8 +1,8 @@
 Package: com.doubao.siribridge
 Name: SiriBridge
-Version: 1.8.130
+Version: 1.8.131
 Architecture: iphoneos-arm64e
-Description: Siri AI bridge - input_text via clipboard+paste menu (1.8.130)
+Description: Siri AI bridge - atomic set_clipboard/long_press (1.8.131)
 Maintainer: doubao
 Author: doubao
 Section: Tweaks
