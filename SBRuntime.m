@@ -484,7 +484,10 @@ int SBRunTool(const char *name, const char *argsJson, int taskId, char *out, int
     // 全本地 Vision，零网络，不碰 AX，跑在 Agent 线程。默认 2 倍采样出图提高中文识别率，
     // 但对外坐标仍统一换算回点（430x932），和 find_element / tap_screen 一致。
     if (!strcmp(name, "ocr_screen")) {
-        int maxItems = 40;
+        // 1.8.147：默认 40 -> 14。OCR 结果是单条工具返回里最大的一块（实测 2910 字节），
+        // 而它每一轮都会被重发一次。14 条足够覆盖一屏主要可点区域，
+        // 模型需要更多时可以显式传 max。
+        int maxItems = 14;
         int reuse = 0;
         const char *mp = argsJson ? strstr(argsJson, "\"max\"") : NULL;
         if (mp) {
