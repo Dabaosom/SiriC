@@ -584,10 +584,9 @@ static void *tcThreadMain(void *p) {
             continue;
         }
 
-        // 1.8.111：原来 10ms 一次（每秒 100 次唤醒）是整机发热的主因。
-        // 手势本身要 300~500ms，200ms 的命令延迟完全够用，唤醒次数直接降到 1/20。
-        tcPollCmdFile();
-        usleep(200000);
+        // 每 ~300ms 看一次命令文件
+        if ((++tick % 30) == 0) tcPollCmdFile();
+        usleep(10000);
     }
     return NULL;
 }
