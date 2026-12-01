@@ -173,6 +173,8 @@ const char *SBAxisStatus(void);                 // "active=.. client=.. q=.. hit
 int SBAxisExec(const char *cmd);
 // 1.8.49：名字 → bundle（白名单 + 已装应用反查），舞台/打开共用
 int SBAxisBundleForName(const char *name, char *out, int cap);
+// 1.8.114 Phase 5：前台 App 的 UI 树压成精简 JSON（只读），给 Agent 的 get_ui_tree 用
+int SBAxisUITree(int limit, char *out, int sz);
 
 // ===== 1.8.35 Siri 接入执行层（SBExec.m）=====
 // 模型下发 {"action":"ui","verb":"…","text":"…","app":"…","x":..,"y":..,"steps":[..]}，
