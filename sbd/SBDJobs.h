@@ -19,6 +19,11 @@
 // 由 SBDMain.m 实现（内部转发到 daemon 自己的日志通道）
 void SBDJobsLog(const char *fmt, ...);
 
+// 由 SBDMain.m 实现（Phase C）：把一条 SBUiExec 动作 JSON 下发到 SpringBoard 执行并等结果
+// 返回 >=0 = 已执行（rc 原样），-1 = 超时，-2 = 没有 executor，-3 = 参数不是 JSON 对象
+int SBDExec(const char *json, char *out, int outSz, int timeoutMs);
+int SBDExecReady(void);
+
 // 设置工作目录（通常就是 daemon 的 home），必须在 Start 之前调用
 void SBDJobsSetHome(const char *home);
 
