@@ -103,7 +103,8 @@ int SBRunTool(const char *name, const char *argsJson, int taskId, char *out, int
         }
         SBLogSync("RT get_ui_tree limit=%d", limit);
         char res[1700];
-        int ok = SBAxisUITree(limit, res, (int)sizeof res);
+        // 1.8.116：改走等待侧超时，卡住最多 2 秒就返回 TIMEOUT，不会拖住 Agent 线程
+        int ok = SBAxisUITreeWait(limit, res, (int)sizeof res, 2000);
         if (!ok) {
             // 拿不到树不是「工具不存在」，把具体原因如实交给 AI
             char code[64], msg[96];
