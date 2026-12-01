@@ -993,24 +993,34 @@ static void sbSayRun(void *p) {
     }
     SBLogSync("SAY %s", j->text);
     id t = SBStr(j->text);
-    if (t && sbResGate(g_taskId, j->text, "say")) {
-        sbResReplayPending(j->conn);   // 1.8.80：先把欠着的那条补显
-        // 1.8.148：先抢「入站改写」通道 —— 原生 AddViews 还扣着就直接换内容放行，
-        // 走原生渲染 + 原生 TTS，这是唯一会念出来的路径（结账后提交只上屏，见 1.8.96 注）。
-        if (SBObsHeldAlive()) {
-            id t2 = SBStr(j->text);
-            if (t2 && SBObsRewriteHeld(t2, t2)) {
-                SBLogSync("SAY rewrite ok gen=%d", j->gen);
-                SBMsgC(j->conn, "release");
-                free(j->text);
-                free(j);
-                return;
+    if (t) {
+        // 1.8.148：面板不在恰恰是长任务的常态，也正是 fresh 要处理的场景。
+        // 老逻辑里 sbResGate 在 siri=0 时返回 0 并直接 flush，等于把长任务的播报整个丢掉。
+        if (!SBSiriVisible()) {
+            sbResKeep(g_taskId, j->text, "say");   // 仍入库，后续补显也有据可依
+            SBLogSync("SAY fresh nopanel len=%lu", (unsigned long)strlen(j->text));
+            SBSpeakFresh(j->conn, j->text);
+        } else if (sbResGate(g_taskId, j->text, "say")) {
+            sbResReplayPending(j->conn);   // 1.8.80：先把欠着的那条补显
+            // 1.8.148：先抢「入站改写」通道 —— 原生 AddViews 还扣着就直接换内容放行，
+            // 走原生渲染 + 原生 TTS，这是唯一会念出来的路径（结账后提交只上屏，见 1.8.96 注）。
+            if (SBObsHeldAlive()) {
+                id t2 = SBStr(j->text);
+                if (t2 && SBObsRewriteHeld(t2, t2)) {
+                    SBLogSync("SAY rewrite ok gen=%d", j->gen);
+                    SBMsgC(j->conn, "release");
+                    free(j->text);
+                    free(j);
+                    return;
+                }
+                SBLogSync("SAY rewrite miss -> fresh");
             }
-            SBLogSync("SAY rewrite miss -> fresh");
+            // 扣件已不在：这一轮早就被 12 秒兜底放行了，另起一轮播报请求。
+            SBLogSync("SAY fresh panel len=%lu", (unsigned long)strlen(j->text));
+            SBSpeakFresh(j->conn, j->text);
+        } else {
+            SBFlushHeldReply();
         }
-        // 扣件已不在：这一轮早就被 12 秒兜底放行了，另起一轮播报请求。
-        SBLogSync("SAY fresh speak len=%lu", (unsigned long)strlen(j->text));
-        SBSpeakFresh(j->conn, j->text);
     } else {
         // 1.8.76：面板不在或重复 => 不提交到已结束的请求，结果已在仓里
         SBFlushHeldReply();
@@ -1131,13 +1141,22 @@ static void sbFreshRun(void *p) {
     // 8 秒兜底：Siri 一直没下发原生 AddViews（离线/服务异常）时清掉待播文本并放行窗口，
     // 免得面板一直挂着。
     int fgen = gen;
+    id keep = SBMsgC(conn, "retain");   // 兜底上屏要用，block 里保它活着
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
-        if (g_gen != fgen) return;
-        if (!SBSpeakFreshText()) return;   // 已被改写路径消费
+        if (g_gen != fgen) { if (keep) SBMsgC(keep, "release"); return; }
+        const char *ft2 = SBSpeakFreshText();
+        if (!ft2) { if (keep) SBMsgC(keep, "release"); return; }   // 已被改写路径消费
         SBLogSync("FRESH timeout fallback");
+        id t3 = SBStr(ft2);
         SBSpeakFreshClear();
         SBFlushHeldReply();
+        if (t3 && keep) {
+            id cmd = SBAceAddViews(t3);
+            if (cmd) { SBSubmitAce(cmd, keep); SBMsgC(cmd, "release"); }
+            SBLogSync("FRESH fallback screen cmd=%d", cmd ? 1 : 0);
+        }
+        if (keep) SBMsgC(keep, "release");
     });
     SBMsgC(conn, "release");
 }
@@ -1148,7 +1167,8 @@ void SBSpeakFresh(id conn, const char *text) {
     if (g_freshText) free(g_freshText);
     g_freshText = strdup(text);
     pthread_mutex_unlock(&g_freshMx);
-    int gen = ++g_gen;
+    // 1.8.148：不递增轮次 —— 播报仍属于这一轮，用户开口说下一句时 g_gen 自然变，fresh 就作废。
+    int gen = g_gen;
     SBAISetPending(YES);
     SBLogSync("FRESH start len=%lu gen=%d", (unsigned long)strlen(text), gen);
     SBFreshJob *j = calloc(1, sizeof(SBFreshJob));
