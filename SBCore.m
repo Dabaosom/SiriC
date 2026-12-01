@@ -2528,6 +2528,9 @@ static void SBBoot(void) {
                    dispatch_get_main_queue(), ^{
         char rb[512];
         rb[0] = 0;
+        // 1.8.166：Phase C —— 只握手不够了，改成常驻 executor：连上 sbd 注册 hello，
+        // 之后 daemon 触发任务时反向下发 exec，由 SBUiExec 执行并回传结果。断线自愈。
+        SBDServeStart();
         if (SBDPing(rb, (int)sizeof rb)) SBLogSync("SBD ping ok %s", rb);
         else SBLogSync("SBD ping fail");
     });
