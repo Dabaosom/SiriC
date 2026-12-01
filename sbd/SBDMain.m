@@ -29,7 +29,19 @@
 #define SBD_HOME        "/var/mobile/Library/SiriBridge"
 #define SBD_SOCK_PATH   SBD_HOME "/sbd.sock"
 #define SBD_LOG_PATH    SBD_HOME "/sbd.log"
-#define SBD_VER         "0.2.2"
+#define SBD_VER         "0.3.0"
+
+// 0.3.0（Phase C）：反向指令通道 —— SpringBoard 连上来发 hello 注册成 executor，
+// daemon 需要执行 UI 动作时写 {"op":"exec","id":N,"json":...} 过去，等它回 execres。
+// 只用一条连接、按 id 对齐，不搞双端口。
+static int g_sb = -1;                       // executor 连接 fd（-1=没接上）
+static int g_sbReqId = 0;                   // 已发出的请求号
+static int g_sbDoneId = 0;                  // 已回来的请求号
+static int g_sbRc = 0;
+static char g_sbOut[8192];
+static pthread_mutex_t g_sbMx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_sbCv = PTHREAD_COND_INITIALIZER;
+
 
 // 0.1.1：路径不再是常量。RootHide 下 daemon 的 /var/mobile 可能落不到 SpringBoard
 // 看到的那份目录上，所以启动时逐候选试探，谁可写就用谁；同时把每个失败原因打到
@@ -155,12 +167,122 @@ static void sbdWriteLine(int fd, id obj) {
     }
 }
 
+// ---- Phase C：反向指令（daemon → SpringBoard 执行 UI 动作）----
+//
+// 同步语义：一次只等一条，调用方在 jobs tick 线程里串行执行，不并发。
+// 返回：>=0 = SB 回了（rc 原样：0=已执行，-3=参数问题…）
+//       -1  = 超时（SB 卡住或动作太慢）
+//       -2  = 没有 executor（SpringBoard 没连上/正在重启）
+//       -3  = json 参数不是对象
+int SBDExecReady(void) {
+    int r;
+    pthread_mutex_lock(&g_sbMx);
+    r = (g_sb >= 0) ? 1 : 0;
+    pthread_mutex_unlock(&g_sbMx);
+    return r;
+}
+
+int SBDExec(const char *json, char *out, int outSz, int timeoutMs) {
+    if (!json || !out || outSz <= 1) return -3;
+    out[0] = 0;
+    if (timeoutMs <= 0) timeoutMs = 20000;
+
+    NSData *jd = [NSData dataWithBytes:json length:strlen(json)];
+    id sub = [NSJSONSerialization JSONObjectWithData:jd options:0 error:NULL];
+    if (![sub isKindOfClass:[NSDictionary class]]) {
+        snprintf(out, (size_t)outSz, "{\"ok\":0,\"err\":\"bad-json\"}");
+        return -3;
+    }
+
+    int rc = -2;
+    pthread_mutex_lock(&g_sbMx);
+    if (g_sb < 0) {
+        pthread_mutex_unlock(&g_sbMx);
+        snprintf(out, (size_t)outSz, "{\"ok\":0,\"err\":\"no-executor\"}");
+        return -2;
+    }
+
+    int rid = ++g_sbReqId;
+    sbdWriteLine(g_sb, @{ @"op": @"exec", @"id": @(rid), @"json": sub });
+
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec  += timeoutMs / 1000;
+    ts.tv_nsec += (long)(timeoutMs % 1000) * 1000000L;
+    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec += 1; ts.tv_nsec -= 1000000000L; }
+
+    while (g_sbDoneId < rid && g_sb >= 0) {
+        if (pthread_cond_timedwait(&g_sbCv, &g_sbMx, &ts) == ETIMEDOUT) break;
+    }
+
+    if (g_sbDoneId >= rid) {
+        snprintf(out, (size_t)outSz, "%s", g_sbOut);
+        rc = g_sbRc;
+    } else {
+        snprintf(out, (size_t)outSz, "{\"ok\":0,\"err\":\"%s\"}",
+                 (g_sb < 0) ? "executor-lost" : "timeout");
+        rc = (g_sb < 0) ? -2 : -1;
+    }
+    pthread_mutex_unlock(&g_sbMx);
+
+    sbdLog("SBD exec done id=%d rc=%d out=%.300s", rid, rc, out);
+    return rc;
+}
+
 static void sbdHandle(int fd, NSDictionary *req) {
     NSString *op = req[@"op"];
     if (![op isKindOfClass:[NSString class]] || op.length == 0) {
         sbdWriteLine(fd, @{ @"op": @"err", @"msg": @"no op" });
         return;
     }
+    // ---- Phase C：SpringBoard 注册成 executor ----
+    if ([op isEqualToString:@"hello"]) {
+        NSString *role = req[@"role"];
+        if (![role isKindOfClass:[NSString class]] || ![role isEqualToString:@"sb"]) {
+            sbdWriteLine(fd, @{ @"op": @"err", @"msg": @"bad role" });
+            return;
+        }
+        pthread_mutex_lock(&g_sbMx);
+        if (g_sb >= 0 && g_sb != fd) {
+            shutdown(g_sb, SHUT_RDWR);       // 旧连接作废，避免两个 executor 抢
+        }
+        g_sb = fd;
+        g_sbDoneId = g_sbReqId;              // 清掉可能挂着的等待
+        pthread_cond_broadcast(&g_sbCv);
+        pthread_mutex_unlock(&g_sbMx);
+        sbdLog("SBD executor up fd=%d ver=%s", fd,
+               [(req[@"ver"] ?: @"?") description].UTF8String);
+        sbdWriteLine(fd, @{ @"op": @"welcome",
+                            @"ver": @SBD_VER,
+                            @"pid": @(getpid()) });
+        return;
+    }
+    if ([op isEqualToString:@"execres"]) {
+        pthread_mutex_lock(&g_sbMx);
+        int rid = [req[@"id"] intValue];
+        id o = req[@"out"];
+        if ([o isKindOfClass:[NSString class]]) {
+            snprintf(g_sbOut, sizeof g_sbOut, "%s", ((NSString *)o).UTF8String);
+        } else if (o) {
+            NSData *d = [NSJSONSerialization dataWithJSONObject:o options:0 error:NULL];
+            if (d) {
+                NSString *s = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+                snprintf(g_sbOut, sizeof g_sbOut, "%s", s.UTF8String ?: "");
+            } else {
+                g_sbOut[0] = 0;
+            }
+        } else {
+            g_sbOut[0] = 0;
+        }
+        g_sbRc = [req[@"rc"] intValue];
+        if (rid > g_sbDoneId) g_sbDoneId = rid;
+        pthread_cond_broadcast(&g_sbCv);
+        pthread_mutex_unlock(&g_sbMx);
+        sbdLog("SBD execres id=%d rc=%d len=%lu", rid, g_sbRc,
+               (unsigned long)strlen(g_sbOut));
+        return;                              // 不回执，免得两边互相等
+    }
+
     if ([op isEqualToString:@"ping"]) {
         sbdWriteLine(fd, @{ @"op": @"pong",
                             @"ver": @SBD_VER,
@@ -239,6 +361,12 @@ static void *sbdClientThread(void *arg) {
     }
 
     close(fd);
+    pthread_mutex_lock(&g_sbMx);
+    if (g_sb == fd) {
+        g_sb = -1;                            // executor 掉了，等它重连
+        pthread_cond_broadcast(&g_sbCv);      // 叫醒正在等结果的
+    }
+    pthread_mutex_unlock(&g_sbMx);
     __sync_fetch_and_sub(&g_clients, 1);
     sbdLog("SBD client down clients=%d", g_clients);
     return NULL;
