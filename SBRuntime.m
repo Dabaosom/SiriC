@@ -93,6 +93,29 @@ int SBRunTool(const char *name, const char *argsJson, int taskId, char *out, int
         return 1;
     }
 
+    // Phase 5 第一个迁移模块：UI 树（只读，不改状态）
+    if (!strcmp(name, "get_ui_tree")) {
+        int limit = 12;
+        const char *lp = strstr(argsJson ? argsJson : "", "\"limit\"");
+        if (lp) {
+            const char *c = strchr(lp, ':');
+            if (c) { int v = atoi(c + 1); if (v > 0) limit = v; }
+        }
+        SBLogSync("RT get_ui_tree limit=%d", limit);
+        char res[1700];
+        int ok = SBAxisUITree(limit, res, (int)sizeof res);
+        if (!ok) {
+            // 拿不到树不是「工具不存在」，把具体原因如实交给 AI
+            char code[64], msg[96];
+            snprintf(code, sizeof code, "UI_TREE_UNAVAILABLE");
+            snprintf(msg, sizeof msg, "%s", res[0] ? res : "no foreground app");
+            rtOut(out, sz, taskId, "failed", NULL, code, msg);
+            return 0;
+        }
+        rtOut(out, sz, taskId, "success", res, NULL, NULL);
+        return 1;
+    }
+
     // 已注册但还没实现执行体的工具，必须如实报「未实现」，不能假装成功
     rtOut(out, sz, taskId, "failed", NULL, "TOOL_NOT_IMPLEMENTED", name);
     return 0;
