@@ -122,6 +122,9 @@ void SBTTSSpeak(const char *text);
 void SBTTSSpeakStop(void);
 // 1.8.157：音色试听（所有中文音色挨个念同一句）
 void SBTTSSample(void);
+
+// Phase A：独立进程 sbd 握手（返回 1 = 拿到 pong）
+int SBDPing(char *out, int sz);
 // 1.6.25：冷却窗 —— AI 答案已提交，但系统自己的回答可能晚几百毫秒才下发，
 // 这段时间仍要吞，否则原生那句会叠在 AI 答案上；冷却期吞完立刻回执（不按住）。
 void SBCoolStart(double secs);
