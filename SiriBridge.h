@@ -255,3 +255,4 @@ int  SBAdReady(void);
 
 int  SBAgentStart(const char *userText, id conn);
 int  SBAgentEnabled(void);
+void SBAgentCmdBoot(void);      // 文件触发的 Agent 自测通道（agent.cmd）
