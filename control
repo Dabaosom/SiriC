@@ -1,8 +1,8 @@
 Package: com.doubao.siribridge
 Name: SiriBridge
-Version: 1.8.155
+Version: 1.8.156
 Architecture: iphoneos-arm64e
-Description: Siri AI bridge - local TTS playback for AI replies (1.8.155)
+Description: Siri AI bridge - best-quality zh voice + natural rate (1.8.156)
 Maintainer: doubao
 Author: doubao
 Section: Tweaks
