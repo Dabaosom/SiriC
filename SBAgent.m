@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <pthread.h>
 #include <time.h>
+#include <unistd.h>
 
 #define SB_AG_MAX_STEPS 4
 #define SB_AG_MSG_CAP   24576
@@ -197,6 +198,40 @@ static void *agThread(void *p) {
     free(j->text);
     free(j);
     return NULL;
+}
+
+// 调试通道：SB_HOME_DIR/agent.cmd 里写一句话，插件自己跑一次 Agent。
+// 用途：不需要对着 Siri 说话也能验证「模型 → 工具 → 回灌 → 收尾」整条链路。
+static void *agCmdThread(void *p) {
+    (void)p;
+    const char *path = SB_HOME_DIR "/agent.cmd";
+    for (;;) {
+        if (access(path, F_OK) == 0) {
+            char buf[512];
+            buf[0] = 0;
+            FILE *f = fopen(path, "r");
+            if (f) {
+                size_t n = fread(buf, 1, sizeof buf - 1, f);
+                buf[n] = 0;
+                fclose(f);
+                char *e = buf + strlen(buf);
+                while (e > buf && (e[-1] == '\n' || e[-1] == '\r' || e[-1] == ' ')) *--e = 0;
+            }
+            unlink(path);
+            if (buf[0]) {
+                SBLogSync("AGCMD <%s>", buf);
+                SBAgentStart(buf, nil);
+            }
+        }
+        usleep(500000);
+    }
+    return NULL;
+}
+
+void SBAgentCmdBoot(void) {
+    pthread_t th;
+    if (pthread_create(&th, NULL, agCmdThread, NULL) == 0) pthread_detach(th);
+    SBLogSync("AGENT cmd channel up");
 }
 
 int SBAgentStart(const char *userText, id conn) {
