@@ -95,4 +95,9 @@ void SBRegBoot(void) {
     // 第七个能力：滑动手势。和 tap 同一条 IOHID 队列，只报已投递。
     SBRegAdd("swipe", "在屏幕上从一点滑到另一点，用于滚动列表。从下往上滑（y1大 y2小）内容向下滚动，方向别搞反",
         "{\"type\":\"object\",\"properties\":{\"x1\":{\"type\":\"number\",\"description\":\"起点横坐标（点）\"},\"y1\":{\"type\":\"number\",\"description\":\"起点纵坐标（点）\"},\"x2\":{\"type\":\"number\",\"description\":\"终点横坐标（点）\"},\"y2\":{\"type\":\"number\",\"description\":\"终点纵坐标（点）\"},\"ms\":{\"type\":\"integer\",\"description\":\"滑动时长毫秒，默认380，越大越慢越稳\"}},\"required\":[\"x1\",\"y1\",\"x2\",\"y2\"]}");
+    // 第八个能力：App 内搜索（深链）。
+    // 不输入任何字符、不碰 AX，直接跳到目标 App 的搜索结果页。
+    // 只覆盖表里这些 App；其余会返回 NO_DEEPLINK，改用剪贴板路线由 AI 自己决定。
+    SBRegAdd("search_in_app", "在某个 App 里搜索关键词，直接跳到它的搜索结果页，一个字都不用打。支持：淘宝、天猫、拼多多、美团、大众点评、饿了么、抖音、小红书、知乎、微博、哔哩哔哩、唯品会、高德；不在列表里的 App 会返回 NO_DEEPLINK",
+        "{\"type\":\"object\",\"properties\":{\"app\":{\"type\":\"string\",\"description\":\"App 名，例如 美团、淘宝。省略则用当前 App\"},\"text\":{\"type\":\"string\",\"description\":\"要搜索的关键词，例如 奶茶\"}},\"required\":[\"text\"]}");
 }
