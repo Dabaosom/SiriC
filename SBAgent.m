@@ -13,7 +13,7 @@
 
 #define SB_AG_MAX_STEPS 4
 #define SB_AG_MSG_CAP   24576
-#define SB_AG_BODY_CAP  32768
+#define SB_AG_BODY_CAP  40960
 #define SB_AG_RESP_CAP  65536
 #define SB_AG_CALL_MAX  4
 
@@ -122,7 +122,7 @@ static void *agThread(void *p) {
         agAppend(elems, (int)sizeof elems, tmp);
     }
 
-    char tools[4096];
+    char tools[8192];
     SBRegToolsJSON(tools, (int)sizeof tools);
 
     char finalText[1024];
