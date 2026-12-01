@@ -199,6 +199,23 @@ static void *agThread(void *p) {
     SBAgJob *j = (SBAgJob *)p;
     if (!j) return NULL;
     int taskId = SBAgTaskNew(j->text);
+
+    // 1.8.145：抢屏幕控制权。之前这里没有任何互斥——SBAgentStart 每次无条件起线程，
+    // 用户在任务执行中再说一句就会多出一个 Agent，两边同时 tap/swipe，日志各报 dispatched，
+    // 界面却按到达顺序变两次。现在拿不到令牌就明确回绝，不再偷偷并行。
+    if (!SBGateAcquire(SB_OWNER_AGENT, 12000)) {
+        const char *busy = "我手头还有个任务没做完，等它结束你再说一次。";
+        SBLogSync("AGENT gate busy task=%d", taskId);
+        SBAgTaskSet(taskId, SB_AG_CANCELLED, "gate busy");
+        agHistPush(j->text, busy);
+        if (j->conn) SBSayAsyncGen(busy, j->conn, SBGenNow());
+        else SBLogSync("AGENT no conn, drop reply");
+        if (j->conn) SBMsgC(j->conn, "release");
+        free(j->text);
+        free(j);
+        return NULL;
+    }
+
     SBAgTaskSet(taskId, SB_AG_THINKING, "");
 
     char elems[SB_AG_MSG_CAP];
@@ -362,6 +379,7 @@ static void *agThread(void *p) {
         else SBLogSync("AGENT no conn, drop reply");
     }
 
+    SBGateRelease(SB_OWNER_AGENT);   // 1.8.145：交还控制权，排在 conn release 之前
     if (j->conn) SBMsgC(j->conn, "release");
     free(j->text);
     free(j);
@@ -400,7 +418,14 @@ static void *agCmdThread(void *p) {
                     char tres[2048];
                     tres[0] = 0;
                     SBLogSync("AGTOOL <%s> args=<%s>", tname, targs);
-                    SBRunTool(tname, targs, 999, tres, (int)sizeof tres);
+                    // 1.8.145：调试通道也走令牌，否则它和 Agent 会同时点屏幕
+                    if (SBGateAcquire(SB_OWNER_AGENT, 5000)) {
+                        SBRunTool(tname, targs, 999, tres, (int)sizeof tres);
+                        SBGateRelease(SB_OWNER_AGENT);
+                    } else {
+                        snprintf(tres, sizeof tres,
+                                 "{\"status\":\"failed\",\"error\":{\"code\":\"GATE_BUSY\"}}");
+                    }
                     SBLogSync("AGTOOL result %s", tres);
                 } else {
                     SBLogSync("AGCMD <%s>", buf);
