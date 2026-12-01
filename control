@@ -1,8 +1,8 @@
 Package: com.doubao.siribridge
 Name: SiriBridge
-Version: 1.8.122
+Version: 1.8.123
 Architecture: iphoneos-arm64e
-Description: Siri AI bridge - guard SpringBoard-self front pid (1.8.122)
+Description: Siri AI bridge - find_element accepts app name (1.8.123)
 Maintainer: doubao
 Author: doubao
 Section: Tweaks
