@@ -1,8 +1,8 @@
 Package: com.doubao.siribridge
 Name: SiriBridge
-Version: 1.8.160
+Version: 1.8.161
 Architecture: iphoneos-arm64e
-Description: Siri AI bridge - premium zh voice, default speech rate (1.8.160)
+Description: Siri AI bridge - automation daemon handshake (1.8.161)
 Maintainer: doubao
 Author: doubao
 Section: Tweaks
