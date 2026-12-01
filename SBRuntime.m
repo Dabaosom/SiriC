@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <unistd.h>
+#include <sys/stat.h>
 
 // 极简 JSON 取值：只处理一层的 "key" : "value"
 static const char *rtJsonStr(const char *json, const char *key, char *buf, int sz) {
@@ -39,7 +40,7 @@ static const char *rtJsonStr(const char *json, const char *key, char *buf, int s
 }
 
 // 从 p 指向的引号开始读一个 JSON 字符串，返回其后位置
-static const char *rtReadStr(const char *p, char *out, int sz) {
+static __attribute__((unused)) const char *rtReadStr(const char *p, char *out, int sz) {
     if (out && sz > 0) out[0] = 0;
     if (!p || *p != '"') return p;
     p++;
@@ -62,7 +63,7 @@ static const char *rtReadStr(const char *p, char *out, int sz) {
     return p;
 }
 
-static void rtEsc(const char *in, char *out, int sz) {
+static __attribute__((unused)) void rtEsc(const char *in, char *out, int sz) {
     if (!out || sz <= 0) return;
     int u = 0;
     for (const char *p = in; p && *p && u < sz - 8; p++) {
@@ -131,106 +132,90 @@ int SBRunTool(const char *name, const char *argsJson, int taskId, char *out, int
         return 1;
     }
 
-    // Phase 5 第一个迁移模块：UI 树（只读）
-    // 关键约束：不在 Agent 线程直接碰 AX API。1.8.114~1.8.116 三次都是这么干，
-    // 每次都被 watchdog 杀进程（AX 私有 API 对调用线程有亲和性，走错线程是死锁不是等待）。
-    // 这里改回 1.8.25 已经验证过的通道：投 ax.cmd → ax 线程执行 → 读 ax_out.json。
-    if (!strcmp(name, "get_ui_tree")) {
-        int limit = 12;
-        const char *lp = strstr(argsJson ? argsJson : "", "\"limit\"");
-        if (lp) {
-            const char *c = strchr(lp, ':');
-            if (c) { int v = atoi(c + 1); if (v > 0) limit = v; }
-        }
-        if (limit > 24) limit = 24;
-        SBLogSync("RT get_ui_tree limit=%d via ax.cmd", limit);
+    // Phase 5 第一个迁移模块：截图（只读）
+    // 不碰 AX。走 SBScreen 已验证的渲染服务器链路：投 screen.cmd → sc 线程出图 → 读 shot.jpg。
+    // 坐标口径是点（pt），与 tap_screen 保持一致。
+    if (!strcmp(name, "screenshot")) {
+        int tw = 0, th = 0;
+        const char *wp = strstr(argsJson ? argsJson : "", "\"width\"");
+        if (wp) { const char *c = strchr(wp, ':'); if (c) { int v = atoi(c + 1); if (v > 0) tw = v; } }
+        const char *hp = strstr(argsJson ? argsJson : "", "\"height\"");
+        if (hp) { const char *c = strchr(hp, ':'); if (c) { int v = atoi(c + 1); if (v > 0) th = v; } }
+        SBLogSync("RT screenshot req=%dx%d", tw, th);
 
-        const char *cmdPath = SB_HOME_DIR "/ax.cmd";
-        const char *resPath = SB_HOME_DIR "/ax_out.json";
+        const char *jpgPath = SB_HOME_DIR "/shot.jpg";
+        const char *cmdPath = SB_HOME_DIR "/screen.cmd";
 
-        // 先删旧结果，用「文件重新出现」判定本轮完成，避免读到上一轮的数据
-        unlink(resPath);
+        // 先删旧图，用「文件重新出现」判定本轮完成，避免读到上一轮残留
+        unlink(jpgPath);
 
         FILE *cf = fopen(cmdPath, "w");
         if (!cf) {
-            SBLogSync("RT get_ui_tree: cannot write ax.cmd");
-            rtOut(out, sz, taskId, "failed", NULL, "AX_CMD_WRITE_FAILED", "cannot write ax.cmd");
+            SBLogSync("RT screenshot: cannot write screen.cmd");
+            rtOut(out, sz, taskId, "failed", NULL, "SHOT_CMD_WRITE_FAILED", "cannot write screen.cmd");
             return 0;
         }
-        fprintf(cf, "dump\n");
+        if (tw > 0 && th > 0) fprintf(cf, "shot %d %d\n", tw, th);
+        else fprintf(cf, "shot\n");
         fclose(cf);
 
-        // 3 秒上限：ax 线程 300ms 轮询一次，dump 本身几百毫秒
+        // 3 秒上限：sc 线程 300ms 轮询一次，出图实测 268ms
         int got = 0;
         for (int i = 0; i < 30; i++) {
             usleep(100000);
-            if (access(resPath, F_OK) == 0) { got = 1; break; }
+            if (access(jpgPath, F_OK) == 0) { got = 1; break; }
         }
         if (!got) {
-            unlink(cmdPath);   // 别留一条迟到的 dump 给下一轮
-            SBLogSync("RT get_ui_tree: ax_out.json not produced in 3s");
-            rtOut(out, sz, taskId, "failed", NULL, "UI_TREE_TIMEOUT", "ax dump produced nothing in 3s");
+            unlink(cmdPath);
+            SBLogSync("RT screenshot: shot.jpg not produced in 3s");
+            rtOut(out, sz, taskId, "failed", NULL, "SHOT_TIMEOUT", "screen capture produced nothing in 3s");
             return 0;
         }
 
-        // 读回 ax_out.json
-        char *js = NULL;
-        long jn = 0;
-        FILE *rf = fopen(resPath, "r");
-        if (rf) {
-            fseek(rf, 0, SEEK_END);
-            long len = ftell(rf);
-            fseek(rf, 0, SEEK_SET);
-            if (len > 0 && len < 262144) {
-                js = (char *)malloc((size_t)len + 1);
-                if (js) {
-                    jn = (long)fread(js, 1, (size_t)len, rf);
-                    js[jn] = 0;
-                }
-            }
-            fclose(rf);
-        }
-        if (!js) {
-            rtOut(out, sz, taskId, "failed", NULL, "UI_TREE_UNREADABLE", "ax_out.json unreadable");
+        struct stat st;
+        long bytes = (stat(jpgPath, &st) == 0) ? (long)st.st_size : -1L;
+        if (bytes <= 0) {
+            rtOut(out, sz, taskId, "failed", NULL, "SHOT_EMPTY", "shot.jpg empty");
             return 0;
         }
 
-        // 压成给模型看的最小结构：app + 每项的文字和坐标
-        char res[1700];
-        char bundle[128];
-        bundle[0] = 0;
-        rtJsonStr(js, "bundle", bundle, (int)sizeof bundle);
-
-        int used = snprintf(res, sizeof res, "{\"app\":\"%s\",\"items\":[", bundle);
-        if (used < 0) used = 0;
-        int cnt = 0, total = 0;
-        const char *p = strstr(js, "\"elements\":[");
-        if (p) {
-            p += 12;
-            for (;;) {
-                const char *lbp = strstr(p, "\"label\":\"");
-                if (!lbp) break;
-                char lbl[96];
-                const char *afterLbl = rtReadStr(lbp + 8, lbl, (int)sizeof lbl);
-                const char *cp = strstr(lbp, "\"center\":");
-                if (!cp) break;
-                float cx = 0, cy = 0;
-                if (sscanf(cp + 9, "[%f,%f", &cx, &cy) != 2) { p = afterLbl; continue; }
-                total++;
-                if (lbl[0] && cnt < limit && used < (int)sizeof res - 120) {
-                    char esc[200];
-                    rtEsc(lbl, esc, (int)sizeof esc);
-                    int w = snprintf(res + used, sizeof res - used,
-                        "%s{\"l\":\"%s\",\"x\":%.0f,\"y\":%.0f}", cnt ? "," : "", esc, cx, cy);
-                    if (w > 0) { used += w; cnt++; }
+        // 从 JPEG SOF 段读真实像素宽高，供坐标换算
+        int iw = 0, ih = 0;
+        FILE *jf = fopen(jpgPath, "rb");
+        if (jf) {
+            int m1 = fgetc(jf), m2 = fgetc(jf);
+            if (m1 == 0xFF && m2 == 0xD8) {
+                for (;;) {
+                    int c = fgetc(jf);
+                    if (c == EOF) break;
+                    if (c != 0xFF) continue;
+                    int mk = fgetc(jf);
+                    if (mk == EOF) break;
+                    if (mk == 0xD8 || mk == 0x01 || (mk >= 0xD0 && mk <= 0xD7)) continue;
+                    int hi = fgetc(jf), lo = fgetc(jf);
+                    if (hi == EOF || lo == EOF) break;
+                    int len = (hi << 8) | lo;
+                    if (len < 2) break;
+                    if (mk >= 0xC0 && mk <= 0xCF && mk != 0xC4 && mk != 0xC8 && mk != 0xCC) {
+                        fgetc(jf);
+                        int h1 = fgetc(jf), h2 = fgetc(jf), w1 = fgetc(jf), w2 = fgetc(jf);
+                        if (h1 != EOF && h2 != EOF && w1 != EOF && w2 != EOF) {
+                            ih = (h1 << 8) | h2;
+                            iw = (w1 << 8) | w2;
+                        }
+                        break;
+                    }
+                    fseek(jf, len - 2, SEEK_CUR);
                 }
-                p = cp + 9;
             }
+            fclose(jf);
         }
-        if (used < (int)sizeof res - 40) snprintf(res + used, sizeof res - used, "],\"seen\":%d}", total);
-        free(js);
 
-        SBLogSync("RT get_ui_tree app=%s seen=%d sent=%d", bundle, total, cnt);
+        char res[400];
+        snprintf(res, sizeof res,
+                 "{\"image_path\":\"%s\",\"width\":%d,\"height\":%d,\"bytes\":%ld}",
+                 jpgPath, iw, ih, bytes);
+        SBLogSync("RT screenshot ok %dx%d bytes=%ld", iw, ih, bytes);
         rtOut(out, sz, taskId, "success", res, NULL, NULL);
         return 1;
     }
