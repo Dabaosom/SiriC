@@ -85,10 +85,10 @@ void SBRegBoot(void) {
     SBRegAdd("ocr_screen", "截取屏幕并识别上面的文字，返回每段文字的内容、置信度和屏幕坐标（点）。当 find_element 在某个 App 里找不到元素时，用它看界面上到底有什么",
         "{\"type\":\"object\",\"properties\":{\"max\":{\"type\":\"integer\",\"description\":\"最多返回多少条文字，默认40\"},\"reuse\":{\"type\":\"boolean\",\"description\":\"true 表示复用刚刚截图的结果，不再重新截屏，可省约300毫秒\"}}}");
     // 第五个能力：文本输入。
-    // 走 AX 的 AXValue 对「当前焦点元素」写值，不遍历树、不查前台 pid。
-    // 输入框必须先有焦点，所以建议把 find_element / ocr_screen 拿到的输入框坐标一起传进来。
-    SBRegAdd("input_text", "往输入框里输入文字。建议先找到输入框的坐标并作为 x、y 传入，会先点一下让它获得焦点再写入。用于搜索框填词",
-        "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\",\"description\":\"要输入的文字，例如 奶茶\"},\"x\":{\"type\":\"number\",\"description\":\"输入框中心横坐标（点），省略则直接往当前已有焦点写\"},\"y\":{\"type\":\"number\",\"description\":\"输入框中心纵坐标（点）\"}},\"required\":[\"text\"]}");
+    // AX 写值在本环境不通（AXFocusedUIElement 返回 kAXErrorNoValue）。
+    // 改走剪贴板 + 长按编辑菜单 + 点「粘贴」，全程不碰 AX，只用 tap / longpress / OCR。
+    SBRegAdd("input_text", "往输入框里输入文字。把输入框坐标作为 x、y 传入：会先点一下聚焦，再长按唤出菜单，找到「粘贴」并点它。用于搜索框填词。耗时约3秒",
+        "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\",\"description\":\"要输入的文字，例如 奶茶\"},\"x\":{\"type\":\"number\",\"description\":\"输入框中心横坐标（点），强烈建议传\"},\"y\":{\"type\":\"number\",\"description\":\"输入框中心纵坐标（点），强烈建议传\"}},\"required\":[\"text\"]}");
     // 第六个能力：滑动手势。和 tap 同一条 IOHID 队列，只报已投递。
     SBRegAdd("swipe", "在屏幕上从一点滑到另一点，用于滚动列表。从下往上滑（y1大 y2小）内容向下滚动，方向别搞反",
         "{\"type\":\"object\",\"properties\":{\"x1\":{\"type\":\"number\",\"description\":\"起点横坐标（点）\"},\"y1\":{\"type\":\"number\",\"description\":\"起点纵坐标（点）\"},\"x2\":{\"type\":\"number\",\"description\":\"终点横坐标（点）\"},\"y2\":{\"type\":\"number\",\"description\":\"终点纵坐标（点）\"},\"ms\":{\"type\":\"integer\",\"description\":\"滑动时长毫秒，默认380，越大越慢越稳\"}},\"required\":[\"x1\",\"y1\",\"x2\",\"y2\"]}");
