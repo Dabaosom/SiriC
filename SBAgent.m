@@ -11,7 +11,9 @@
 #include <time.h>
 #include <unistd.h>
 
-#define SB_AG_MAX_STEPS 30
+// 1.8.146：30 -> 50。实测「点一杯奶茶」在美团首页找入口就烧掉 20 步，
+// 下单流程本身还要 12 步以上，30 步必然走到一半断掉。50 步按每步 2 秒算约 100 秒。
+#define SB_AG_MAX_STEPS 50
 #define SB_AG_MSG_CAP   81920
 #define SB_AG_BODY_CAP  98304
 #define SB_AG_RESP_CAP  65536
@@ -183,7 +185,8 @@ static const char *kAgSys =
     "禁止在一次回复里同时发起多个工具调用。"
     "任务完成就用一句简短中文口语回复（不超过30字）；还需要动作就继续调用工具。"
     "涉及支付、发送消息、删除等不可逆操作前必须先向用户确认。"
-    "要在某个 App 里搜东西，先用 search_in_app，它直接跳到搜索结果页、一个字都不用打；"
+    "要买某个东西、找某个商品或店铺，第一件事就是 search_in_app 搜关键词，它直接跳到搜索结果页，一个字都不用打；"
+    "不要为了找入口去首页点分类标签、来回翻页或者点「团购」「外卖」这类 banner，那会白花十几步。"
     "只有它返回 NO_DEEPLINK（那个 App 没有深链）才改成手动输入。"
     "手动输入的顺序：截图看输入框在哪 → tap 它聚焦 → 再截一张（聚焦后输入框位置会变）→ "
     "set_clipboard 把文字放进剪贴板 → 在最新位置上 long_press 唤出菜单 → 截图后 ocr_screen 找到「粘贴」→ tap 它。"
@@ -203,7 +206,7 @@ static void *agThread(void *p) {
     // 1.8.145：抢屏幕控制权。之前这里没有任何互斥——SBAgentStart 每次无条件起线程，
     // 用户在任务执行中再说一句就会多出一个 Agent，两边同时 tap/swipe，日志各报 dispatched，
     // 界面却按到达顺序变两次。现在拿不到令牌就明确回绝，不再偷偷并行。
-    if (!SBGateAcquire(SB_OWNER_AGENT, 12000)) {
+    if (!SBGateAcquire(SB_OWNER_AGENT, taskId, 12000)) {
         const char *busy = "我手头还有个任务没做完，等它结束你再说一次。";
         SBLogSync("AGENT gate busy task=%d", taskId);
         SBAgTaskSet(taskId, SB_AG_CANCELLED, "gate busy");
@@ -379,7 +382,7 @@ static void *agThread(void *p) {
         else SBLogSync("AGENT no conn, drop reply");
     }
 
-    SBGateRelease(SB_OWNER_AGENT);   // 1.8.145：交还控制权，排在 conn release 之前
+    SBGateRelease(SB_OWNER_AGENT, taskId);   // 1.8.145：交还控制权，排在 conn release 之前
     if (j->conn) SBMsgC(j->conn, "release");
     free(j->text);
     free(j);
@@ -419,9 +422,9 @@ static void *agCmdThread(void *p) {
                     tres[0] = 0;
                     SBLogSync("AGTOOL <%s> args=<%s>", tname, targs);
                     // 1.8.145：调试通道也走令牌，否则它和 Agent 会同时点屏幕
-                    if (SBGateAcquire(SB_OWNER_AGENT, 5000)) {
+                    if (SBGateAcquire(SB_OWNER_AGENT, 999, 5000)) {
                         SBRunTool(tname, targs, 999, tres, (int)sizeof tres);
-                        SBGateRelease(SB_OWNER_AGENT);
+                        SBGateRelease(SB_OWNER_AGENT, 999);
                     } else {
                         snprintf(tres, sizeof tres,
                                  "{\"status\":\"failed\",\"error\":{\"code\":\"GATE_BUSY\"}}");
