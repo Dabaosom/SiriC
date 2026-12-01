@@ -27,7 +27,7 @@
 #define SBD_HOME        "/var/mobile/Library/SiriBridge"
 #define SBD_SOCK_PATH   SBD_HOME "/sbd.sock"
 #define SBD_LOG_PATH    SBD_HOME "/sbd.log"
-#define SBD_VER         "0.1.4"
+#define SBD_VER         "0.1.5"
 
 // 0.1.1：路径不再是常量。RootHide 下 daemon 的 /var/mobile 可能落不到 SpringBoard
 // 看到的那份目录上，所以启动时逐候选试探，谁可写就用谁；同时把每个失败原因打到
@@ -54,18 +54,29 @@ static void sbdLog(const char *fmt, ...) {
     vsnprintf(buf, sizeof buf, fmt, ap);
     va_end(ap);
 
+    // 0.1.5：0.1.4 加 entitlements 后，进程恰好在第一次写日志时被内核挂起
+    // （procinfo 显示 status = stopped，SIGCONT 无效），且连 LOGFAIL 都没打出。
+    // 说明卡在 sbdLog 内部，而不是 fopen 失败。这里逐段打裸标记，定位到底哪一步。
+    #define SBD_MARK(s) do { write(2, "SBD " s "\n", sizeof("SBD " s "\n") - 1); } while (0)
+    SBD_MARK("t0");
+
     struct timeval tv;
     gettimeofday(&tv, NULL);
+    SBD_MARK("t1");
     struct tm tm;
     localtime_r(&tv.tv_sec, &tm);
+    SBD_MARK("t2");
     char ts[32];
     strftime(ts, sizeof ts, "%m-%d %H:%M:%S", &tm);
+    SBD_MARK("t3");
 
     pthread_mutex_lock(&g_logMx);
     FILE *f = fopen(g_log, "a");
+    SBD_MARK(f ? "t4 fopen-ok" : "t4 fopen-fail");
     if (f) {
         fprintf(f, "%s.%03d %s\n", ts, (int)(tv.tv_usec / 1000), buf);
         fclose(f);
+        SBD_MARK("t5 wrote");
     } else {
         fprintf(stderr, "SBD LOGFAIL %s errno=%d | %s\n", g_log, errno, buf);
     }
