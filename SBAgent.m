@@ -11,8 +11,8 @@
 #include <time.h>
 #include <unistd.h>
 
-#define SB_AG_MAX_STEPS 4
-#define SB_AG_MSG_CAP   24576
+#define SB_AG_MAX_STEPS 10
+#define SB_AG_MSG_CAP   32768
 #define SB_AG_BODY_CAP  40960
 #define SB_AG_RESP_CAP  65536
 #define SB_AG_CALL_MAX  4
