@@ -188,8 +188,12 @@ static void *agThread(void *p) {
     }
 
     SBLogSync("AGENT final <%s>", finalText);
-    if (finalText[0]) SBSayAsyncGen(finalText, j->conn, SBGenNow());
+    if (finalText[0]) {
+        if (j->conn) SBSayAsyncGen(finalText, j->conn, SBGenNow());
+        else SBLogSync("AGENT no conn, drop reply");
+    }
 
+    if (j->conn) SBMsgC(j->conn, "release");
     free(j->text);
     free(j);
     return NULL;
@@ -199,15 +203,22 @@ int SBAgentStart(const char *userText, id conn) {
     if (!userText || !*userText) return 0;
     if (!SBRegCount()) SBRegBoot();
     if (!SBAdReady()) { SBLogSync("AGENT no key in sb.conf"); return 0; }
+    // 带「嘿Siri」唤醒词会让模型多绕一步，先剥掉
+    const char *body = SBStripWake(userText);
+    if (!body || !*body) body = userText;
     SBAgJob *j = calloc(1, sizeof(SBAgJob));
     if (!j) return 0;
-    j->text = strdup(userText);
-    j->conn = conn;
+    j->text = strdup(body);
+    // 关键：后台线程要活 2~3 秒，conn 必须自己持有一份，否则 Siri 会话一结束就是悬垂指针
+    j->conn = conn ? SBMsgC(conn, "retain") : nil;
     if (!j->text) { free(j); return 0; }
     pthread_t th;
-    if (pthread_create(&th, NULL, agThread, j) != 0) { free(j->text); free(j); return 0; }
+    if (pthread_create(&th, NULL, agThread, j) != 0) {
+        if (j->conn) SBMsgC(j->conn, "release");
+        free(j->text); free(j); return 0;
+    }
     pthread_detach(th);
-    SBLogSync("AGENT start <%s>", userText);
+    SBLogSync("AGENT start <%s>", body);
     return 1;
 }
 
