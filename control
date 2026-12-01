@@ -1,8 +1,8 @@
 Package: com.doubao.siribridge
 Name: SiriBridge
-Version: 1.8.143
+Version: 1.8.144
 Architecture: iphoneos-arm64e
-Description: Siri AI bridge - open_app one retry (1.8.143)
+Description: Siri AI bridge - token quota gate (1.8.144)
 Maintainer: doubao
 Author: doubao
 Section: Tweaks
