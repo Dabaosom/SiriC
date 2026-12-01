@@ -11,8 +11,8 @@
 
 typedef struct {
     char name[40];
-    char desc[224];
-    char schema[896];
+    char desc[512];
+    char schema[1024];
 } SBToolEnt;
 
 static SBToolEnt g_tools[SB_TOOL_MAX];
@@ -23,6 +23,10 @@ int SBRegAdd(const char *name, const char *desc, const char *schemaJson) {
     for (int i = 0; i < g_toolN; i++) if (!strcmp(g_tools[i].name, name)) return 0;
     if (g_toolN >= SB_TOOL_MAX) { SBLogSync("TOOL full, drop %s", name); return 0; }
     SBToolEnt *e = &g_tools[g_toolN++];
+    // 2026-12-01：截断要留声。前一轮 9 个工具的 desc 全都超了 224 字节被静默砍掉，
+    // 模型看到的是半句话，前端日志里却什么都看不出来。
+    if (desc && strlen(desc) >= sizeof e->desc) SBLogSync("TOOL desc truncated %s", name);
+    if (schemaJson && strlen(schemaJson) >= sizeof e->schema) SBLogSync("TOOL schema truncated %s", name);
     snprintf(e->name, sizeof e->name, "%s", name);
     snprintf(e->desc, sizeof e->desc, "%s", desc ? desc : "");
     snprintf(e->schema, sizeof e->schema, "%s",
@@ -50,7 +54,8 @@ int SBRegToolsJSON(char *out, int sz) {
     if (!out || sz <= 8) return 0;
     int used = 0;
     used += snprintf(out + used, (size_t)(sz - used), "[");
-    for (int i = 0; i < g_toolN && used < sz - 8; i++) {
+    for (int i = 0; i < g_toolN; i++) {
+        if (used >= sz - 8) { SBLogSync("TOOLS json overflow at %d/%d", i, g_toolN); break; }
         used += snprintf(out + used, (size_t)(sz - used),
             "%s{\"type\":\"function\",\"function\":{\"name\":\"%s\",\"description\":\"%s\",\"parameters\":%s}}",
             i ? "," : "", g_tools[i].name, g_tools[i].desc, g_tools[i].schema);
