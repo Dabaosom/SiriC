@@ -84,12 +84,15 @@ void SBRegBoot(void) {
     // 纯本地，零网络，返回的 x/y 与 find_element 同一套点坐标口径。
     SBRegAdd("ocr_screen", "截取屏幕并识别上面的文字，返回每段文字的内容、置信度和屏幕坐标（点）。当 find_element 在某个 App 里找不到元素时，用它看界面上到底有什么",
         "{\"type\":\"object\",\"properties\":{\"max\":{\"type\":\"integer\",\"description\":\"最多返回多少条文字，默认40\"},\"reuse\":{\"type\":\"boolean\",\"description\":\"true 表示复用刚刚截图的结果，不再重新截屏，可省约300毫秒\"}}}");
-    // 第五个能力：文本输入。
-    // AX 写值在本环境不通（AXFocusedUIElement 返回 kAXErrorNoValue）。
-    // 改走剪贴板 + 长按编辑菜单 + 点「粘贴」，全程不碰 AX，只用 tap / longpress / OCR。
-    SBRegAdd("input_text", "往输入框里输入文字。把输入框坐标作为 x、y 传入：会先点一下聚焦，再长按唤出菜单，找到「粘贴」并点它。用于搜索框填词。耗时约3秒",
-        "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\",\"description\":\"要输入的文字，例如 奶茶\"},\"x\":{\"type\":\"number\",\"description\":\"输入框中心横坐标（点），强烈建议传\"},\"y\":{\"type\":\"number\",\"description\":\"输入框中心纵坐标（点），强烈建议传\"}},\"required\":[\"text\"]}");
-    // 第六个能力：滑动手势。和 tap 同一条 IOHID 队列，只报已投递。
+    // 第五个能力：写剪贴板。
+    // 只提供原子能力，不替 AI 决定怎么粘贴。1.8.130 把整套粘帖塞进一个工具失败过，
+    // 原因是输入框聚焦后位置会变，工具内部猜位置必错，而 AI 看不到中间过程无法纠正。
+    SBRegAdd("set_clipboard", "把一段文字放进系统剪贴板，不改变屏幕。之后可以用长按唤出编辑菜单再点「粘贴」把它放进去",
+        "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\",\"description\":\"要放进剪贴板的文字，例如 奶茶\"}},\"required\":[\"text\"]}");
+    // 第六个能力：长按。和 tap 同一条 IOHID 队列，只报已投递。
+    SBRegAdd("long_press", "在屏幕某点按住不放，用来唤出编辑菜单、长按菜单或拖动。坐标单位是点",
+        "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"description\":\"横坐标（点）\"},\"y\":{\"type\":\"number\",\"description\":\"纵坐标（点）\"},\"ms\":{\"type\":\"integer\",\"description\":\"按住时长毫秒，默认800，太短会变成单击\"}},\"required\":[\"x\",\"y\"]}");
+    // 第七个能力：滑动手势。和 tap 同一条 IOHID 队列，只报已投递。
     SBRegAdd("swipe", "在屏幕上从一点滑到另一点，用于滚动列表。从下往上滑（y1大 y2小）内容向下滚动，方向别搞反",
         "{\"type\":\"object\",\"properties\":{\"x1\":{\"type\":\"number\",\"description\":\"起点横坐标（点）\"},\"y1\":{\"type\":\"number\",\"description\":\"起点纵坐标（点）\"},\"x2\":{\"type\":\"number\",\"description\":\"终点横坐标（点）\"},\"y2\":{\"type\":\"number\",\"description\":\"终点纵坐标（点）\"},\"ms\":{\"type\":\"integer\",\"description\":\"滑动时长毫秒，默认380，越大越慢越稳\"}},\"required\":[\"x1\",\"y1\",\"x2\",\"y2\"]}");
 }
