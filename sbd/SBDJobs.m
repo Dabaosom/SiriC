@@ -196,6 +196,22 @@ static int runAction(NSDictionary *job) {
     NSString *type = act[@"type"];
     if ([type isEqualToString:@"open_app"])  return actOpenApp(act[@"bundle"]);
     if ([type isEqualToString:@"url"])       return actOpenURL(act[@"url"]);
+    // Phase C：把剩下的字段原样交给 SpringBoard 的 SBUiExec
+    //   {"type":"ui","do":"打开设置，点蓝牙"}              一句话意图
+    //   {"type":"ui","verb":"tap","text":"设置"}           具体动作
+    //   {"type":"ui","verb":"flow","steps":["open 设置","act 设置 无线局域网"]}
+    if ([type isEqualToString:@"ui"] || [type isEqualToString:@"act"]) {
+        NSMutableDictionary *h = [act mutableCopy];
+        [h removeObjectForKey:@"type"];
+        NSData *jd = [NSJSONSerialization dataWithJSONObject:h options:0 error:NULL];
+        if (!jd) { SBDJobsLog("ACT ui bad params"); return 0; }
+        NSString *js = [[NSString alloc] initWithData:jd encoding:NSUTF8StringEncoding];
+        char out[8192];
+        out[0] = 0;
+        int rc = SBDExec(js.UTF8String, out, (int)sizeof out, 45000);
+        SBDJobsLog("ACT ui rc=%d out=%.600s", rc, out);
+        return (rc >= 0) ? 1 : 0;
+    }
     SBDJobsLog("ACT unknown type %s", (type ?: @"-").UTF8String);
     return 0;
 }
