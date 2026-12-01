@@ -241,6 +241,14 @@ int  SBAgTaskGet(int id);
 int  SBAgBusy(void);
 const char *SBAgStateName(int st);
 
+// 1.8.144：token 额度闸。按模型分别记账，模型名一变计数自动归零，
+// 因此换模型换额度这件事不用改代码。口径用服务端返回的 usage.total_tokens。
+#define SB_QUOTA_LIMIT 500000LL
+#define SB_QUOTA_PATH  SB_HOME_DIR "/quota.txt"
+long long SBQuotaUsed(void);                  // 当前模型已用 token
+long long SBQuotaAdd(const char *respJson);   // 从响应里取 total_tokens 累加，返回累加后总值
+int  SBQuotaBlocked(void);                    // 1 = 已到上限，禁止再发请求
+
 int  SBRegAdd(const char *name, const char *desc, const char *schemaJson);
 int  SBRegCount(void);
 int  SBRegExists(const char *name);
