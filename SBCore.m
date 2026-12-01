@@ -2358,6 +2358,20 @@ static void SBBoot(void) {
     SBAxisBoot();
 #endif
     // 1.6.98：App 控制模块整体摘除（跨进程通道 / 调试通道 / 触摸探针都不再启动）
+    // 1.8.134：通知类可用性探测。只调 objc_getClass 查类在不在，不调用任何方法、
+    // 不遍历、不起线程 —— 跑在启动线程上，最坏也就是几次字符串查表，不会拖慢启动。
+    {
+        static const char *nk[] = {
+            "NCNotificationDispatcher", "NCNotificationRequest", "NCNotificationStore",
+            "NCNotificationSectionSettings", "SBNotificationCenterController",
+            "NCBulletinDispatcher", "BulletinBoard", "BLTPBBulletin",
+            "UNUserNotificationCenter", "NCNotificationAction", NULL
+        };
+        for (int i = 0; nk[i]; i++) {
+            Class c = objc_getClass(nk[i]);
+            SBLogSync("NP %s=%s", nk[i], c ? "yes" : "no");
+        }
+    }
     SBLog("BOOT done");
     // 1.8.66：1.8.64/1.8.65 的"Siri 类枚举"实测会把 SpringBoard 打死（launchctl 显示 -9），
     // 全表扫类的路径整体移除。1.8.67 改成按名字精确探针，且只有 dumpcls 文件在时才跑。
