@@ -5,6 +5,7 @@
 #import "SBDJobs.h"
 #include <time.h>
 #include <unistd.h>
+#include <sys/stat.h>
 #include <pthread.h>
 #include <stdio.h>
 #include <string.h>
@@ -45,6 +46,7 @@ static void writeJson(id obj, NSString *path) {
                                                   error:nil];
     if (!d) return;
     [d writeToFile:path atomically:YES];
+    chmod(path.UTF8String, 0644);      // 让 mobile / 界面侧都读得到
 }
 
 static void appendRun(NSString *jid, NSString *why, time_t at) {
@@ -189,27 +191,52 @@ static int actOpenURL(NSString *url) {
     return 0;
 }
 
-// 返回 1 成功 / 0 失败 / -1 没配 action（交给 Phase C 的 Agent 跑 prompt）
+// 返回 2 = executor 暂时不在（可等一会重试）/ 1 成功 / 0 失败 / -1 没配 action
 static int runAction(NSDictionary *job) {
     NSDictionary *act = [job[@"action"] isKindOfClass:[NSDictionary class]] ? job[@"action"] : nil;
     if (!act) return -1;
     NSString *type = act[@"type"];
     if ([type isEqualToString:@"open_app"])  return actOpenApp(act[@"bundle"]);
     if ([type isEqualToString:@"url"])       return actOpenURL(act[@"url"]);
+    if (![SBDExecReady()]) {
+        // SpringBoard 还没连上（刚重启/刚装包）：先别算失败，让上层延后重试
+        SBDJobsLog("ACT wait: no executor");
+        return 2;
+    }
     // Phase C：把剩下的字段原样交给 SpringBoard 的 SBUiExec
     //   {"type":"ui","do":"打开设置，点蓝牙"}              一句话意图
     //   {"type":"ui","verb":"tap","text":"设置"}           具体动作
     //   {"type":"ui","verb":"flow","steps":["open 设置","act 设置 无线局域网"]}
+    //   {"type":"prompt","text":"帮我看看今天天气"}         交给 Agent 自己理解（走 do）
+    if ([type isEqualToString:@"prompt"] || [type isEqualToString:@"ai"]) {
+        NSString *text = act[@"text"] ?: job[@"prompt"];
+        if (![text isKindOfClass:[NSString class]] || text.length == 0) {
+            SBDJobsLog("ACT prompt empty");
+            return 0;
+        }
+        NSMutableDictionary *h = [NSMutableDictionary dictionary];
+        h[@"do"] = text;
+        if ([act[@"app"] isKindOfClass:[NSString class]]) h[@"app"] = act[@"app"];
+        NSData *jd = [NSJSONSerialization dataWithJSONObject:h options:0 error:NULL];
+        NSString *js = [[NSString alloc] initWithData:jd encoding:NSUTF8StringEncoding];
+        static char pout[8192];
+        pout[0] = 0;
+        int rc = SBDExec(js.UTF8String, pout, (int)sizeof pout, 90000);
+        SBDJobsLog("ACT prompt rc=%d out=%.600s", rc, pout);
+        if (rc == -2) return 2;
+        return (rc >= 0) ? 1 : 0;
+    }
     if ([type isEqualToString:@"ui"] || [type isEqualToString:@"act"]) {
         NSMutableDictionary *h = [act mutableCopy];
         [h removeObjectForKey:@"type"];
         NSData *jd = [NSJSONSerialization dataWithJSONObject:h options:0 error:NULL];
         if (!jd) { SBDJobsLog("ACT ui bad params"); return 0; }
         NSString *js = [[NSString alloc] initWithData:jd encoding:NSUTF8StringEncoding];
-        char out[8192];
+        static char out[8192];
         out[0] = 0;
-        int rc = SBDExec(js.UTF8String, out, (int)sizeof out, 45000);
+        int rc = SBDExec(js.UTF8String, out, (int)sizeof out, 60000);
         SBDJobsLog("ACT ui rc=%d out=%.600s", rc, out);
+        if (rc == -2) return 2;
         return (rc >= 0) ? 1 : 0;
     }
     SBDJobsLog("ACT unknown type %s", (type ?: @"-").UTF8String);
@@ -233,10 +260,26 @@ static void fireJob(NSMutableDictionary *job, NSString *why) {
 
     // 有 action 就直接做；没配 action 的留给 Phase C 的 Agent 执行 prompt
     int act = runAction(job);
+    if (act == 2 && [st[@"retry"] intValue] < 6) {
+        // executor 还没连上：本次不算真跑，15 秒后再来，最多 6 次（约 90 秒）
+        int rt = [st[@"retry"] intValue] + 1;
+        st[@"retry"] = @(rt);
+        st[@"runs"] = @(runs - 1);
+        st[@"lastAt"] = @((long long)now);
+        st[@"nextAt"] = @((long long)now + 15);
+        st[@"lastStatus"] = @"wait-executor";
+        st[@"lastAct"] = @2;
+        saveState();
+        SBDJobsLog("JOB retry id=%s rt=%d next=+15s", jid.UTF8String, rt);
+        return;
+    }
+    st[@"retry"] = @0;
     if (act == 1) {
         st[@"lastStatus"] = @"ok";
     } else if (act == 0) {
         st[@"lastStatus"] = @"act-fail";
+    } else if (act == 2) {
+        st[@"lastStatus"] = @"no-executor";
     } else {
         st[@"lastStatus"] = @"fired";
     }
@@ -413,4 +456,106 @@ int SBDJobsFire(NSString *jobId, NSString *why) {
     }
     [gLock unlock];
     return ok;
+}
+
+// ---------- 任务增删改：给任务中心界面 / 语音创建用 ----------
+//
+// 为什么由 daemon 写 jobs.json 而不是让界面直接改文件：
+//   tick 线程每 0.5 秒读一遍内存里的 gDefs，外部改文件会有一瞬间读到半截的风险，
+//   而且改完还得清运行态（nextAt / runs）。这里一把锁里改完、原子落盘、同步清态。
+
+static void saveJobsFileLocked(void) {
+    writeJson(@{ @"ver": @1, @"jobs": gDefs ?: @[] }, jobsPath());
+}
+
+int SBDJobsPut(NSDictionary *job) {
+    if (![job isKindOfClass:[NSDictionary class]]) return 0;
+    NSString *jid = job[@"id"];
+    if (![jid isKindOfClass:[NSString class]] || jid.length == 0) return 0;
+
+    jobsInit();
+    int ret = 1;
+    [gLock lock];
+    NSMutableDictionary *norm = [job mutableCopy];
+    if (norm[@"enabled"] == nil) norm[@"enabled"] = @1;
+
+    int idx = -1;
+    for (int i = 0; i < (int)gDefs.count; i++) {
+        NSDictionary *d = gDefs[i];
+        if ([d isKindOfClass:[NSDictionary class]] && [d[@"id"] isEqual:jid]) { idx = i; break; }
+    }
+    if (idx >= 0) { gDefs[idx] = norm; ret = 2; }
+    else [gDefs addObject:norm];
+
+    // 触发条件可能变了：运行态清零，让 tick 重新 arm
+    NSMutableDictionary *st = stateFor(jid);
+    [st removeObjectForKey:@"nextAt"];
+    st[@"runs"] = @0;
+    st[@"retry"] = @0;
+    st[@"lastStatus"] = @"idle";
+    saveState();
+    saveJobsFileLocked();
+    [gLock unlock];
+
+    SBDJobsLog("JOB put id=%s ret=%d n=%d", jid.UTF8String, ret, (int)gDefs.count);
+    return ret;
+}
+
+int SBDJobsDel(NSString *jid) {
+    jobsInit();
+    if (![jid isKindOfClass:[NSString class]] || jid.length == 0) return 0;
+    int ret = 0;
+    [gLock lock];
+    for (int i = 0; i < (int)gDefs.count; i++) {
+        NSDictionary *d = gDefs[i];
+        if ([d isKindOfClass:[NSDictionary class]] && [d[@"id"] isEqual:jid]) {
+            [gDefs removeObjectAtIndex:i];
+            ret = 1;
+            break;
+        }
+    }
+    if (ret) {
+        [gState removeObjectForKey:jid];
+        saveState();
+        saveJobsFileLocked();
+    }
+    [gLock unlock];
+    if (ret) SBDJobsLog("JOB del id=%s", jid.UTF8String);
+    return ret;
+}
+
+int SBDJobsSetEnabled(NSString *jid, int on) {
+    jobsInit();
+    if (![jid isKindOfClass:[NSString class]] || jid.length == 0) return 0;
+    int ret = 0;
+    [gLock lock];
+    for (NSMutableDictionary *j in gDefs) {
+        if ([j isKindOfClass:[NSDictionary class]] && [j[@"id"] isEqual:jid]) {
+            j[@"enabled"] = on ? @1 : @0;
+            NSMutableDictionary *st = stateFor(jid);
+            if (on) {
+                [st removeObjectForKey:@"nextAt"];   // 重新 arm，不补跑停用期间的
+                st[@"retry"] = @0;
+            } else {
+                [st removeObjectForKey:@"nextAt"];
+            }
+            st[@"lastStatus"] = on ? @"armed" : @"disabled";
+            saveState();
+            saveJobsFileLocked();
+            ret = 1;
+            break;
+        }
+    }
+    [gLock unlock];
+    if (ret) SBDJobsLog("JOB %s id=%s", on ? "enable" : "disable", jid.UTF8String);
+    return ret;
+}
+
+// jobs.json 原文（界面显示用，超长截断）
+NSString *SBDJobsRaw(int maxLen) {
+    jobsInit();
+    NSString *s = [NSString stringWithContentsOfFile:jobsPath() encoding:NSUTF8StringEncoding error:NULL];
+    if (!s) return @"";
+    if (maxLen > 0 && (int)s.length > maxLen) return [s substringToIndex:(NSUInteger)maxLen];
+    return s;
 }
