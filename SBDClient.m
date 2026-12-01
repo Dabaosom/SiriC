@@ -1,14 +1,15 @@
 //
-//  SBDClient.m —— SpringBoard 侧与独立进程 sbd 的通信（Phase A：只做握手）
+//  SBDClient.m —— SpringBoard 侧与独立进程 sbd 的通信
 //
-//  为什么用 unix socket 而不是通知/文件：
-//    通知只能单向且没有返回值；文件轮询延迟高、还会和写命令的那套混在一起。
-//    socket 支持一问一答，后面工具 RPC（SpringBoard 执行 UI 动作）也走同一条通道。
+//  Phase A：一次性握手（SBDPing）。
+//  Phase C：常驻 executor。SpringBoard 连上 sbd 后发 hello 注册，然后一直挂着读指令；
+//           daemon 触发任务时下发 {"op":"exec","id":N,"json":{...}}，这里把它交给
+//           SBUiExec 执行（点击/输入/开 App/看屏幕都在这个入口里），执行完把结果回过去。
+//           指令本身由 daemon 决定，SpringBoard 不解释任务语义。
+//           连接断了就 3 秒后重连，不依赖 launchd 之外的东西。
 //
-//  1.8.165：删掉 SpringBoard 侧派生 sbd 的那套。实测沙箱不允许 SpringBoard exec 这些
-//  路径（sbd.bin rc=1 EPERM，/usr/libexec 与 /var/jb 均 ENOENT）；而 sbd 加上
-//  no-sandbox / no-container 之后由 launchd 托管，已经稳定 running、never exited。
-//  所以这里只留客户端：存活由 launchd 的 KeepAlive 兜，插件只负责握手与后续 RPC。
+//  为什么不做成 daemon 起端口、SB 连进来反问：
+//    只有一条连接、一问一答，daemon 侧用 id 对齐即可，不需要两套监听。
 //
 
 #import "SiriBridge.h"
@@ -18,8 +19,13 @@
 #include <unistd.h>
 #include <string.h>
 #include <errno.h>
+#include <pthread.h>
+#include <stdio.h>
 
 #define SBD_SOCK_PATH "/var/mobile/Library/SiriBridge/sbd.sock"
+
+static volatile int g_serveRun = 0;
+static int g_serveFd = -1;
 
 static int sbdConnect(int timeoutMs) {
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -71,4 +77,172 @@ int SBDPing(char *out, int sz) {
     int ok = sbdCall(fd, "{\"op\":\"ping\"}", out, sz);
     close(fd);
     return ok;
+}
+
+// ---------------- Phase C：常驻 executor ----------------
+
+static void sbdWrObj(int fd, id obj) {
+    if (fd < 0 || !obj) return;
+    NSData *d = [NSJSONSerialization dataWithJSONObject:obj options:0 error:NULL];
+    if (!d || d.length == 0) return;
+    NSMutableData *m = [d mutableCopy];
+    uint8_t nl = '\n';
+    [m appendBytes:&nl length:1];
+
+    const uint8_t *p = (const uint8_t *)m.bytes;
+    size_t left = m.length;
+    while (left > 0) {
+        ssize_t n = write(fd, p, left);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (n == 0) break;
+        p += n;
+        left -= (size_t)n;
+    }
+}
+
+// 把 SBUiExec 的结果原样当字符串回给 daemon（能解析成对象就嵌对象，省一层转义）
+static id sbdPackOut(const char *out) {
+    if (!out || !*out) return @"";
+    NSData *d = [NSData dataWithBytes:out length:strlen(out)];
+    id obj = [NSJSONSerialization JSONObjectWithData:d options:0 error:NULL];
+    if (obj) return obj;
+    return [NSString stringWithUTF8String:out] ?: @"";
+}
+
+static void sbdRunExec(int fd, NSDictionary *req) {
+    int rid = [req[@"id"] intValue];
+    id sub = req[@"json"];
+    char out[8192];
+    out[0] = 0;
+
+    if (![sub isKindOfClass:[NSDictionary class]] && ![sub isKindOfClass:[NSString class]]) {
+        sbdWrObj(fd, @{ @"op": @"execres", @"id": @(rid), @"rc": @(-3),
+                        @"out": @{ @"ok": @0, @"err": @"bad-json" } });
+        return;
+    }
+
+    NSString *js = nil;
+    if ([sub isKindOfClass:[NSString class]]) {
+        js = (NSString *)sub;
+    } else {
+        NSData *d = [NSJSONSerialization dataWithJSONObject:sub options:0 error:NULL];
+        js = d ? [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] : nil;
+    }
+    if (js.length == 0) {
+        sbdWrObj(fd, @{ @"op": @"execres", @"id": @(rid), @"rc": @(-3),
+                        @"out": @{ @"ok": @0, @"err": @"empty-json" } });
+        return;
+    }
+
+    int rc = -1;
+    @try {
+        rc = SBUiExec(js.UTF8String, out, (int)sizeof out);
+    } @catch (NSException *e) {
+        snprintf(out, sizeof out, "{\"ok\":0,\"err\":\"exception\"}");
+        rc = -9;
+    }
+
+    @autoreleasepool {
+        SBLogSync("SBD exec id=%d rc=%d out=%.400s", rid, rc, out);
+        sbdWrObj(fd, @{ @"op": @"execres", @"id": @(rid), @"rc": @(rc),
+                        @"out": sbdPackOut(out) });
+    }
+}
+
+static void sbdServeLoop(void) {
+    char line[16384];
+    char buf[4096];
+    size_t len = 0;
+
+    while (g_serveRun) {
+        int fd = sbdConnect(2000);
+        if (fd < 0) {
+            sleep(3);
+            continue;
+        }
+        // 常驻连接：读不设超时，空闲时不占 CPU
+        struct timeval tv;
+        tv.tv_sec = 0;
+        tv.tv_usec = 0;
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
+        tv.tv_sec = 5;
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
+
+        g_serveFd = fd;
+        sbdWrObj(fd, @{ @"op": @"hello", @"role": @"sb", @"ver": @"1.8.166" });
+        SBLogSync("SBD executor connected fd=%d", fd);
+
+        len = 0;
+        for (;;) {
+            ssize_t n = read(fd, buf, sizeof buf);
+            if (n <= 0) break;
+            for (ssize_t i = 0; i < n; i++) {
+                char c = buf[i];
+                if (c == '\n') {
+                    line[len] = 0;
+                    if (len > 0) {
+                        @autoreleasepool {
+                            NSData *d = [NSData dataWithBytes:line length:len];
+                            id obj = [NSJSONSerialization JSONObjectWithData:d options:0 error:NULL];
+                            if ([obj isKindOfClass:[NSDictionary class]]) {
+                                NSDictionary *req = (NSDictionary *)obj;
+                                NSString *op = req[@"op"];
+                                if ([op isEqualToString:@"exec"]) {
+                                    sbdRunExec(fd, req);
+                                } else if ([op isEqualToString:@"say"]) {
+                                    NSString *t = req[@"text"];
+                                    if ([t isKindOfClass:[NSString class]] && t.length) {
+                                        SBTTSSpeak(t.UTF8String);
+                                        sbdWrObj(fd, @{ @"op": @"sayres", @"id": req[@"id"] ?: @0 });
+                                    }
+                                } else if ([op isEqualToString:@"ping"]) {
+                                    sbdWrObj(fd, @{ @"op": @"pong", @"ver": @"1.8.166" });
+                                } else if ([op isEqualToString:@"welcome"]) {
+                                    SBLogSync("SBD executor registered %s", line);
+                                }
+                            }
+                        }
+                    }
+                    len = 0;
+                    continue;
+                }
+                if (len < sizeof line - 1) line[len++] = c;
+                else len = 0;
+            }
+        }
+
+        close(fd);
+        g_serveFd = -1;
+        SBLogSync("SBD executor lost, retry in 3s");
+        sleep(3);
+    }
+}
+
+static void *sbdServeThread(void *p) {
+    (void)p;
+    sbdServeLoop();
+    return NULL;
+}
+
+void SBDServeStart(void) {
+    if (__sync_lock_test_and_set(&g_serveRun, 1)) return;   // 已经在跑
+    pthread_t th;
+    pthread_attr_t at;
+    pthread_attr_init(&at);
+    pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&th, &at, sbdServeThread, NULL) != 0) {
+        g_serveRun = 0;
+        SBLogSync("SBD executor thread fail");
+    } else {
+        SBLogSync("SBD executor thread up");
+    }
+    pthread_attr_destroy(&at);
+}
+
+void SBDServeStop(void) {
+    g_serveRun = 0;
+    if (g_serveFd >= 0) shutdown(g_serveFd, SHUT_RDWR);
 }
