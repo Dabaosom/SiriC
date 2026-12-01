@@ -626,6 +626,37 @@ int SBRunTool(const char *name, const char *argsJson, int taskId, char *out, int
         return 1;
     }
 
+    // Phase 5 第八个模块：App 内搜索（深链）。
+    // 游戏规则和别的工具一样：只做一件事、只报事实。
+    // 表里没有这个 App 就返回 NO_DEEPLINK，一个字都不输入 —— 由 AI 自己决定要不要改用
+    // set_clipboard + long_press 那条路，执行层不替它选。
+    if (!strcmp(name, "search_in_app")) {
+        char app[64], text[256], res[1024];
+        app[0] = 0;
+        text[0] = 0;
+        rtJsonStr(argsJson, "app", app, (int)sizeof app);
+        rtJsonStr(argsJson, "text", text, (int)sizeof text);
+        if (!text[0]) {
+            rtOut(out, sz, taskId, "failed", NULL, "BAD_ARGS", "text required");
+            return 0;
+        }
+        SBLogSync("RT search_in_app app=%s kw=%s", app, text);
+        res[0] = 0;
+        int ok = SBExecDeepLinkSearch(app, text, res, (int)sizeof res);
+        if (ok) {
+            rtOut(out, sz, taskId, "success", res, NULL, NULL);
+            return 1;
+        }
+        // 深链没覆盖这个 App：如实回报，不退回 AX（AX 在本环境不通，会白等 1 秒）
+        if (strstr(res, "NO_DEEPLINK")) {
+            rtOut(out, sz, taskId, "failed", NULL, "NO_DEEPLINK",
+                  "这个 App 没有搜索深链。可改用 set_clipboard 写入关键词，再 tap 输入框、long_press 唤出菜单点粘贴");
+        } else {
+            rtOut(out, sz, taskId, "failed", NULL, "SEARCH_FAILED", res[0] ? res : "deep link open failed");
+        }
+        return 0;
+    }
+
     // 已注册但还没实现执行体的工具，必须如实报「未实现」，不能假装成功
     rtOut(out, sz, taskId, "failed", NULL, "TOOL_NOT_IMPLEMENTED", name);
     return 0;
