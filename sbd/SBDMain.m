@@ -226,6 +226,20 @@ int main(int argc, char **argv) {
         }
         sbdLog("SBD listening %s", g_sock);
 
+        // 0.1.2：落 pid 文件。SpringBoard 每次启动都会看它决定要不要再拉一个，
+        // 这样 respring 后能复用同一个 daemon，不会堆出一堆实例。
+        {
+            char pfp[400];
+            snprintf(pfp, sizeof pfp, "%s/sbd.pid", g_home);
+            FILE *pf = fopen(pfp, "w");
+            if (pf) {
+                fprintf(pf, "%d\n", getpid());
+                fclose(pf);
+            } else {
+                fprintf(stderr, "SBD pidfile fail %s errno=%d\n", pfp, errno);
+            }
+        }
+
         for (;;) {
             int fd = accept(ls, NULL, NULL);
             if (fd < 0) {
