@@ -126,6 +126,57 @@ static int agScan(const char *parsed, char *content, int cSz,
     return n;
 }
 
+// ===== Phase 6：会话上下文 =====
+// 文档第 368 行要求「有限上下文窗口，任务结束后合理清理临时数据」。
+// 只在内存里留最近 4 轮，且 5 分钟前的自动失效——否则用户隔一天说「再试一次」，
+// 模型会把昨天的任务当成上下文。
+// 起因：实测「如果刚才没打开成功，再试一次」，上一轮明明是进 Wi-Fi，它却去开了微信。
+// 每轮都从零开始，「刚才」这个词没有任何东西可指，只能瞎猜。
+#define SB_AG_HIST_MAX 4
+#define SB_AG_HIST_TTL 300
+
+typedef struct { char q[256]; char a[512]; long long at; } SBAgHist;
+
+static SBAgHist g_hist[SB_AG_HIST_MAX];
+static int g_histCnt = 0;
+static pthread_mutex_t g_histLock = PTHREAD_MUTEX_INITIALIZER;
+
+static void agHistPush(const char *q, const char *a) {
+    if (!q || !q[0] || !a) return;
+    pthread_mutex_lock(&g_histLock);
+    SBAgHist *h = &g_hist[g_histCnt % SB_AG_HIST_MAX];
+    snprintf(h->q, sizeof h->q, "%s", q);
+    snprintf(h->a, sizeof h->a, "%s", a);
+    h->at = (long long)time(NULL);
+    g_histCnt++;
+    pthread_mutex_unlock(&g_histLock);
+}
+
+// 按时间正序拼成 user/assistant 对，接在 system 后面
+static void agHistAppendJSON(char *dst, int cap) {
+    char buf[4600];
+    int u = 0;
+    buf[0] = 0;
+    long long now = (long long)time(NULL);
+    pthread_mutex_lock(&g_histLock);
+    int n = g_histCnt < SB_AG_HIST_MAX ? g_histCnt : SB_AG_HIST_MAX;
+    int start = g_histCnt - n;
+    for (int i = 0; i < n; i++) {
+        SBAgHist *h = &g_hist[(start + i) % SB_AG_HIST_MAX];
+        if (now - h->at > SB_AG_HIST_TTL || !h->q[0]) continue;
+        if (u > (int)sizeof buf - 1200) break;
+        char qe[320], ae[700], tmp[1100];
+        agEscape(h->q, qe, (int)sizeof qe);
+        agEscape(h->a, ae, (int)sizeof ae);
+        u += snprintf(buf + u, sizeof buf - u,
+                      ",{\"role\":\"user\",\"content\":\"（上一轮）%s\"}", qe);
+        u += snprintf(buf + u, sizeof buf - u,
+                      ",{\"role\":\"assistant\",\"content\":\"（上一轮）%s\"}", ae);
+    }
+    pthread_mutex_unlock(&g_histLock);
+    if (buf[0]) agAppend(dst, cap, buf);
+}
+
 static const char *kAgSys =
     "你是 iOS 上的语音执行助手。必须优先调用已注册的工具来完成用户指令，绝不能凭空编造执行结果。"
     "每次回复最多只调用一个工具，必须等这个工具的真实结果返回后，再决定下一步该调什么，"
@@ -138,7 +189,11 @@ static const char *kAgSys =
     "set_clipboard 把文字放进剪贴板 → 在最新位置上 long_press 唤出菜单 → 截图后 ocr_screen 找到「粘贴」→ tap 它。"
     "每一步的坐标都必须来自最新那张截图，不能沿用上一步的坐标。"
     "ocr_screen 每次都会自己截一张新图，所以不要先调 screenshot 再调它，直接调 ocr_screen 就行；"
-    "只有真的想看一眼画面时才单独用 screenshot。";
+    "只有真的想看一眼画面时才单独用 screenshot。"
+    "system 之后可能跟着以（上一轮）开头的历史消息，那是刚才真发生过的对话；"
+    "用户说「刚才」「再试一次」「成功了没」这类话时，先看历史判断上一轮到底成没成，再决定要不要重做；"
+    "不要凭空猜一个 App 就动手。"
+    "回复是要被语音朗读的，不要用星号、井号、代码块之类的 markdown 记号。";
 
 static void *agThread(void *p) {
     SBAgJob *j = (SBAgJob *)p;
@@ -149,11 +204,12 @@ static void *agThread(void *p) {
     char elems[SB_AG_MSG_CAP];
     elems[0] = 0;
     {
-        char sysEsc[1800], usrEsc[1024], tmp[3200];
+        char sysEsc[2400], usrEsc[1024], tmp[3600];
         agEscape(kAgSys, sysEsc, (int)sizeof sysEsc);
         agEscape(j->text, usrEsc, (int)sizeof usrEsc);
         snprintf(tmp, sizeof tmp, "{\"role\":\"system\",\"content\":\"%s\"}", sysEsc);
         agAppend(elems, (int)sizeof elems, tmp);
+        agHistAppendJSON(elems, (int)sizeof elems);   // Phase 6：把最近几轮接在 system 后面
         snprintf(tmp, sizeof tmp, ",{\"role\":\"user\",\"content\":\"%s\"}", usrEsc);
         agAppend(elems, (int)sizeof elems, tmp);
     }
@@ -287,6 +343,7 @@ static void *agThread(void *p) {
     }
 
     SBLogSync("AGENT final <%s>", finalText);
+    agHistPush(j->text, finalText);   // Phase 6：记下这一轮，下一轮「再试一次」才有东西可指
     if (finalText[0]) {
         if (j->conn) SBSayAsyncGen(finalText, j->conn, SBGenNow());
         else SBLogSync("AGENT no conn, drop reply");
