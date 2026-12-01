@@ -1,8 +1,8 @@
 Package: com.doubao.siribridge
 Name: SiriBridge
-Version: 1.8.146
+Version: 1.8.147
 Architecture: iphoneos-arm64e
-Description: Siri AI bridge - gate by task id, 50 steps (1.8.146)
+Description: Siri AI bridge - message window, lean OCR (1.8.147)
 Maintainer: doubao
 Author: doubao
 Section: Tweaks
