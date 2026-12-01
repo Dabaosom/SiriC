@@ -2502,6 +2502,9 @@ static void SBBoot(void) {
         }
     }
     SBLog("BOOT done");
+    // 1.8.152：TTS 合成探针。延迟 6 秒等主队列稳，只跑一次，只写日志。
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{ SBTTSTest(); });
     // 1.8.66：1.8.64/1.8.65 的"Siri 类枚举"实测会把 SpringBoard 打死（launchctl 显示 -9），
     // 全表扫类的路径整体移除。1.8.67 改成按名字精确探针，且只有 dumpcls 文件在时才跑。
     if (sbProbeRequested()) {
