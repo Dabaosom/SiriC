@@ -40,6 +40,59 @@ static void sbTTSAudioUp(void) {
     SBLogSync("SAYP session active=%d", (int)ok);
 }
 
+// 1.8.156：音色优选。默认 voiceWithLanguage:@"zh-CN" 拿到的是 compact 版，
+// 16k 码率、听着发闷发尖，这就是「难听」的来源。这里遍历全表挑质量最高的：
+// premium > enhanced > compact，并且必须 zh-CN。
+static id g_bestVoice = nil;
+static int g_voiceScanned = 0;
+
+static const char *sbUTF8(id s) {
+    if (!s) return NULL;
+    void *p = g_ttsSend ? g_ttsSend : dlsym(RTLD_DEFAULT, "objc_msgSend");
+    if (!p) return NULL;
+    return ((const char *(*)(id, SEL))p)(s, sel_registerName("UTF8String"));
+}
+
+static id sbPickZhVoice(void) {
+    if (g_voiceScanned) return g_bestVoice;
+    g_voiceScanned = 1;
+    void *p = g_ttsSend ? g_ttsSend : dlsym(RTLD_DEFAULT, "objc_msgSend");
+    if (!p) return nil;
+    g_ttsSend = p;
+    Class voi = objc_getClass("AVSpeechSynthesisVoice");
+    if (!voi || !SBHasSelC((id)voi, "speechVoices")) return nil;
+    id all = ((id (*)(id, SEL))p)((id)voi, sel_registerName("speechVoices"));
+    if (!all) { SBLogSync("SAYP v list nil"); return nil; }
+    unsigned long n = ((unsigned long (*)(id, SEL))p)(all, sel_registerName("count"));
+    int best = -999;
+    id bv = nil;
+    for (unsigned long i = 0; i < n; i++) {
+        id v = ((id (*)(id, SEL, unsigned long))p)(all, sel_registerName("objectAtIndex:"), i);
+        if (!v) continue;
+        const char *lang = sbUTF8(((id (*)(id, SEL))p)(v, sel_registerName("language")));
+        const char *idf  = sbUTF8(((id (*)(id, SEL))p)(v, sel_registerName("identifier")));
+        const char *nm   = sbUTF8(((id (*)(id, SEL))p)(v, sel_registerName("name")));
+        if (!lang || strncmp(lang, "zh", 2) != 0) continue;
+        int sc = 0;
+        if (strstr(lang, "zh-CN")) sc += 10;
+        if (idf) {
+            if (strstr(idf, "premium")) sc += 40;
+            else if (strstr(idf, "enhanced")) sc += 25;
+            else if (strstr(idf, "super-compact")) sc += 2;
+            else if (strstr(idf, "compact")) sc += 5;
+        }
+        SBLogSync("SAYP v %s | %s | %s sc=%d", lang, idf ? idf : "-", nm ? nm : "-", sc);
+        if (sc > best) { best = sc; bv = v; }
+    }
+    if (bv) {
+        g_bestVoice = SBMsgC(bv, "retain");
+        SBLogSync("SAYP v pick %s", sbUTF8(SBMsgC(g_bestVoice, "identifier")));
+    } else {
+        SBLogSync("SAYP v pick none");
+    }
+    return g_bestVoice;
+}
+
 // 1.8.155：正式播报入口。念 AI 的回复，不依赖 Siri 面板、不另起请求。
 void SBTTSSpeak(const char *text) {
     if (!text || !*text) return;
@@ -67,11 +120,17 @@ void SBTTSSpeak(const char *text) {
 
     id u = ((id (*)(id, SEL, id))p_send)((id)utt, sel_registerName("speechUtteranceWithString:"), SBStr(text));
     if (!u) { SBLogSync("SAYP utterance nil"); return; }
-    if (voi && SBHasSelC((id)voi, "voiceWithLanguage:")) {
+    id v = sbPickZhVoice();
+    if (v) {
+        SBSetC(u, "setVoice:", v);
+    } else if (voi && SBHasSelC((id)voi, "voiceWithLanguage:")) {
         id zh = ((id (*)(id, SEL, id))p_send)((id)voi, sel_registerName("voiceWithLanguage:"), SBStr("zh-CN"));
         if (zh) SBSetC(u, "setVoice:", zh);
     }
     ((void (*)(id, SEL, float))p_send)(u, sel_registerName("setVolume:"), 1.0f);
+    // 默认 0.5 对中文偏慢、拖音明显，0.52~0.54 更接近人说话
+    ((void (*)(id, SEL, float))p_send)(u, sel_registerName("setRate:"), 0.53f);
+    ((void (*)(id, SEL, float))p_send)(u, sel_registerName("setPitchMultiplier:"), 1.0f);
 
     SBLogSync("SAYP speak len=%lu", (unsigned long)strlen(text));
     ((void (*)(id, SEL, id))p_send)(g_saySyn, sel_registerName("speakUtterance:"), u);
@@ -107,8 +166,8 @@ void SBTTSTest(void) {
     SBLogSync("TTSP cls syn=%d utt=%d voi=%d", syn ? 1 : 0, utt ? 1 : 0, voi ? 1 : 0);
     if (!syn || !utt) return;
 
-    id zh = nil;
-    if (voi && SBHasSelC((id)voi, "voiceWithLanguage:")) {
+    id zh = sbPickZhVoice();   // 1.8.156：启动探针也走优选音色，方便直接听差别
+    if (!zh && voi && SBHasSelC((id)voi, "voiceWithLanguage:")) {
         zh = ((id (*)(id, SEL, id))p_send)((id)voi, sel_registerName("voiceWithLanguage:"), SBStr("zh-CN"));
     }
     SBLogSync("TTSP zh=%d", zh ? 1 : 0);
