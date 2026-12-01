@@ -107,6 +107,14 @@ void SBFlushHeldReply(void);
 // 1.8.94：入站改写 —— 把扣住的原生 SAUIAddViews 换成我们的答案再放行，
 // 走原生渲染 + 原生 TTS，这是唯一能既上屏又出声的通道。
 int SBObsRewriteHeld(id text, id speak);
+// 1.8.148：扣件还在不在（在=同一轮还有机会改写出声）
+int SBObsHeldAlive(void);
+// 1.8.148：fresh 播报 —— 另起一轮请求，等原生 AddViews 下发时改写成我们的答案。
+// 之所以要另起：Agent 任务动辄几十秒，原来那轮请求在 12 秒兜底时就已放行结束，
+// 之后往里面塞 AddViews 只上屏不朗读（1.8.96 实测）。
+void SBSpeakFresh(id conn, const char *text);
+const char *SBSpeakFreshText(void);
+void SBSpeakFreshClear(void);
 // 1.6.25：冷却窗 —— AI 答案已提交，但系统自己的回答可能晚几百毫秒才下发，
 // 这段时间仍要吞，否则原生那句会叠在 AI 答案上；冷却期吞完立刻回执（不按住）。
 void SBCoolStart(double secs);
