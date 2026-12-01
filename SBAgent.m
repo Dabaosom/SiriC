@@ -224,8 +224,25 @@ static void *agCmdThread(void *p) {
             }
             unlink(path);
             if (buf[0]) {
-                SBLogSync("AGCMD <%s>", buf);
-                SBAgentStart(buf, nil);
+                // 独立测试通道：`tool:名字 {参数}` 直接调 Runtime，不经过模型。
+                // Phase 5 要求「每迁移一个模块都必须独立测试」，靠这条把工具层和 Agent 层分开验证。
+                if (!strncmp(buf, "tool:", 5)) {
+                    char tname[48] = { 0 }, targs[512] = { 0 };
+                    const char *r = buf + 5;
+                    while (*r == ' ') r++;
+                    int ti = 0;
+                    while (*r && *r != ' ' && ti < 47) tname[ti++] = *r++;
+                    while (*r == ' ') r++;
+                    snprintf(targs, sizeof targs, "%s", r);
+                    char tres[2048];
+                    tres[0] = 0;
+                    SBLogSync("AGTOOL <%s> args=<%s>", tname, targs);
+                    SBRunTool(tname, targs, 999, tres, (int)sizeof tres);
+                    SBLogSync("AGTOOL result %s", tres);
+                } else {
+                    SBLogSync("AGCMD <%s>", buf);
+                    SBAgentStart(buf, nil);
+                }
             }
         }
         usleep(1000000);   // 1.8.111：500ms -> 1s，少一次常驻唤醒
