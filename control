@@ -1,8 +1,8 @@
 Package: com.doubao.siribridge
 Name: SiriBridge
-Version: 1.8.109
+Version: 1.8.110
 Architecture: iphoneos-arm64e
-Description: Siri AI bridge - Agent architecture phase2 (tools/registry/runtime) (1.8.109)
+Description: Siri AI bridge - agent conn retain fix (1.8.110)
 Maintainer: doubao
 Author: doubao
 Section: Tweaks
