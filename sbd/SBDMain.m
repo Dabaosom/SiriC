@@ -21,6 +21,8 @@
 #include <time.h>
 #include <string.h>
 #include <errno.h>
+
+#import "SBDJobs.h"
 #include <sys/types.h>
 #include <dlfcn.h>
 
@@ -82,6 +84,16 @@ static void sbdLog(const char *fmt, ...) {
         fprintf(stderr, "SBD LOGFAIL %s errno=%d | %s\n", g_log, errno, buf);
     }
     pthread_mutex_unlock(&g_logMx);
+}
+
+// SBDJobs.m 是独立编译单元，拿不到这里的 static sbdLog，转发一层。
+void SBDJobsLog(const char *fmt, ...) {
+    char b[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(b, sizeof b, fmt, ap);
+    va_end(ap);
+    sbdLog("%s", b);
 }
 
 // 0.1.3：直接问内核「这条路径的 file-write-create 是否被沙箱拒」。
@@ -164,6 +176,26 @@ static void sbdHandle(int fd, NSDictionary *req) {
                             @"clients": @(g_clients) });
         return;
     }
+    // ---- Phase B：任务中心 ----
+    if ([op isEqualToString:@"jobs"]) {
+        sbdWriteLine(fd, @{ @"op": @"jobs",
+                            @"home": [NSString stringWithUTF8String:g_home],
+                            @"jobs": SBDJobsList() ?: @[] });
+        return;
+    }
+    if ([op isEqualToString:@"jobfire"]) {
+        NSString *jid = req[@"id"];
+        int rc = SBDJobsFire(jid, @"manual");
+        sbdWriteLine(fd, @{ @"op": @"jobfire", @"rc": @(rc),
+                            @"id": jid ?: @"", @"why": @"manual" });
+        return;
+    }
+    if ([op isEqualToString:@"jobreload"]) {
+        int n = SBDJobsReload();
+        sbdWriteLine(fd, @{ @"op": @"jobreload", @"rc": @(n), @"count": @(n) });
+        return;
+    }
+
     sbdLog("SBD unknown op <%s>", op.UTF8String);
     sbdWriteLine(fd, @{ @"op": @"err", @"msg": @"unknown op" });
 }
@@ -310,6 +342,11 @@ int main(int argc, char **argv) {
             return 1;
         }
         sbdLog("SBD listening %s", g_sock);
+
+        // Phase B：任务中心。读 home 下的 jobs.json，起每秒 tick 的定时线程；
+        // 到点只落 runs/lastAt/nextAt 与 jobs.run.log，真正的 Agent 执行在 Phase C 接。
+        SBDJobsSetHome(g_home);
+        SBDJobsStart();
 
         // 0.1.2：落 pid 文件。SpringBoard 每次启动都会看它决定要不要再拉一个，
         // 这样 respring 后能复用同一个 daemon，不会堆出一堆实例。
