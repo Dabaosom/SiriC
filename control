@@ -1,8 +1,8 @@
 Package: com.doubao.siribridge
 Name: SiriBridge
-Version: 1.8.124
+Version: 1.8.125
 Architecture: iphoneos-arm64e
-Description: Siri AI bridge - +tap_screen tool (1.8.124)
+Description: Siri AI bridge - +ocr_screen local Vision OCR (1.8.125)
 Maintainer: doubao
 Author: doubao
 Section: Tweaks
