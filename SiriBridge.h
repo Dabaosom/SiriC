@@ -249,6 +249,19 @@ long long SBQuotaUsed(void);                  // 当前模型已用 token
 long long SBQuotaAdd(const char *respJson);   // 从响应里取 total_tokens 累加，返回累加后总值
 int  SBQuotaBlocked(void);                    // 1 = 已到上限，禁止再发请求
 
+// 1.8.145：屏幕控制权令牌。任何时候只允许一个主体操作屏幕。
+// 之前的实际状况：SBAgBusy() 定义了但零调用，SBAgentStart 无条件起线程，
+// 两个 Agent 能同时跑；触摸队列不记录事件归属，A 的 tap 和 B 的 tap 混在同一队列里
+// 按到达顺序执行——日志上每个工具都 dispatched，界面却变了两次。
+#define SB_OWNER_NONE   0
+#define SB_OWNER_AGENT  1
+#define SB_OWNER_NATIVE 2
+#define SB_OWNER_USER   3
+const char *SBGateOwnerName(int o);
+int  SBGateAcquire(int owner, int timeoutMs);  // 1 = 拿到；超时返回 0
+void SBGateRelease(int owner);                 // 只有持有者能释放
+int  SBGateOwner(void);                        // 当前持有者
+
 int  SBRegAdd(const char *name, const char *desc, const char *schemaJson);
 int  SBRegCount(void);
 int  SBRegExists(const char *name);
