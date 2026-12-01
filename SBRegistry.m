@@ -71,4 +71,8 @@ void SBRegBoot(void) {
     // 改走 SBScreen 已验证的渲染服务器链路（实测 268ms），坐标口径是点（pt）。
     SBRegAdd("screenshot", "截取当前屏幕，返回图片在设备上的保存路径和像素尺寸，用于查看当前界面",
         "{\"type\":\"object\",\"properties\":{\"width\":{\"type\":\"integer\",\"description\":\"输出宽度（点），默认430\"},\"height\":{\"type\":\"integer\",\"description\":\"输出高度（点），默认932\"}}}");
+    // 第二个只读能力：按文字在前台 App 里定位一个元素，拿坐标。
+    // 内部走 findq（只按文字查，不枚举全树），这是 1.8.25 逐条验证过、SpringBoard 全程存活的路径。
+    SBRegAdd("find_element", "在当前前台应用里按文字查找界面元素，返回它的屏幕坐标（点）",
+        "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\",\"description\":\"要查找的文字，支持部分匹配，例如 无线、奶茶、芝士\"}},\"required\":[\"text\"]}");
 }
