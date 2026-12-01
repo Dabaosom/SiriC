@@ -213,4 +213,45 @@ void SBSetLastRecognized(id recognized);
 int  SBLastCandidateTexts(char out[][192], int max);         // 返回条数（含 best）
 void SBInstallTextRequestHooks(void);                        // 打字输入（Type to Siri）入口
 int  SBLocalGestureTry(const char *s);                       // 文本 → 本地手势（命中即执行，返回 1）
-int  SBForceAIWanted(const char *s);                         // 是否命中「用AI执行」前缀
+int SBForceAIWanted(const char *s);                         // 是否命中「用AI执行」前缀
+
+// ===== Phase 2：Agent 架构 =====
+// 分层：SiriBridge（会话）→ SBAgent（循环）→ SBAdapter（模型）→ SBRuntime（执行）→ SBRegistry（工具表）
+//                SBTask（任务状态机，和 Siri 会话状态严格分开）
+
+// 任务状态（文档第六章）
+#define SB_AG_IDLE                 0
+#define SB_AG_RECEIVED             1
+#define SB_AG_THINKING             2
+#define SB_AG_PLANNING             3
+#define SB_AG_WAITING_TOOL         4
+#define SB_AG_EXECUTING            5
+#define SB_AG_ANALYZING            6
+#define SB_AG_WAITING_CONFIRMATION 7
+#define SB_AG_COMPLETED            8
+#define SB_AG_FAILED               9
+#define SB_AG_CANCELLED            10
+
+int  SBAgTaskNew(const char *userText);
+void SBAgTaskSet(int id, int st, const char *note);
+int  SBAgTaskGet(int id);
+int  SBAgBusy(void);
+const char *SBAgStateName(int st);
+
+int  SBRegAdd(const char *name, const char *desc, const char *schemaJson);
+int  SBRegCount(void);
+int  SBRegExists(const char *name);
+const char *SBRegDesc(const char *name);
+int  SBRegToolsJSON(char *out, int sz);
+void SBRegBoot(void);
+
+int  SBRunTool(const char *name, const char *argsJson, int taskId, char *out, int sz);
+
+int  SBAdPostRaw(const char *bodyJson, double timeoutSec, char *out, int outSz);
+int  SBAdParse(const char *respJson, char *out, int outSz);
+const char *SBAdModel(void);
+long long SBAdMaxTok(void);
+int  SBAdReady(void);
+
+int  SBAgentStart(const char *userText, id conn);
+int  SBAgentEnabled(void);
