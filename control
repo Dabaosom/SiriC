@@ -1,8 +1,8 @@
 Package: com.doubao.siribridge
 Name: SiriBridge
-Version: 1.8.134
+Version: 1.8.135
 Architecture: iphoneos-arm64e
-Description: Siri AI bridge - notification class probe (1.8.134)
+Description: Siri AI bridge - fix tools buffer overflow (1.8.135)
 Maintainer: doubao
 Author: doubao
 Section: Tweaks
