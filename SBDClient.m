@@ -3,13 +3,12 @@
 //
 //  Phase A：一次性握手（SBDPing）。
 //  Phase C：常驻 executor。SpringBoard 连上 sbd 后发 hello 注册，然后一直挂着读指令；
-//           daemon 触发任务时下发 {"op":"exec","id":N,"json":{...}}，这里把它交给
-//           SBUiExec 执行（点击/输入/开 App/看屏幕都在这个入口里），执行完把结果回过去。
-//           指令本身由 daemon 决定，SpringBoard 不解释任务语义。
-//           连接断了就 3 秒后重连，不依赖 launchd 之外的东西。
+//           daemon 触发任务时下发 {"op":"exec","id":N,"json":{...}}，这里交给 SBUiExec
+//           执行（点击/输入/开 App/看元素都在这个入口里），执行完把结果回过去。
 //
-//  为什么不做成 daemon 起端口、SB 连进来反问：
-//    只有一条连接、一问一答，daemon 侧用 id 对齐即可，不需要两套监听。
+//  1.8.168：工作线程里不再调用 NSJSONSerialization。实测在 SpringBoard 的派生子线程里
+//  首次调用它会卡住（1.8.166/167 的 sbd_exec.log 停在 "loop: connected" 就没了）。
+//  改成固定串发 hello、手写括号配对取 json、手写拼 execres —— 这条线程只碰裸字符串。
 //
 
 #import "SiriBridge.h"
@@ -22,20 +21,21 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <stdarg.h>
+#include <stdlib.h>
 
 #define SBD_SOCK_PATH "/var/mobile/Library/SiriBridge/sbd.sock"
+#define SBD_EXECLOG  "/var/mobile/Library/SiriBridge/sbd_exec.log"
 
 static volatile int g_serveRun = 0;
 static int g_serveFd = -1;
 
-// Phase C 诊断：绕开 SBLogSync（它在工作线程里行为未知），直接 fopen 追加
 static void sbdMark(const char *fmt, ...) {
-    char buf[512];
+    char buf[600];
     va_list ap;
     va_start(ap, fmt);
     vsnprintf(buf, sizeof buf, fmt, ap);
     va_end(ap);
-    FILE *f = fopen("/var/mobile/Library/SiriBridge/sbd_exec.log", "a");
+    FILE *f = fopen(SBD_EXECLOG, "a");
     if (f) { fprintf(f, "%s\n", buf); fclose(f); }
 }
 
@@ -93,135 +93,146 @@ int SBDPing(char *out, int sz) {
 
 // ---------------- Phase C：常驻 executor ----------------
 
-static void sbdWrObj(int fd, id obj) {
-    if (fd < 0 || !obj) return;
-    NSData *d = [NSJSONSerialization dataWithJSONObject:obj options:0 error:NULL];
-    if (!d || d.length == 0) return;
-    NSMutableData *m = [d mutableCopy];
-    uint8_t nl = '\n';
-    [m appendBytes:&nl length:1];
-
-    const uint8_t *p = (const uint8_t *)m.bytes;
-    size_t left = m.length;
+static int sbdWrRaw(int fd, const char *s, size_t n) {
+    const char *p = s;
+    size_t left = n;
     while (left > 0) {
-        ssize_t n = write(fd, p, left);
-        if (n < 0) {
+        ssize_t w = write(fd, p, left);
+        if (w < 0) {
             if (errno == EINTR) continue;
-            break;
+            return -1;
         }
-        if (n == 0) break;
-        p += n;
-        left -= (size_t)n;
+        if (w == 0) return -1;
+        p += w;
+        left -= (size_t)w;
     }
+    return 0;
 }
 
-// 把 SBUiExec 的结果原样当字符串回给 daemon（能解析成对象就嵌对象，省一层转义）
-static id sbdPackOut(const char *out) {
-    if (!out || !*out) return @"";
-    NSData *d = [NSData dataWithBytes:out length:strlen(out)];
-    id obj = [NSJSONSerialization JSONObjectWithData:d options:0 error:NULL];
-    if (obj) return obj;
-    return [NSString stringWithUTF8String:out] ?: @"";
+// 从一行 JSON 里取 "key": 后面的整数
+static int sbdPickInt(const char *line, const char *key, int defv) {
+    const char *p = strstr(line, key);
+    if (!p) return defv;
+    p += strlen(key);
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p == '"') p++;
+    return atoi(p);
 }
 
-static void sbdRunExec(int fd, NSDictionary *req) {
-    int rid = [req[@"id"] intValue];
-    id sub = req[@"json"];
-    char out[8192];
+// 从一行 JSON 里取 "key": 后面的整个对象（括号配对，跳过字符串内的括号）
+static int sbdPickObj(const char *line, const char *key, char *out, int sz) {
+    if (!line || !key || !out || sz <= 1) return 0;
     out[0] = 0;
+    const char *p = strstr(line, key);
+    if (!p) return 0;
+    p += strlen(key);
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p != '{') {
+        if (*p == '"') {                       // 也可能是字符串形式的 action 原文
+            p++;
+            int n = 0;
+            while (*p && *p != '"' && n < sz - 1) {
+                if (*p == '\\' && p[1]) p++;   // 简单反转义
+                out[n++] = *p++;
+            }
+            out[n] = 0;
+            return n > 0;
+        }
+        return 0;
+    }
+    int depth = 0, n = 0, inStr = 0;
+    while (*p && n < sz - 2) {
+        char c = *p;
+        if (inStr) {
+            if (c == '\\' && p[1]) { out[n++] = c; p++; out[n++] = *p; p++; continue; }
+            if (c == '"') inStr = 0;
+            out[n++] = c;
+            p++;
+            continue;
+        }
+        if (c == '"') { inStr = 1; out[n++] = c; p++; continue; }
+        if (c == '{') depth++;
+        else if (c == '}') {
+            depth--;
+            out[n++] = c;
+            p++;
+            if (depth == 0) { out[n] = 0; return 1; }
+            continue;
+        }
+        out[n++] = c;
+        p++;
+    }
+    out[n] = 0;
+    return 0;
+}
 
-    if (![sub isKindOfClass:[NSDictionary class]] && ![sub isKindOfClass:[NSString class]]) {
-        sbdWrObj(fd, @{ @"op": @"execres", @"id": @(rid), @"rc": @(-3),
-                        @"out": @{ @"ok": @0, @"err": @"bad-json" } });
+static void sbdRunExec(int fd, const char *line) {
+    int rid = sbdPickInt(line, "\"id\":", 0);
+    static char sub[8000];
+    if (!sbdPickObj(line, "\"json\":", sub, (int)sizeof sub) || !sub[0]) {
+        char r[256];
+        int n = snprintf(r, sizeof r,
+                         "{\"op\":\"execres\",\"id\":%d,\"rc\":-3,\"out\":{\"ok\":0,\"err\":\"bad-json\"}}\n", rid);
+        sbdWrRaw(fd, r, (size_t)n);
         return;
     }
 
-    NSString *js = nil;
-    if ([sub isKindOfClass:[NSString class]]) {
-        js = (NSString *)sub;
-    } else {
-        NSData *d = [NSJSONSerialization dataWithJSONObject:sub options:0 error:NULL];
-        js = d ? [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding] : nil;
-    }
-    if (js.length == 0) {
-        sbdWrObj(fd, @{ @"op": @"execres", @"id": @(rid), @"rc": @(-3),
-                        @"out": @{ @"ok": @0, @"err": @"empty-json" } });
-        return;
-    }
-
+    static char out[8192];
+    out[0] = 0;
     int rc = -1;
-    @try {
-        rc = SBUiExec(js.UTF8String, out, (int)sizeof out);
-    } @catch (NSException *e) {
-        snprintf(out, sizeof out, "{\"ok\":0,\"err\":\"exception\"}");
-        rc = -9;
-    }
-
     @autoreleasepool {
-        sbdMark("exec id=%d rc=%d out=%.400s", rid, rc, out);
-        sbdWrObj(fd, @{ @"op": @"execres", @"id": @(rid), @"rc": @(rc),
-                        @"out": sbdPackOut(out) });
+        @try {
+            rc = SBUiExec(sub, out, (int)sizeof out);
+        } @catch (NSException *e) {
+            snprintf(out, sizeof out, "{\"ok\":0,\"err\":\"exception\"}");
+            rc = -9;
+        }
     }
+    sbdMark("exec id=%d rc=%d out=%.400s", rid, rc, out);
+
+    static char buf[9216];
+    // SBUiExec 的 out 本身就是 JSON，直接内联，省一层转义
+    int n = snprintf(buf, sizeof buf, "{\"op\":\"execres\",\"id\":%d,\"rc\":%d,\"out\":%s}\n",
+                     rid, rc, (out[0] == '{' || out[0] == '[') ? out : "\"\"");
+    if (n > 0) sbdWrRaw(fd, buf, (size_t)n);
 }
 
 static void sbdServeLoop(void) {
-    char line[16384];
-    char buf[4096];
-    size_t len = 0;
+    static char line[16384];
+    static char buf[4096];
+
+    const char *hello = "{\"op\":\"hello\",\"role\":\"sb\",\"ver\":\"1.8.168\"}\n";
 
     while (g_serveRun) {
-        sbdMark("loop: connecting run=%d", g_serveRun);
         int fd = sbdConnect(2000);
         if (fd < 0) {
             sbdMark("loop: connect fail errno=%d", errno);
             sleep(3);
             continue;
         }
-        sbdMark("loop: connected fd=%d", fd);
-        // 常驻连接：读不设超时，空闲时不占 CPU
+        // 常驻连接：读不设超时，空闲不占 CPU
         struct timeval tv;
         tv.tv_sec = 0;
         tv.tv_usec = 0;
         setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof tv);
         tv.tv_sec = 5;
+        tv.tv_usec = 0;
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
 
         g_serveFd = fd;
-        sbdWrObj(fd, @{ @"op": @"hello", @"role": @"sb", @"ver": @"1.8.167" });
+        sbdWrRaw(fd, hello, strlen(hello));
         sbdMark("loop: hello sent fd=%d", fd);
-        
 
-        len = 0;
+        size_t len = 0;
         for (;;) {
-            ssize_t n = read(fd, buf, sizeof buf);
-            if (n <= 0) { sbdMark("loop: read end n=%ld errno=%d", (long)n, errno); break; }
-            sbdMark("loop: read %ld bytes", (long)n);
-            for (ssize_t i = 0; i < n; i++) {
+            ssize_t nr = read(fd, buf, sizeof buf);
+            if (nr <= 0) { sbdMark("loop: read end n=%ld errno=%d", (long)nr, errno); break; }
+            for (ssize_t i = 0; i < nr; i++) {
                 char c = buf[i];
                 if (c == '\n') {
                     line[len] = 0;
-                    if (len > 0) {
-                        @autoreleasepool {
-                            NSData *d = [NSData dataWithBytes:line length:len];
-                            id obj = [NSJSONSerialization JSONObjectWithData:d options:0 error:NULL];
-                            if ([obj isKindOfClass:[NSDictionary class]]) {
-                                NSDictionary *req = (NSDictionary *)obj;
-                                NSString *op = req[@"op"];
-                                if ([op isEqualToString:@"exec"]) {
-                                    sbdRunExec(fd, req);
-                                } else if ([op isEqualToString:@"say"]) {
-                                    NSString *t = req[@"text"];
-                                    if ([t isKindOfClass:[NSString class]] && t.length) {
-                                        SBTTSSpeak(t.UTF8String);
-                                        sbdWrObj(fd, @{ @"op": @"sayres", @"id": req[@"id"] ?: @0 });
-                                    }
-                                } else if ([op isEqualToString:@"ping"]) {
-                                    sbdWrObj(fd, @{ @"op": @"pong", @"ver": @"1.8.167" });
-                                } else if ([op isEqualToString:@"welcome"]) {
-                                    sbdMark("loop: registered %s", line);
-                                }
-                            }
-                        }
+                    if (len > 0 && strstr(line, "\"op\":\"exec\"")) {
+                        sbdRunExec(fd, line);
                     }
                     len = 0;
                     continue;
@@ -240,13 +251,13 @@ static void sbdServeLoop(void) {
 
 static void *sbdServeThread(void *p) {
     (void)p;
+    sbdMark("thread: enter");
     sbdServeLoop();
     return NULL;
 }
 
 void SBDServeStart(void) {
-    sbdMark("start: enter");
-    if (__sync_lock_test_and_set(&g_serveRun, 1)) { sbdMark("start: already"); return; }   // 已经在跑
+    if (__sync_lock_test_and_set(&g_serveRun, 1)) return;   // 已经在跑
     pthread_t th;
     pthread_attr_t at;
     pthread_attr_init(&at);
