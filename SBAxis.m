@@ -1708,6 +1708,87 @@ static void axSetText(const char *target, const char *text) {
     }
 }
 
+// 1.8.129：往「当前焦点元素」直接写文字，给 input_text 工具用。
+//
+// 和 axSetText 的关键区别（那两条路都实测崩过，必须绕开）：
+//   - 不枚举 children（axCopy(app, 3015) 那种遍历 = 1.8.114 拖死 SpringBoard 的元凶）
+//   - 不查前台 pid（axFrontApp → _accessibilityFrontMostApplication = 1.8.119 卡死的元凶）
+// 只做三步：AXUIElementCreateSystemWide → AXFocusedUIElement → AXUIElementSetAttributeValue。
+// 只取一个元素、只改一个属性，不平移树。整个函数跑在 ax 线程，绝不在 Agent 线程调。
+static void axTypeIntoFocus(const char *text) {
+    axResolve();
+    if (!text || !*text) {
+        SBLogSync("TYPE usage: typefocus <文字>");
+        return;
+    }
+    if (!g_axSysCreate || !g_axCopyAttr || !g_axSetAttr) {
+        SBLogSync("TYPE fail no-sym sw=%d copy=%d set=%d",
+                  g_axSysCreate ? 1 : 0, g_axCopyAttr ? 1 : 0, g_axSetAttr ? 1 : 0);
+        FILE *f0 = fopen(AX_ACT_FILE, "w");
+        if (f0) { fprintf(f0, "{\"ok\":0,\"reason\":\"no-sym\"}\n"); fclose(f0); }
+        return;
+    }
+
+    AXEl sw = g_axSysCreate();
+    if (!sw) {
+        SBLogSync("TYPE fail no-systemwide");
+        FILE *f0 = fopen(AX_ACT_FILE, "w");
+        if (f0) { fprintf(f0, "{\"ok\":0,\"reason\":\"no-systemwide\"}\n"); fclose(f0); }
+        return;
+    }
+
+    CFStringRef kFocus = axStr("AXFocusedUIElement");
+    CFTypeRef focused = NULL;
+    int rc = -999;
+    @try { rc = g_axCopyAttr(sw, kFocus, &focused); } @catch (NSException *e) { (void)e; rc = -997; }
+    if (kFocus) CFRelease(kFocus);
+    CFRelease(sw);
+
+    if (rc != 0 || !focused) {
+        SBLogSync("TYPE fail no-focus rc=%d", rc);
+        FILE *f0 = fopen(AX_ACT_FILE, "w");
+        if (f0) { fprintf(f0, "{\"ok\":0,\"reason\":\"no-focus\",\"rc\":%d}\n", rc); fclose(f0); }
+        return;
+    }
+
+    char role[80] = { 0 };
+    int fpid = 0;
+    if (g_axGetPid) {
+        @try { g_axGetPid((AXEl)focused, &fpid); } @catch (NSException *e) { (void)e; fpid = 0; }
+    }
+
+    CFStringRef kRole = axStr("AXRole");
+    CFTypeRef roleV = NULL;
+    @try { g_axCopyAttr((AXEl)focused, kRole, &roleV); } @catch (NSException *e) { (void)e; }
+    if (kRole) CFRelease(kRole);
+    if (roleV && CFGetTypeID(roleV) == CFStringGetTypeID()) {
+        CFStringGetCString((CFStringRef)roleV, role, (CFIndex)sizeof role, kCFStringEncodingUTF8);
+    }
+    if (roleV) CFRelease(roleV);
+
+    int ok = 0;
+    int wrc = -999;
+    if (strstr(role, "TextField") || strstr(role, "SearchField") || strstr(role, "TextView")) {
+        CFStringRef kVal = axStr("AXValue");
+        CFStringRef val = axStr(text);
+        @try { wrc = g_axSetAttr((AXEl)focused, kVal, (CFTypeRef)val); } @catch (NSException *e) { (void)e; wrc = -997; }
+        if (kVal) CFRelease(kVal);
+        if (val) CFRelease(val);
+        ok = (wrc == 0);
+    } else {
+        SBLogSync("TYPE skip role=%s", role[0] ? role : "?");
+    }
+    CFRelease(focused);
+
+    SBLogSync("TYPE done ok=%d role=%s pid=%d rc=%d", ok, role[0] ? role : "?", fpid, wrc);
+    FILE *f = fopen(AX_ACT_FILE, "w");
+    if (f) {
+        fprintf(f, "{\"ok\":%d,\"reason\":\"%s\",\"pid\":%d,\"role\":\"%s\",\"rc\":%d}\n",
+                ok, ok ? "typed" : (role[0] ? "bad-role" : "no-role"), fpid, role, wrc);
+        fclose(f);
+    }
+}
+
 static void axAct(const char *target, const char *label) {
     char comm[64] = { 0 };
     int pid = 0;
@@ -2766,6 +2847,15 @@ static int axHandleLine(char *line) {
         while (*rest == ' ') rest++;
         if (target[0] && rest[0]) axQuery(target, rest, isTap);
         else SBLogSync("FQ usage: %s <app名或pid> label=子串[&traits=..][&region=x1,y1,x2,y2][&idx=N]", isTap ? "tapq" : "findq");
+        return 1;
+    }
+
+    if (!strncmp(op, "typefocus ", 10)) {
+        // 1.8.129：typefocus <文字>，往当前焦点元素写值（不遍历、不查前台）
+        const char *rest = op + 10;
+        while (*rest == ' ') rest++;
+        if (*rest) axTypeIntoFocus(rest);
+        else SBLogSync("TYPE usage: typefocus <文字>");
         return 1;
     }
 
