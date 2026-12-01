@@ -1138,6 +1138,12 @@ static void sbFreshRun(void *p) {
     if (!t) { SBMsgC(conn, "release"); SBSpeakFreshClear(); return; }
     // 1.8.150：_startUIRequestWithText: 实测走 Breadcrumb 源（requestSource=20），
     // Siri 只弹 1 秒面板就收，根本不发 assistantd 请求，也就没有 AddViews 可改写。
+    // 1.8.151：文本源请求默认 shouldSpeak=NO。起请求前先扳成 YES，
+    // 否则 Siri 只把结果上屏、不念（这也是 fresh 第一版改写成功但完全静音的原因）。
+    if (SBHasSelC(conn, "_setShouldSpeak:")) {
+        ((void (*)(id, SEL, BOOL))p_send)(conn, sel_registerName("_setShouldSpeak:"), YES);
+        SBLogSync("FRESH shouldSpeak=YES");
+    }
     // startRequestWithText: 是标准文本请求入口，会自己建 requestInfo（Text 源）。
     if (SBHasSelC(conn, "startRequestWithText:")) {
         SBLogSync("FRESH fire text gen=%d", gen);
