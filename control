@@ -1,8 +1,8 @@
 Package: com.doubao.siribridge
 Name: SiriBridge
-Version: 1.8.126
+Version: 1.8.127
 Architecture: iphoneos-arm64e
-Description: Siri AI bridge - fix ocr_screen zh-Hans language (1.8.126)
+Description: Siri AI bridge - ocr_screen dump ocr.json for audit (1.8.127)
 Maintainer: doubao
 Author: doubao
 Section: Tweaks
