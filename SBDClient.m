@@ -12,11 +12,55 @@
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/time.h>
+#include <sys/stat.h>
+#include <spawn.h>
+#include <signal.h>
+#include <fcntl.h>
 #include <unistd.h>
 #include <string.h>
 #include <errno.h>
+#include <stdio.h>
 
 #define SBD_SOCK_PATH "/var/mobile/Library/SiriBridge/sbd.sock"
+#define SBD_BIN       "/var/jb/usr/libexec/sbd"
+#define SBD_PIDFILE   "/var/mobile/Library/SiriBridge/sbd.pid"
+#define SBD_OUT_PATH  "/var/mobile/Library/SiriBridge/sbd.out"
+#define SBD_ERR_PATH  "/var/mobile/Library/SiriBridge/sbd.err"
+
+extern char **environ;
+
+// 0.1.2：daemon 不再依赖 launchd。RootHide 下从 SSH 手工 bootstrap 只会落到 user/501
+// 域，进程被套沙箱，mkdir/bind 全 EPERM；而 SpringBoard 无沙箱，由它 posix_spawn 出来的
+// 子进程能正常写 /var/mobile。这里负责「不在就拉起来」，Restart 由 SpringBoard 每次启动兜。
+static int sbdAlive(void) {
+    FILE *f = fopen(SBD_PIDFILE, "r");
+    if (!f) return 0;
+    int pid = 0;
+    if (fscanf(f, "%d", &pid) != 1) pid = 0;
+    fclose(f);
+    if (pid <= 0) return 0;
+    return kill(pid, 0) == 0;
+}
+
+int SBDSpawn(void) {
+    if (sbdAlive()) {
+        SBLogSync("SBD spawn skip (alive)");
+        return 1;
+    }
+
+    posix_spawn_file_actions_t fa;
+    posix_spawn_file_actions_init(&fa);
+    posix_spawn_file_actions_addopen(&fa, 1, SBD_OUT_PATH, O_WRONLY | O_CREAT | O_APPEND, 0644);
+    posix_spawn_file_actions_addopen(&fa, 2, SBD_ERR_PATH, O_WRONLY | O_CREAT | O_APPEND, 0644);
+
+    char *argv[] = { (char *)SBD_BIN, NULL };
+    pid_t pid = 0;
+    int rc = posix_spawn(&pid, SBD_BIN, &fa, NULL, argv, environ);
+    posix_spawn_file_actions_destroy(&fa);
+
+    SBLogSync("SBD spawn rc=%d pid=%d errno=%d", rc, (int)pid, rc == 0 ? 0 : errno);
+    return rc == 0;
+}
 
 static int sbdConnect(int timeoutMs) {
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
