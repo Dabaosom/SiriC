@@ -213,7 +213,17 @@ int SBAdParse(const char *respJson, char *out, int outSz) {
     if (!root) { SBLogSync("AD parse fail"); return 0; }
 
     id choices = adGet1(root, "objectForKey:", SBStr("choices"));
-    if (!choices) { SBLogSync("AD no choices"); return 0; }
+    if (!choices) {
+        // 2026-12-01：把错误体打出来。之前只有一句 "no choices"，400 和空响应在日志里
+        // 长得一模一样，排查一轮才发现是 tools[] 缓冲装不下被截断。以后 API 报什么，直接可见。
+        char eb[320];
+        size_t rl = strlen(respJson);
+        int en = (int)(rl < sizeof eb - 1 ? rl : sizeof eb - 1);
+        memcpy(eb, respJson, (size_t)en);
+        eb[en] = 0;
+        SBLogSync("AD no choices body=%s", eb);
+        return 0;
+    }
     unsigned long nc = ((unsigned long (*)(id, SEL))objc_msgSend)(choices, sel_registerName("count"));
     if (!nc) return 0;
     id ch0 = ((id (*)(id, SEL, unsigned long))objc_msgSend)(choices, sel_registerName("objectAtIndex:"), 0UL);
