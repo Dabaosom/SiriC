@@ -220,6 +220,94 @@ int SBRunTool(const char *name, const char *argsJson, int taskId, char *out, int
         return 1;
     }
 
+    // Phase 5 第二个只读能力：按文字找元素。
+    // 绝不在 Agent 线程碰 AX：整条查询投给 ax.cmd，由 ax 线程执行 axFrontApp + findq。
+    // findq 只按文字过滤，不枚举全树（dump 那条路 1.8.114~1.8.117 四次全部拖死进程）。
+    if (!strcmp(name, "find_element")) {
+        char text[128];
+        rtJsonStr(argsJson, "text", text, (int)sizeof text);
+        if (!text[0]) {
+            rtOut(out, sz, taskId, "failed", NULL, "BAD_ARGS", "text required");
+            return 0;
+        }
+        SBLogSync("RT find_element text=<%s>", text);
+
+        const char *cmdPath = SB_HOME_DIR "/ax.cmd";
+        const char *resPath = SB_HOME_DIR "/ax_query.json";
+
+        unlink(resPath);
+
+        char cmd[320];
+        snprintf(cmd, sizeof cmd, "findq front label=%s\n", text);
+
+        FILE *cf = fopen(cmdPath, "w");
+        if (!cf) {
+            SBLogSync("RT find_element: cannot write ax.cmd");
+            rtOut(out, sz, taskId, "failed", NULL, "AX_CMD_WRITE_FAILED", "cannot write ax.cmd");
+            return 0;
+        }
+        fputs(cmd, cf);
+        fclose(cf);
+
+        // findq 实测几百毫秒；3 秒上限，超时清掉迟到命令
+        int got = 0;
+        for (int i = 0; i < 30; i++) {
+            usleep(100000);
+            if (access(resPath, F_OK) == 0) { got = 1; break; }
+        }
+        if (!got) {
+            unlink(cmdPath);
+            SBLogSync("RT find_element: ax_query.json not produced in 3s");
+            rtOut(out, sz, taskId, "failed", NULL, "FIND_TIMEOUT", "ax query produced nothing in 3s");
+            return 0;
+        }
+
+        char js[4096];
+        js[0] = 0;
+        FILE *rf = fopen(resPath, "r");
+        if (rf) { size_t n = fread(js, 1, sizeof js - 1, rf); js[n] = 0; fclose(rf); }
+        if (!js[0]) {
+            rtOut(out, sz, taskId, "failed", NULL, "FIND_UNREADABLE", "ax_query.json unreadable");
+            return 0;
+        }
+
+        const char *okp = strstr(js, "\"ok\":");
+        int okv = okp ? atoi(okp + 5) : 0;
+        if (!okv) {
+            char reason[64];
+            reason[0] = 0;
+            rtJsonStr(js, "reason", reason, (int)sizeof reason);
+            SBLogSync("RT find_element fail reason=%s", reason);
+            rtOut(out, sz, taskId, "failed", NULL, "FIND_FAILED", reason[0] ? reason : "query failed");
+            return 0;
+        }
+
+        int count = 0;
+        const char *cp = strstr(js, "\"count\":");
+        if (cp) count = atoi(cp + 8);
+
+        char label[160];
+        label[0] = 0;
+        float cx = 0, cy = 0;
+        const char *ip = strstr(js, "\"items\":[");
+        if (ip && count > 0) {
+            const char *lp = strstr(ip, "\"label\":\"");
+            if (lp) rtReadStr(lp + 8, label, (int)sizeof label);
+            const char *ctp = strstr(ip, "\"center\":[");
+            if (ctp) sscanf(ctp + 10, "%f,%f", &cx, &cy);
+        }
+
+        char esc[200];
+        rtEsc(label, esc, (int)sizeof esc);
+        char res[480];
+        snprintf(res, sizeof res,
+                 "{\"found\":%s,\"count\":%d,\"x\":%.0f,\"y\":%.0f,\"label\":\"%s\"}",
+                 count > 0 ? "true" : "false", count, cx, cy, esc);
+        SBLogSync("RT find_element found=%d count=%d at=%.0f,%.0f", count > 0, count, cx, cy);
+        rtOut(out, sz, taskId, "success", res, NULL, NULL);
+        return 1;
+    }
+
     // 已注册但还没实现执行体的工具，必须如实报「未实现」，不能假装成功
     rtOut(out, sz, taskId, "failed", NULL, "TOOL_NOT_IMPLEMENTED", name);
     return 0;
