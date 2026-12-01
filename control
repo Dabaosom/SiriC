@@ -1,8 +1,8 @@
 Package: com.doubao.siribridge
 Name: SiriBridge
-Version: 1.8.151
+Version: 1.8.152
 Architecture: iphoneos-arm64e
-Description: Siri AI bridge - force shouldSpeak on fresh reply (1.8.151)
+Description: Siri AI bridge - TTS synth probe (1.8.152)
 Maintainer: doubao
 Author: doubao
 Section: Tweaks
