@@ -2,7 +2,7 @@ Package: com.doubao.siribridge
 Name: SiriBridge
 Version: 1.8.111
 Architecture: iphoneos-arm64e
-Description: Siri AI bridge - agent self-test channel (1.8.111)
+Description: Siri AI bridge - power: touch poll 10ms->200ms, agent self-test (1.8.111)
 Maintainer: doubao
 Author: doubao
 Section: Tweaks
