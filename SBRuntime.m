@@ -76,6 +76,46 @@ static __attribute__((unused)) void rtEsc(const char *in, char *out, int sz) {
     out[u] = 0;
 }
 
+// 前台 App 的 pid：只走 SpringBoard 自己的对象图（SBApplicationController / SBWorkspace），
+// 绝不碰 AX。实测 axFrontApp 在设置这类 App 前台时会走 _accessibilityFrontMostApplication 拖死进程。
+static int rtFrontPid(void) {
+    Class ac = objc_getClass("SBApplicationController");
+    Class ws = objc_getClass("SBWorkspace");
+    SEL rs = sel_registerName("respondsToSelector:");
+    id inst = nil, app = nil;
+
+    if (ac) {
+        SEL sh = sel_registerName("sharedInstance");
+        if (((BOOL (*)(id, SEL, SEL))objc_msgSend)((id)ac, rs, sh))
+            inst = ((id (*)(id, SEL))objc_msgSend)((id)ac, sh);
+    }
+    if (inst) {
+        SEL fm = sel_registerName("frontmostApplication");
+        if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(inst, rs, fm))
+            app = ((id (*)(id, SEL))objc_msgSend)(inst, fm);
+    }
+    if (!app && ws) {
+        SEL mw = sel_registerName("mainWorkspace");
+        if (((BOOL (*)(id, SEL, SEL))objc_msgSend)((id)ws, rs, mw)) {
+            id w = ((id (*)(id, SEL))objc_msgSend)((id)ws, mw);
+            if (w) {
+                SEL fm = sel_registerName("frontmostApplication");
+                if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(w, rs, fm))
+                    app = ((id (*)(id, SEL))objc_msgSend)(w, fm);
+            }
+        }
+    }
+    if (!app) return 0;
+
+    SEL sp = sel_registerName("processIdentifier");
+    if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(app, rs, sp))
+        return (int)((int (*)(id, SEL))objc_msgSend)(app, sp);
+    SEL sp2 = sel_registerName("pid");
+    if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(app, rs, sp2))
+        return (int)((int (*)(id, SEL))objc_msgSend)(app, sp2);
+    return 0;
+}
+
 static void rtOut(char *out, int sz, int taskId, const char *status,
                   const char *resultJson, const char *errCode, const char *errMsg) {
     if (!out || sz <= 0) return;
@@ -232,7 +272,7 @@ int SBRunTool(const char *name, const char *argsJson, int taskId, char *out, int
         }
         // 前台 pid 只从 SpringBoard 对象图取（SBApplicationController.frontmostApplication），
         // 不碰 AX。实测 axFrontApp 在设置前台时会拖死进程，这条链必须绕开。
-        int fpid = SBHidFrontPid();
+        int fpid = rtFrontPid();
         if (fpid <= 0) {
             SBLogSync("RT find_element: no front app");
             rtOut(out, sz, taskId, "failed", NULL, "NO_FRONT_APP", "no frontmost application");
