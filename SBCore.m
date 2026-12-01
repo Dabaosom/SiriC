@@ -433,6 +433,8 @@ void SBTaskReset(const char *why);
 // 新一句用户话进来时先弃掉上一轮：作废在途答案、取消网络、放行回执、清 busy。
 // 用户接着说「今天几号」这类原生问题时，上一轮 AI 的答案不能再补进来。
 void SBAbandonTurn(const char *why) {
+    // 1.8.155：新一句话进来，先把还没念完的播报掐掉，别和这轮的回复叠音。
+    SBTTSSpeakStop();
     if (g_busy || g_reqBusy) {
         SBLogSync("TURN abandon (%s) busy=%d req=%d", why ? why : "-", g_busy ? 1 : 0, g_reqBusy ? 1 : 0);
         SBNetCancel();
@@ -994,16 +996,20 @@ static void sbSayRun(void *p) {
     SBLogSync("SAY %s", j->text);
     id t = SBStr(j->text);
     if (t) {
-        // 1.8.148：面板不在恰恰是长任务的常态，也正是 fresh 要处理的场景。
-        // 老逻辑里 sbResGate 在 siri=0 时返回 0 并直接 flush，等于把长任务的播报整个丢掉。
+        // 1.8.155：先本地念出来 —— 这是唯一稳定出声的通道。
+        // Siri 的回复语音来自服务端音频，客户端注入/改写的文本永远没有对应音频
+        // （1.8.148~1.8.151 反复验证：改写成 AddViews 一样静音）。
+        // 本地 AVSpeechSynthesizer 合成正常，只差音频会话，1.8.154 已实测出声。
+        SBTTSSpeak(j->text);
+        // 再决定要不要上屏（面板不在时上屏本来就难，文字也已在结果仓里）
         if (!SBSiriVisible()) {
-            sbResKeep(g_taskId, j->text, "say");   // 仍入库，后续补显也有据可依
-            SBLogSync("SAY fresh nopanel len=%lu", (unsigned long)strlen(j->text));
-            SBSpeakFresh(j->conn, j->text);
+            sbResKeep(g_taskId, j->text, "say");
+            SBLogSync("SAY screen nopanel len=%lu", (unsigned long)strlen(j->text));
+            id cmd = SBAceAddViews(t);
+            if (cmd) SBSubmitAce(cmd, j->conn);
         } else if (sbResGate(g_taskId, j->text, "say")) {
             sbResReplayPending(j->conn);   // 1.8.80：先把欠着的那条补显
-            // 1.8.148：先抢「入站改写」通道 —— 原生 AddViews 还扣着就直接换内容放行，
-            // 走原生渲染 + 原生 TTS，这是唯一会念出来的路径（结账后提交只上屏，见 1.8.96 注）。
+            // 面板还在：能直接改写原生那条就改写，屏幕上更自然
             if (SBObsHeldAlive()) {
                 id t2 = SBStr(j->text);
                 if (t2 && SBObsRewriteHeld(t2, t2)) {
@@ -1013,11 +1019,11 @@ static void sbSayRun(void *p) {
                     free(j);
                     return;
                 }
-                SBLogSync("SAY rewrite miss -> fresh");
+                SBLogSync("SAY rewrite miss");
             }
-            // 扣件已不在：这一轮早就被 12 秒兜底放行了，另起一轮播报请求。
-            SBLogSync("SAY fresh panel len=%lu", (unsigned long)strlen(j->text));
-            SBSpeakFresh(j->conn, j->text);
+            SBLogSync("SAY screen panel len=%lu", (unsigned long)strlen(j->text));
+            id cmd = SBAceAddViews(t);
+            if (cmd) SBSubmitAce(cmd, j->conn);
         } else {
             SBFlushHeldReply();
         }
