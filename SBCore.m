@@ -1014,6 +1014,7 @@ static void sbSayRun(void *p) {
                 id t2 = SBStr(j->text);
                 if (t2 && SBObsRewriteHeld(t2, t2)) {
                     SBLogSync("SAY rewrite ok gen=%d", j->gen);
+                    SBAISetPending(NO);   // 1.8.158：这一轮答完了，放开闸门
                     SBMsgC(j->conn, "release");
                     free(j->text);
                     free(j);
@@ -1031,6 +1032,7 @@ static void sbSayRun(void *p) {
         // 1.8.76：面板不在或重复 => 不提交到已结束的请求，结果已在仓里
         SBFlushHeldReply();
     }
+    SBAISetPending(NO);   // 1.8.158：收尾即放开闸门，别让下一轮被判 busy drop
     SBMsgC(j->conn, "release");
     free(j->text);
     free(j);
@@ -2144,10 +2146,15 @@ static void SBOnText(id text, id conn) {
     // 只有会话控制（打断/退下/手势）还留在本地，这是文档允许保留的「确定性约束」。
     if (!forceAI && SBAgentEnabled()) {
         unsigned long arid = SBRouteNextSeq();
+        // 1.8.158：Agent 接管 = 这一轮由我们答，必须立刻按住原生那条回答。
+        // 不设 pending 时 SBObserve 放行原生 SAUIAddViews，Siri 会先用服务端音频念一遍，
+        // 我们再本地念一遍 —— 用户听到的就是「两个回答一起」（实测 pend=0 那轮）。
+        SBAISetPending(YES);
         if (SBAgentStart(t, conn)) {
-            SBLogSync("RT #%lu <%s> -> agent", arid, t);
+            SBLogSync("RT #%lu <%s> -> agent hold", arid, t);
             return;
         }
+        SBAISetPending(NO);   // 起不来就放行，交回原生
         SBLogSync("RT #%lu agent start failed -> fallback", arid);
     }
     // 1.8.59：统一路由——只问一处，拿到「谁答 + 凭什么」，日志带请求序号。
