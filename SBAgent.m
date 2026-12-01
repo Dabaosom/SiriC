@@ -410,7 +410,9 @@ static void *agThread(void *p) {
     agHistPush(j->text, finalText);   // Phase 6：记下这一轮，下一轮「再试一次」才有东西可指
     if (finalText[0]) {
         if (j->conn) SBSayAsyncGen(finalText, j->conn, SBGenNow());
-        else SBLogSync("AGENT no conn, drop reply");
+        else { SBLogSync("AGENT no conn, drop reply"); SBAISetPending(NO); }
+    } else {
+        SBAISetPending(NO);   // 1.8.158：没有答案也要放开闸门，否则后面全被 busy drop
     }
 
     for (int k = 0; k < SB_AG_WIN; k++) free(rounds[k]);
