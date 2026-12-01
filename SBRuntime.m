@@ -273,6 +273,13 @@ int SBRunTool(const char *name, const char *argsJson, int taskId, char *out, int
         // 前台 pid 只从 SpringBoard 对象图取（SBApplicationController.frontmostApplication），
         // 不碰 AX。实测 axFrontApp 在设置前台时会拖死进程，这条链必须绕开。
         int fpid = rtFrontPid();
+        // 主屏时 frontmostApplication 会指回 SpringBoard 自己。绝不能拿它去查 AX：
+        // 1.8.10 的 matrix 80613（SpringBoard pid）就是这么被 watchdog 杀的。
+        if (fpid == (int)getpid()) {
+            SBLogSync("RT find_element: front is SpringBoard itself, skip AX");
+            rtOut(out, sz, taskId, "failed", NULL, "NO_FRONT_APP", "front is SpringBoard itself, no app UI to query");
+            return 0;
+        }
         if (fpid <= 0) {
             SBLogSync("RT find_element: no front app");
             rtOut(out, sz, taskId, "failed", NULL, "NO_FRONT_APP", "no frontmost application");
