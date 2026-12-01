@@ -125,8 +125,6 @@ void SBTTSSample(void);
 
 // Phase A：独立进程 sbd 握手（返回 1 = 拿到 pong）
 int SBDPing(char *out, int sz);
-// 0.1.2：sbd 不在运行时由 SpringBoard 派生一个（返回 1 = 已在跑或拉起成功）
-int SBDSpawn(void);
 // 1.6.25：冷却窗 —— AI 答案已提交，但系统自己的回答可能晚几百毫秒才下发，
 // 这段时间仍要吞，否则原生那句会叠在 AI 答案上；冷却期吞完立刻回执（不按住）。
 void SBCoolStart(double secs);
