@@ -1,8 +1,8 @@
 Package: com.doubao.siribridge
 Name: SiriBridge
-Version: 1.8.128
+Version: 1.8.129
 Architecture: iphoneos-arm64e
-Description: Siri AI bridge - fix shot race + pin 430x932 (1.8.128)
+Description: Siri AI bridge - +input_text (AX focus write) +swipe (1.8.129)
 Maintainer: doubao
 Author: doubao
 Section: Tweaks
