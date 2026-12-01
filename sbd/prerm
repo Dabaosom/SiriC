@@ -1,8 +1,7 @@
 #!/bin/sh
-# 卸载/升级前先停掉 daemon
+# 卸载/升级前先停掉 daemon（现在由 SpringBoard 派生，直接用 killall 收）
 set +e
-for P in /var/jb/Library/LaunchDaemons/com.doubao.siribridge.sbd.plist \
-         /Library/LaunchDaemons/com.doubao.siribridge.sbd.plist; do
-    [ -f "$P" ] && launchctl bootout system "$P" >/dev/null 2>&1
-done
+launchctl bootout system/com.doubao.siribridge.sbd >/dev/null 2>&1
+killall -9 sbd >/dev/null 2>&1
+rm -f /var/mobile/Library/SiriBridge/sbd.pid /var/mobile/Library/SiriBridge/sbd.sock
 exit 0
