@@ -1971,7 +1971,18 @@ static void axQuery(const char *target, const char *spec, int doTap) {
     }
 
     char comm[64] = { 0 };
-    int pid = axQTargetPid(target, comm, sizeof(comm));
+    int pid = 0;
+    // 1.8.118：target 允许写 front，表示「当前前台 App」。
+    // 交给 ax 线程自己解析，调用方（Runtime/Agent）不需要也不应该自己去碰 axFrontApp。
+    if (!strcmp(target, "front")) {
+        AXFront fr;
+        fr.pid = 0;
+        fr.bundle[0] = 0;
+        if (axFrontApp(&fr) == 0) pid = fr.pid;
+        SBLogSync("FQ target=front pid=%d bundle=%s", pid, fr.bundle);
+    } else {
+        pid = axQTargetPid(target, comm, sizeof(comm));
+    }
     SBLogSync("FQ start mode=%s target=%s pid=%d spec='%s'", mode, target, pid, spec);
     if (pid <= 0) {
         SBLogSync("FQ fail reason=no-pid target=%s", target);
