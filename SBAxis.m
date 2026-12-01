@@ -32,6 +32,7 @@
 #import <objc/runtime.h>
 #include <mach-o/dyld.h>
 #include <sys/sysctl.h>
+#include <dispatch/dispatch.h>
 
 #define AX_CMD_FILE  SB_HOME_DIR "/ax.cmd"
 #define AX_OUT_FILE  SB_HOME_DIR "/ax_out.json"
@@ -3078,6 +3079,56 @@ int SBAxisUITree(int limit, char *out, int sz) {
     }
     SBLogSync("AXT tree app=%s pid=%d total=%ld sent=%d partial=%d", fr.bundle, fr.pid, n, cnt, partial);
     return 1;
+}
+
+// ---------------------------------------------------------------- Phase 5 修正：等待侧超时
+// 单次 AX IPC 可能卡住几十秒甚至更久，函数内部检查时间戳打断不了「一次已经进去的阻塞调用」。
+// 所以整棵树丢给独立线程跑，调用侧只等固定时长，等不到就如实返回 TIMEOUT。
+// 这是第八章要求的「执行层必须有任务超时」——超时发生在等待方，而不是被等的一方。
+typedef struct {
+    int limit;
+    int rc;
+    char buf[2048];
+    dispatch_semaphore_t sem;
+} AXTreeJob;
+
+static void *axTreeJobThread(void *p) {
+    AXTreeJob *j = (AXTreeJob *)p;
+    if (!j) return NULL;
+    j->rc = SBAxisUITree(j->limit, j->buf, (int)sizeof j->buf);
+    if (j->sem) dispatch_semaphore_signal(j->sem);
+    return NULL;
+}
+
+int SBAxisUITreeWait(int limit, char *out, int sz, int timeoutMs) {
+    if (!out || sz <= 0) return 0;
+    out[0] = 0;
+    AXTreeJob *j = (AXTreeJob *)calloc(1, sizeof(AXTreeJob));
+    if (!j) { snprintf(out, (size_t)sz, "{\"ok\":0,\"reason\":\"NO_MEM\"}"); return 0; }
+    j->limit = limit;
+    j->sem = dispatch_semaphore_create(0);
+
+    pthread_t th;
+    if (!j->sem || pthread_create(&th, NULL, axTreeJobThread, j) != 0) {
+        SBLogSync("AXT wait: cannot start worker");
+        free(j);
+        snprintf(out, (size_t)sz, "{\"ok\":0,\"reason\":\"NO_THREAD\"}");
+        return 0;
+    }
+    pthread_detach(th);
+
+    long long ms = timeoutMs > 0 ? timeoutMs : 2000;
+    dispatch_time_t dt = dispatch_time(DISPATCH_TIME_NOW, ms * NSEC_PER_MSEC);
+    if (dispatch_semaphore_wait(j->sem, dt) != 0) {
+        // 超时：worker 还握着 j，绝不能 free，由它自己跑完（可能永远卡住，只赔一个线程）
+        snprintf(out, (size_t)sz, "{\"ok\":0,\"reason\":\"TIMEOUT\",\"ms\":%lld}", ms);
+        SBLogSync("AXT wait timeout %lldms, worker detached", ms);
+        return 0;
+    }
+    snprintf(out, (size_t)sz, "%s", j->buf[0] ? j->buf : "{\"ok\":0,\"reason\":\"EMPTY\"}");
+    int rc = j->rc ? 1 : 0;
+    free(j);
+    return rc;
 }
 
 
