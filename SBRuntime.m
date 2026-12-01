@@ -524,30 +524,19 @@ int SBRunTool(const char *name, const char *argsJson, int taskId, char *out, int
         return 1;
     }
 
-    // Phase 5 第五个模块：文本输入。
-    //
-    // 1.8.129 先走了 AX 写值（AXUIElementSetAttributeValue），实测不通：
-    //   AXFocusedUIElement 返回 kAXErrorNoValue(-25212)，AX 在本进程没被激活（client=0），
-    //   连焦点元素都取不到，不是实现问题，是这条路整个堵死。好在没崩。
-    // 1.8.130 改走「剪贴板 + 长按菜单 + 点粘贴」，全程不碰 AX：
-    //   写剪贴板 → 点一下输入框聚焦 → 长按唤出编辑菜单 → 截图 OCR 找「粘贴」→ 点它。
-    //   只用 tap / longpress / OCR 三个已验证能力。代价是慢（约 3 秒）且可能弹系统粘贴授权。
-    if (!strcmp(name, "input_text")) {
-        char text[256];
+
+    // Phase 5 第五个模块：写剪贴板。
+    // 只做一件事：把文字放进系统剪贴板。不自己长按、不自己找菜单。
+    // 1.8.130 试过把「写剪贴板→点→长按→找粘贴→点」全塞进一个工具，必然失败：
+    // 输入框一聚焦就上移，工具内部算的位置立刻失效，而 Agent 看不到中间过程、无法纠正。
+    // 按文档「给 AI 一套可靠的系统能力，让它自己决定如何完成」，这里只提供原子能力。
+    if (!strcmp(name, "set_clipboard")) {
+        char text[512];
         rtJsonStr(argsJson, "text", text, (int)sizeof text);
         if (!text[0]) {
             rtOut(out, sz, taskId, "failed", NULL, "BAD_ARGS", "text required");
             return 0;
         }
-        if (!SBTouchReady()) {
-            rtOut(out, sz, taskId, "failed", NULL, "TOUCH_NOT_READY", SBTouchStatus());
-            return 0;
-        }
-
-        double tx = 0, ty = 0;
-        int hasXY = rtJsonNum(argsJson, "x", &tx) && rtJsonNum(argsJson, "y", &ty);
-        if (!hasXY) { tx = 215; ty = 320; }
-
         Class PBC = objc_getClass("UIPasteboard");
         if (!PBC) {
             rtOut(out, sz, taskId, "failed", NULL, "PASTEBOARD_UNAVAILABLE", "UIPasteboard not found");
@@ -561,63 +550,46 @@ int SBRunTool(const char *name, const char *argsJson, int taskId, char *out, int
         @try {
             ((void (*)(id, SEL, id))objc_msgSend)(pb, sel_registerName("setString:"), SBStr(text));
         } @catch (id e) {
-            SBLogSync("RT input_text: setString threw");
+            SBLogSync("RT set_clipboard: setString threw");
             rtOut(out, sz, taskId, "failed", NULL, "CLIPBOARD_WRITE_FAILED", "setString threw");
             return 0;
         }
-        SBLogSync("RT input_text clip len=%d at %.0f,%.0f", (int)strlen(text), tx, ty);
-
-        // 先点一下让输入框拿到焦点，再长按唤出编辑菜单
-        SBTouchTap(tx, ty);
-        usleep(450000);
-        SBTouchLongPress(tx, ty, 800);
-        usleep(950000);
-
-        char ocrBuf[8192];
-        if (!rtShotAndOCR(ocrBuf, (int)sizeof ocrBuf, 60)) {
-            SBLogSync("RT input_text: shot/ocr failed");
-            rtOut(out, sz, taskId, "failed", NULL, "MENU_OCR_FAILED", "cannot capture edit menu");
-            return 0;
-        }
-
-        // 在 OCR 结果里逐条找「粘贴」/Paste，取同一条目的 x、y
-        double px = -1, py = -1;
-        char found[64] = { 0 };
-        const char *cur = ocrBuf;
-        while ((cur = strstr(cur, "\"text\":\"")) != NULL) {
-            cur += 8;
-            char item[128] = { 0 };
-            int n = 0;
-            while (*cur && *cur != '"' && n < 127) item[n++] = *cur++;
-            const char *endP = strstr(cur, "}");
-            const char *xp = strstr(cur, "\"x\":");
-            const char *yp = strstr(cur, "\"y\":");
-            if (endP && xp && yp && xp < endP && yp < endP &&
-                (strstr(item, "粘贴") || strstr(item, "粘貼") || strstr(item, "Paste"))) {
-                px = atof(xp + 4);
-                py = atof(yp + 4);
-                snprintf(found, sizeof found, "%s", item);
-                break;
-            }
-        }
-
-        if (px < 0) {
-            SBLogSync("RT input_text: no paste item in menu OCR");
-            rtOut(out, sz, taskId, "failed", NULL, "NO_PASTE_MENU",
-                  "long press menu has no paste item (maybe no focus, or menu blocked)");
-            return 0;
-        }
-
-        SBLogSync("RT input_text paste item '%s' at %.0f,%.0f", found, px, py);
-        SBTouchTap(px, py);
-        usleep(400000);
-
-        char etxt[300];
+        char etxt[600];
         rtEsc(text, etxt, (int)sizeof etxt);
-        char res[460];
+        char res[760];
+        snprintf(res, sizeof res, "{\"clipboard\":true,\"len\":%d,\"text\":\"%s\"}", (int)strlen(text), etxt);
+        SBLogSync("RT set_clipboard len=%d", (int)strlen(text));
+        rtOut(out, sz, taskId, "success", res, NULL, NULL);
+        return 1;
+    }
+
+    // Phase 5 第六个模块：长按。
+    // 和 tap 同一条 IOHID 队列，任意线程投递都安全。只报已投递，
+    // 编辑菜单是否真的弹出来，必须由调用方截图确认，执行层不自证成功。
+    if (!strcmp(name, "long_press")) {
+        double x = 0, y = 0;
+        if (!rtJsonNum(argsJson, "x", &x) || !rtJsonNum(argsJson, "y", &y)) {
+            rtOut(out, sz, taskId, "failed", NULL, "BAD_ARGS", "x and y required");
+            return 0;
+        }
+        int ms = 800;
+        double msv = 0;
+        if (rtJsonNum(argsJson, "ms", &msv) && msv >= 300 && msv <= 3000) ms = (int)msv;
+        if (!SBTouchReady()) {
+            rtOut(out, sz, taskId, "failed", NULL, "TOUCH_NOT_READY", SBTouchStatus());
+            return 0;
+        }
+        SBLogSync("RT long_press at %.0f,%.0f ms=%d", x, y, ms);
+        int rc = SBTouchLongPress(x, y, ms);
+        if (rc != 0) {
+            rtOut(out, sz, taskId, "failed", NULL, "TOUCH_QUEUE_FULL", "touch queue full");
+            return 0;
+        }
+        usleep((useconds_t)(ms * 1000 + 200000));
+        char res[260];
         snprintf(res, sizeof res,
-                 "{\"typed\":true,\"text\":\"%s\",\"via\":\"clipboard+menu\",\"paste_at\":[%.0f,%.0f],\"note\":\"已点粘贴，是否生效需截图确认\"}",
-                 etxt, px, py);
+                 "{\"dispatched\":true,\"x\":%.0f,\"y\":%.0f,\"ms\":%d,\"note\":\"已投递长按，菜单是否出现需截图确认\"}",
+                 x, y, ms);
         rtOut(out, sz, taskId, "success", res, NULL, NULL);
         return 1;
     }
