@@ -1,27 +1,31 @@
 #!/bin/sh
-# sbd 安装后不再走 launchd。
-# 原因：RootHide 下从普通会话 bootstrap 只会落到 user/<uid> 域，进程被套沙箱，
-# mkdir /var/mobile/Library/SiriBridge 与 bind socket 全部 EPERM，表现为 exit 1。
-# 现在改由 SpringBoard（无沙箱）在启动 6 秒后 posix_spawn 拉起，这里只清理旧实例。
+# sbd 安装后由 launchd 托管（plist 已在 layout 里，rootless 路径由设备自动解析）。
+#
+# 踩过的坑，写在这里免得下次再撞：
+#   1) plist 里 Program 不能写 /var/jb/usr/libexec/sbd —— roothide 的 patcher 会再补一层
+#      前缀，变成不存在的路径，launchd 直接 78 退出。写 /usr/libexec/sbd 即可。
+#   2) 从 SSH 会话 bootstrap 只会落到 user/<uid> 域，进程被套沙箱，写 /var/mobile 全 EPERM。
+#      二进制本身带上 platform-application / no-sandbox / no-container 后就能正常跑，
+#      HOME 也会落到真实的 /var/mobile。
+#   3) 不再往 /var/mobile 复制 sbd.bin：SpringBoard 沙箱不允许 exec 它（EPERM）。
 set +e
 
-launchctl bootout system/com.doubao.siribridge.sbd >/dev/null 2>&1
-killall -9 sbd >/dev/null 2>&1
-
-mkdir -p /var/mobile/Library/SiriBridge
-chown mobile:mobile /var/mobile/Library/SiriBridge 2>/dev/null
-rm -f /var/mobile/Library/SiriBridge/sbd.pid /var/mobile/Library/SiriBridge/sbd.sock
-
-# SpringBoard 的沙箱解析不到 /var/jb/usr/libexec 这条越狱路径（posix_spawn 直接 ENOENT），
-# 所以复制一份到 /var/mobile 下，由插件从那里派生。
-for SRC in /var/jb/usr/libexec/sbd /usr/libexec/sbd; do
-    if [ -f "$SRC" ]; then
-        cp -f "$SRC" /var/mobile/Library/SiriBridge/sbd.bin
-        chown mobile:mobile /var/mobile/Library/SiriBridge/sbd.bin 2>/dev/null
-        chmod 0755 /var/mobile/Library/SiriBridge/sbd.bin
-        echo "sbd: staged $SRC"
+for P in /var/jb/Library/LaunchDaemons/com.doubao.siribridge.sbd.plist \
+         /Library/LaunchDaemons/com.doubao.siribridge.sbd.plist; do
+    if [ -f "$P" ]; then
+        launchctl bootout system "$P" >/dev/null 2>&1
+        launchctl bootstrap system "$P" >/dev/null 2>&1 || launchctl load -w "$P" >/dev/null 2>&1
+        echo "sbd: bootstrap $P"
         break
     fi
 done
+
+mkdir -p /var/mobile/Library/SiriBridge
+chown mobile:mobile /var/mobile/Library/SiriBridge 2>/dev/null
+
+# 清掉上一版遗留的无效副本与运行时残留
+rm -f /var/mobile/Library/SiriBridge/sbd.bin
+rm -f /var/mobile/Library/SiriBridge/sbd.pid
+rm -f /var/mobile/Library/SiriBridge/sbd.sock
 
 exit 0
