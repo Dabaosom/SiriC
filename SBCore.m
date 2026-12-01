@@ -2523,12 +2523,8 @@ static void SBBoot(void) {
     }
     SBLog("BOOT done");
     // 1.8.162：去掉启动自播（原先 BOOT 后 6 秒会念一句测试音，注销/重启都会响一次）。
-    // Phase A：独立进程握手。sbd 改由本进程派生 —— launchd 在 RootHide 手动注册会落到
-    // user 域，被套上沙箱后写 /var/mobile 一律 EPERM（实测 exit 1）；SpringBoard 无沙箱，
-    // 由它 spawn 出来的 sbd 才能正常建 socket 与写日志。随后 ping 验证跨进程链路。
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{ SBDSpawn(); });
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10 * NSEC_PER_SEC)),
+    // 1.8.165：daemon 由 launchd 托管（runs=1 / never exited），插件侧不再派生，只做握手。
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(9 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{
         char rb[512];
         rb[0] = 0;
