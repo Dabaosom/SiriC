@@ -25,7 +25,21 @@
 #define SBD_HOME        "/var/mobile/Library/SiriBridge"
 #define SBD_SOCK_PATH   SBD_HOME "/sbd.sock"
 #define SBD_LOG_PATH    SBD_HOME "/sbd.log"
-#define SBD_VER         "0.1.0"
+#define SBD_VER         "0.1.1"
+
+// 0.1.1：路径不再是常量。RootHide 下 daemon 的 /var/mobile 可能落不到 SpringBoard
+// 看到的那份目录上，所以启动时逐候选试探，谁可写就用谁；同时把每个失败原因打到
+// stderr（launchd 的 StandardErrorPath 会收走），避免再出现「无日志 + exit 1」的黑盒。
+static char g_home[256] = SBD_HOME;
+static char g_sock[320] = SBD_SOCK_PATH;
+static char g_log[320]  = SBD_LOG_PATH;
+
+static void sbdSetHome(const char *p) {
+    strncpy(g_home, p, sizeof(g_home) - 1);
+    g_home[sizeof(g_home) - 1] = 0;
+    snprintf(g_sock, sizeof g_sock, "%s/sbd.sock", g_home);
+    snprintf(g_log,  sizeof g_log,  "%s/sbd.log",  g_home);
+}
 
 static time_t g_start = 0;
 static volatile int g_clients = 0;
@@ -46,10 +60,12 @@ static void sbdLog(const char *fmt, ...) {
     strftime(ts, sizeof ts, "%m-%d %H:%M:%S", &tm);
 
     pthread_mutex_lock(&g_logMx);
-    FILE *f = fopen(SBD_LOG_PATH, "a");
+    FILE *f = fopen(g_log, "a");
     if (f) {
         fprintf(f, "%s.%03d %s\n", ts, (int)(tv.tv_usec / 1000), buf);
         fclose(f);
+    } else {
+        fprintf(stderr, "SBD LOGFAIL %s errno=%d | %s\n", g_log, errno, buf);
     }
     pthread_mutex_unlock(&g_logMx);
 }
@@ -147,16 +163,42 @@ static void *sbdClientThread(void *arg) {
 int main(int argc, char **argv) {
     @autoreleasepool {
         g_start = time(NULL);
+        fprintf(stderr, "SBD start ver=%s pid=%d uid=%d euid=%d\n",
+                SBD_VER, getpid(), getuid(), geteuid());
 
-        mkdir(SBD_HOME, 0755);
+        const char *cands[] = {
+            "/var/mobile/Library/SiriBridge",
+            "/private/var/mobile/Library/SiriBridge",
+            "/var/jb/var/mobile/Library/SiriBridge",
+        };
+        int homeOk = 0;
+        for (unsigned i = 0; i < sizeof(cands) / sizeof(cands[0]); i++) {
+            int mr = mkdir(cands[i], 0755);
+            int me = errno;
+            sbdSetHome(cands[i]);
+            char probe[400];
+            snprintf(probe, sizeof probe, "%s/.probe", g_home);
+            FILE *pf = fopen(probe, "a");
+            int pe = errno;
+            int ok = (pf != NULL);
+            if (pf) { fclose(pf); unlink(probe); }
+            fprintf(stderr, "SBD try %s mkdir=%d(%d) probe=%s(%d)\n",
+                    cands[i], mr, me, ok ? "ok" : "fail", ok ? 0 : pe);
+            if (ok) { homeOk = 1; break; }
+        }
+        if (!homeOk) {
+            sbdSetHome(SBD_HOME);
+            fprintf(stderr, "SBD no writable home, fallback %s\n", g_home);
+        }
 
-        sbdLog("SBD boot ver=%s pid=%d uid=%d", SBD_VER, getpid(), getuid());
+        sbdLog("SBD boot ver=%s pid=%d uid=%d home=%s", SBD_VER, getpid(), getuid(), g_home);
 
         // 上一个实例的 socket 残留会让 bind 报 EADDRINUSE
-        unlink(SBD_SOCK_PATH);
+        unlink(g_sock);
 
         int ls = socket(AF_UNIX, SOCK_STREAM, 0);
         if (ls < 0) {
+            fprintf(stderr, "SBD socket fail errno=%d\n", errno);
             sbdLog("SBD socket fail errno=%d", errno);
             return 1;
         }
@@ -164,22 +206,25 @@ int main(int argc, char **argv) {
         struct sockaddr_un addr;
         memset(&addr, 0, sizeof addr);
         addr.sun_family = AF_UNIX;
-        strncpy(addr.sun_path, SBD_SOCK_PATH, sizeof(addr.sun_path) - 1);
+        strncpy(addr.sun_path, g_sock, sizeof(addr.sun_path) - 1);
 
         if (bind(ls, (struct sockaddr *)&addr, sizeof addr) < 0) {
-            sbdLog("SBD bind fail errno=%d", errno);
+            int be = errno;
+            fprintf(stderr, "SBD bind fail %s errno=%d\n", g_sock, be);
+            sbdLog("SBD bind fail %s errno=%d", g_sock, be);
             close(ls);
             return 1;
         }
         // 0666：SpringBoard 以 mobile 跑，daemon 若以别的身份跑也要能连上
-        chmod(SBD_SOCK_PATH, 0666);
+        chmod(g_sock, 0666);
 
         if (listen(ls, 16) < 0) {
+            fprintf(stderr, "SBD listen fail errno=%d\n", errno);
             sbdLog("SBD listen fail errno=%d", errno);
             close(ls);
             return 1;
         }
-        sbdLog("SBD listening %s", SBD_SOCK_PATH);
+        sbdLog("SBD listening %s", g_sock);
 
         for (;;) {
             int fd = accept(ls, NULL, NULL);
