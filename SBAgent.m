@@ -165,6 +165,7 @@ static void *agThread(void *p) {
     finalText[0] = 0;
     int ok = 0;
     const char *failWhy = NULL;
+    int overdue = 0;
 
     for (int step = 0; step < SB_AG_MAX_STEPS; step++) {
         char body[SB_AG_BODY_CAP];
@@ -190,6 +191,9 @@ static void *agThread(void *p) {
         // 只取第一个调用：Phase 4 要求「根据上一次结果决定下一次调用」，
         // 一次执行多个等于让模型提前把后面几步也猜完，结果驱动就不成立了。
         int nc = agScan(parsed, content, (int)sizeof content, ids, names, args, 1);
+        // 2026-12-01：方舟欠费是 HTTP 200 里包一个 AccountOverdueError，post rc 照样是 0。
+        // 单独认出来，否则用户只会听到笼统的「请求出错」，反复重试也只是重复同一句。
+        if (strstr(resp, "AccountOverdueError")) overdue = 1;
 
         if (nc <= 0) {
             if (content[0]) {
@@ -203,6 +207,12 @@ static void *agThread(void *p) {
             // （方舟的 InvalidParameter 是包在 HTTP 200 里回来的，post rc 也是 0）。
             // 旧代码在这里补一句「做完了。」并置 ok=1，属于文档第 479 行禁止的伪造成功。
             // 现在如实记失败，交给下面的收尾块再问一次，问不到就照实报。
+            if (overdue) {
+                SBLogSync("AGENT empty turn step=%d account overdue", step);
+                failWhy = "overdue";
+                SBAgTaskSet(taskId, SB_AG_FAILED, "account overdue");
+                break;
+            }
             SBLogSync("AGENT empty turn step=%d", step);
             failWhy = "empty turn";
             SBAgTaskSet(taskId, SB_AG_FAILED, "empty turn");
@@ -246,7 +256,7 @@ static void *agThread(void *p) {
     // 可界面明明已经变对了（搜索框填好、结果已出），等于用本地预算否定了已经发生的事实。
     // 这里补一次收尾调用：不带 tools、tool_choice=none，让 AI 基于已有历史说最后一句话。
     // 说什么由它自己判断，执行层不替它编。
-    if (!ok && !finalText[0]) {
+    if (!ok && !finalText[0] && !overdue) {
         char body[SB_AG_BODY_CAP];
         snprintf(body, sizeof body,
             "{\"model\":\"%s\",\"messages\":[%s],\"tools\":%s,\"tool_choice\":\"none\",\"max_tokens\":%lld}",
@@ -267,7 +277,9 @@ static void *agThread(void *p) {
 
     if (!ok && !finalText[0]) {
         SBAgTaskSet(taskId, SB_AG_FAILED, failWhy ? failWhy : "max steps");
-        if (failWhy && !strcmp(failWhy, "empty turn"))
+        if (failWhy && !strcmp(failWhy, "overdue"))
+            snprintf(finalText, sizeof finalText, "模型账号欠费了，得先去充个值才能继续。");
+        else if (failWhy && !strcmp(failWhy, "empty turn"))
             snprintf(finalText, sizeof finalText, "刚才没拿到结果，可能是请求出错了，要不要再试一次？");
         else
             snprintf(finalText, sizeof finalText, "这个任务我没走通。");
