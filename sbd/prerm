@@ -1,0 +1,8 @@
+#!/bin/sh
+# 卸载/升级前先停掉 daemon
+set +e
+for P in /var/jb/Library/LaunchDaemons/com.doubao.siribridge.sbd.plist \
+         /Library/LaunchDaemons/com.doubao.siribridge.sbd.plist; do
+    [ -f "$P" ] && launchctl bootout system "$P" >/dev/null 2>&1
+done
+exit 0
