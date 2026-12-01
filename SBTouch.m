@@ -105,6 +105,7 @@ typedef struct {
     int op;                 // 1=tap 2=swipe 3=long
     double x1, y1, x2, y2;
     int    ms;
+    int    owner;           // 1.8.145：提交时的控制权持有者，出队时校验
 } TCCmd;
 
 #define TC_QCAP 16
@@ -576,6 +577,15 @@ static void *tcThreadMain(void *p) {
         pthread_mutex_unlock(&g_lock);
 
         if (have) {
+            // 1.8.145：提交者已不是当前持有者 → 这条是过期的，丢掉。
+            // owner=0 表示此刻无人持锁（上一个任务刚交还），残留事件允许发完，
+            // 否则任务正常结束时最后一下点击会被自己丢掉。
+            int curOwner = SBGateOwner();
+            if (cmd.owner != SB_OWNER_NONE && curOwner != SB_OWNER_NONE && curOwner != cmd.owner) {
+                SBLogSync("TC drop stale owner=%s cur=%s",
+                          SBGateOwnerName(cmd.owner), SBGateOwnerName(curOwner));
+                continue;
+            }
             int rc = -1;
             if (cmd.op == 1) rc = tcDoTap(cmd.x1, cmd.y1);
             else if (cmd.op == 2) rc = tcDoSwipe(cmd.x1, cmd.y1, cmd.x2, cmd.y2, cmd.ms);
@@ -626,6 +636,9 @@ const char *SBTouchStatus(void) {
 
 static int tcEnqueue(TCCmd c) {
     int rc = 0;
+    // 1.8.145：入队时记下是谁提交的。之前队列只存动作不存归属，
+    // 两个任务的点击只能按到达顺序发出去，等于谁都能改屏幕。
+    c.owner = SBGateOwner();
     pthread_mutex_lock(&g_lock);
     int next = (g_qHead + 1) % TC_QCAP;
     if (next == g_qTail) rc = -1;          // 满
