@@ -37,14 +37,39 @@ static void avRel(id o) {
 static void avEsc(const char *s, char *o, int sz) {
     int j = 0;
     if (!o || sz <= 1) return;
-    for (int i = 0; s && s[i] && j < sz - 8; i++) {
+    for (int i = 0; s && s[i] && j < sz - 8; ) {
         unsigned char c = (unsigned char)s[i];
-        if (c == '"' || c == '\\') { o[j++] = '\\'; o[j++] = (char)c; }
-        else if (c == '\n') { o[j++] = '\\'; o[j++] = 'n'; }
-        else if (c == '\r') { o[j++] = '\\'; o[j++] = 'r'; }
-        else if (c == '\t') { o[j++] = '\\'; o[j++] = 't'; }
-        else if (c < 0x20)  { o[j++] = ' '; }
-        else o[j++] = (char)c;
+        if (c < 0x80) {
+            if (c == '"' || c == '\\') { o[j++] = '\\'; o[j++] = (char)c; }
+            else if (c == '\n') { o[j++] = '\\'; o[j++] = 'n'; }
+            else if (c == '\r') { o[j++] = '\\'; o[j++] = 'r'; }
+            else if (c == '\t') { o[j++] = '\\'; o[j++] = 't'; }
+            else if (c < 0x20)  { o[j++] = ' '; }
+            else o[j++] = (char)c;
+            i++;
+            continue;
+        }
+        // 2026-12-01：420 字节的 esc 缓冲按字节累加，会正好停在三字节汉字中间，
+        // 半个字符落进 ocr.json，再被拼进请求 body，方舟判 InvalidParameter 整轮拒掉
+        // （"运动星球全新升�" 就是这么来的）。这里只放行完整合法的多字节序列。
+        int need;
+        if ((c & 0xE0) == 0xC0) need = 1;
+        else if ((c & 0xF0) == 0xE0) need = 2;
+        else if ((c & 0xF8) == 0xF0) need = 3;
+        else need = -1;
+        int legal = (need >= 0) && (j + need < sz - 8);
+        if (legal) {
+            for (int k = 1; k <= need; k++) {
+                unsigned char c2 = (unsigned char)s[i + k];
+                if (!c2 || (c2 & 0xC0) != 0x80) { legal = 0; break; }
+            }
+        }
+        if (legal) {
+            for (int k = 0; k <= need; k++) o[j++] = s[i + k];
+            i += need + 1;
+        } else {
+            i++;   // 非法或放不下的残字直接丢，不写进 JSON
+        }
     }
     o[j] = 0;
 }
