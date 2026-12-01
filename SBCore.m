@@ -2522,9 +2522,10 @@ static void SBBoot(void) {
         }
     }
     SBLog("BOOT done");
-    // 1.8.152：TTS 合成探针。1.8.157 起改成音色试听：所有中文音色挨个念同一句。
+    // 1.8.159：只念一句验证音色（音色由 sbPickZhVoice 优选 premium > enhanced > compact）。
+    // 不做批量试听 —— 1.8.158 一次排 8 句把 SpringBoard 崩进安全模式，那条路废弃。
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{ SBTTSSample(); });
+                   dispatch_get_main_queue(), ^{ SBTTSTest(); });
     // 1.8.66：1.8.64/1.8.65 的"Siri 类枚举"实测会把 SpringBoard 打死（launchctl 显示 -9），
     // 全表扫类的路径整体移除。1.8.67 改成按名字精确探针，且只有 dumpcls 文件在时才跑。
     if (sbProbeRequested()) {
