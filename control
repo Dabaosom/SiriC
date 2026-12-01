@@ -1,8 +1,8 @@
 Package: com.doubao.siribridge
 Name: SiriBridge
-Version: 1.8.139
+Version: 1.8.140
 Architecture: iphoneos-arm64e
-Description: Siri AI bridge - budget 30 steps (1.8.139)
+Description: Siri AI bridge - utf8 guard + no fake success (1.8.140)
 Maintainer: doubao
 Author: doubao
 Section: Tweaks
