@@ -1,8 +1,8 @@
 Package: com.doubao.siribridge
 Name: SiriBridge
-Version: 1.8.117
+Version: 1.8.118
 Architecture: iphoneos-arm64e
-Description: Siri AI bridge - uitree via verified ax.cmd channel (1.8.117)
+Description: Siri AI bridge - scenic screenshot tool, ax tree dropped (1.8.118)
 Maintainer: doubao
 Author: doubao
 Section: Tweaks
