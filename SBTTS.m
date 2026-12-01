@@ -45,6 +45,27 @@ void SBTTSTest(void) {
     id u = ((id (*)(id, SEL, id))p_send)((id)utt, sel_registerName("speechUtteranceWithString:"), SBStr("测试一下"));
     if (!u) { SBLogSync("TTSP utt nil"); return; }
     if (zh) SBSetC(u, "setVoice:", zh);
+    // 1.8.154：音量拉满，排除 utterance 自身音量为 0
+    ((void (*)(id, SEL, float))p_send)(u, sel_registerName("setVolume:"), 1.0f);
+
+    // 1.8.154：先把音频会话打开。1.8.153 已证明「合成在跑、正常收尾」，
+    // 但一点声都没有 —— 典型的 session 没激活：引擎往一个没打开的通道里写。
+    Class asc = objc_getClass("AVAudioSession");
+    if (asc) {
+        id inst = ((id (*)(id, SEL))p_send)((id)asc, sel_registerName("sharedInstance"));
+        SBLogSync("TTSP as inst=%d", inst ? 1 : 0);
+        if (inst) {
+            id err = nil;
+            BOOL c1 = ((BOOL (*)(id, SEL, id, id *))p_send)(inst, sel_registerName("setCategory:error:"),
+                                                            SBStr("AVAudioSessionCategoryPlayback"), &err);
+            SBLogSync("TTSP as category=%d", (int)c1);
+            err = nil;
+            BOOL c2 = ((BOOL (*)(id, SEL, BOOL, id *))p_send)(inst, sel_registerName("setActive:error:"), YES, &err);
+            SBLogSync("TTSP as active=%d", (int)c2);
+        }
+    } else {
+        SBLogSync("TTSP no AVAudioSession");
+    }
 
     g_ttsSyn = SBMsgC(SBNewC("AVSpeechSynthesizer"), "retain");
     if (!g_ttsSyn) { SBLogSync("TTSP syn nil"); return; }
