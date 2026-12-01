@@ -82,7 +82,9 @@ static void sbWriteTextUnlocked(const char *s) {
         p_set(g_tokFlush, g_seq);
         p_post("com.doubao.tflush");
         g_seq++;
-        usleep(250000);
+        // 1.8.111：notify 通道从 250ms 降到 1s。日志主通道已经是文件（sb.log），
+        // 这条只是历史备份，没必要每秒唤醒 4 次。
+        usleep(1000000);
     }
 }
 
