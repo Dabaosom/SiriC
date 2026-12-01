@@ -63,6 +63,8 @@ BOOL SBOpenAppID(const char *bundleId);
 BOOL SBOpenURLString(const char *url);
 // 1.6.70：任意 scheme（weixin://）打开，不校验 http/https
 BOOL SBOpenSchemeURL(const char *url);
+// 1.8.132：App 内搜索的深链实现（工具 search_in_app 与旧 search 动词共用这一份）
+int SBExecDeepLinkSearch(const char *app, const char *kw, char *out, int sz);
 void SBSayAsync(const char *text, id conn);
 // 1.8.60：带轮次的异步回答，轮次变了就丢弃（防止上一轮的话塞进新窗口）
 void SBSayAsyncGen(const char *text, id conn, int gen);
