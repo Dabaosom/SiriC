@@ -14,6 +14,11 @@
 // 1.8.146：30 -> 50。实测「点一杯奶茶」在美团首页找入口就烧掉 20 步，
 // 下单流程本身还要 12 步以上，30 步必然走到一半断掉。50 步按每步 2 秒算约 100 秒。
 #define SB_AG_MAX_STEPS 50
+
+// 1.8.147：工具交互只保留最近几轮。messages 之前只增不减，每轮都把前面
+// 所有工具结果（含 ocr_screen 几千字节文字）整包重发，单步消耗从几千涨到 8000，
+// 一个 25 步的任务烧掉 36 万 token。窗口化后单步稳定在 4000 token 左右。
+#define SB_AG_WIN 2
 #define SB_AG_MSG_CAP   81920
 #define SB_AG_BODY_CAP  98304
 #define SB_AG_RESP_CAP  65536
@@ -221,18 +226,23 @@ static void *agThread(void *p) {
 
     SBAgTaskSet(taskId, SB_AG_THINKING, "");
 
-    char elems[SB_AG_MSG_CAP];
-    elems[0] = 0;
+    // 1.8.147：前缀（system + 会话历史 + 本轮问题）固定不变，
+    // 工具交互另存环形窗口，每步只拼最近 SB_AG_WIN 轮。
+    char prefix[SB_AG_MSG_CAP];
+    prefix[0] = 0;
     {
         char sysEsc[2400], usrEsc[1024], tmp[3600];
         agEscape(kAgSys, sysEsc, (int)sizeof sysEsc);
         agEscape(j->text, usrEsc, (int)sizeof usrEsc);
         snprintf(tmp, sizeof tmp, "{\"role\":\"system\",\"content\":\"%s\"}", sysEsc);
-        agAppend(elems, (int)sizeof elems, tmp);
-        agHistAppendJSON(elems, (int)sizeof elems);   // Phase 6：把最近几轮接在 system 后面
+        agAppend(prefix, (int)sizeof prefix, tmp);
+        agHistAppendJSON(prefix, (int)sizeof prefix);   // Phase 6：把最近几轮接在 system 后面
         snprintf(tmp, sizeof tmp, ",{\"role\":\"user\",\"content\":\"%s\"}", usrEsc);
-        agAppend(elems, (int)sizeof elems, tmp);
+        agAppend(prefix, (int)sizeof prefix, tmp);
     }
+    char elems[SB_AG_MSG_CAP];
+    char *rounds[SB_AG_WIN] = { 0 };
+    int rPos = 0, rN = 0;
 
     char tools[8192];
     SBRegToolsJSON(tools, (int)sizeof tools);
@@ -252,6 +262,14 @@ static void *agThread(void *p) {
                      "这个模型的免费额度已经用完（50万 token），换个模型或充值后再试。");
             break;
         }
+        // 每步重建：prefix + 最近 SB_AG_WIN 轮工具交互
+        snprintf(elems, sizeof elems, "%s", prefix);
+        for (int k = 0; k < rN; k++) {
+            int idx = (rPos - rN + k + SB_AG_WIN * 2) % SB_AG_WIN;
+            if (rounds[idx]) agAppend(elems, (int)sizeof elems, rounds[idx]);
+        }
+        size_t roundBase = strlen(elems);
+
         char body[SB_AG_BODY_CAP];
         snprintf(body, sizeof body,
             "{\"model\":\"%s\",\"messages\":[%s],\"tools\":%s,\"tool_choice\":\"auto\","
@@ -335,6 +353,19 @@ static void *agThread(void *p) {
             snprintf(tmp, sizeof tmp, ",{\"role\":\"tool\",\"tool_call_id\":\"%s\",\"content\":\"%s\"}", ids[i], resc);
             agAppend(elems, (int)sizeof elems, tmp);
         }
+
+        // 1.8.147：把本轮（assistant tool_calls + tool 结果）存进环形窗口，
+        // 最旧的一轮被覆盖。模型仍然能看到上一步的真实结果，但看不到十几步之前的长文本。
+        {
+            const char *seg = elems + roundBase;
+            if (*seg) {
+                free(rounds[rPos]);
+                rounds[rPos] = strdup(seg);
+                rPos = (rPos + 1) % SB_AG_WIN;
+                if (rN < SB_AG_WIN) rN++;
+                SBLogSync("AGENT win=%d msgLen=%d", rN, (int)strlen(elems));
+            }
+        }
     }
 
     // 2026-12-01：预算用尽也要交最终回复。
@@ -382,6 +413,7 @@ static void *agThread(void *p) {
         else SBLogSync("AGENT no conn, drop reply");
     }
 
+    for (int k = 0; k < SB_AG_WIN; k++) free(rounds[k]);
     SBGateRelease(SB_OWNER_AGENT, taskId);   // 1.8.145：交还控制权，排在 conn release 之前
     if (j->conn) SBMsgC(j->conn, "release");
     free(j->text);
