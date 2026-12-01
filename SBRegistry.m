@@ -65,4 +65,7 @@ void SBRegBoot(void) {
     if (g_toolN) return;
     SBRegAdd("open_app", "打开一个已安装的应用",
         "{\"type\":\"object\",\"properties\":{\"bundle_id\":{\"type\":\"string\",\"description\":\"应用 bundle id，例如 com.tencent.xin（微信）\"}},\"required\":[\"bundle_id\"]}");
+    // Phase 5 迁移的第一个只读能力：读前台 App 的界面元素（名字 + 屏幕坐标）
+    SBRegAdd("get_ui_tree", "读取当前前台应用的界面元素列表，返回每个元素的文字和屏幕坐标，用于决定下一步点哪里",
+        "{\"type\":\"object\",\"properties\":{\"limit\":{\"type\":\"integer\",\"description\":\"最多返回多少个元素，默认12，最大24\"}}}");
 }
