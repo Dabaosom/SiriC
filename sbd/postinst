@@ -1,17 +1,15 @@
 #!/bin/sh
-# sbd 安装后注册到 launchd。roothide 下 plist 在 /var/jb，普通 rootless 在不同前缀，两处都试。
+# sbd 安装后不再走 launchd。
+# 原因：RootHide 下从普通会话 bootstrap 只会落到 user/<uid> 域，进程被套沙箱，
+# mkdir /var/mobile/Library/SiriBridge 与 bind socket 全部 EPERM，表现为 exit 1。
+# 现在改由 SpringBoard（无沙箱）在启动 6 秒后 posix_spawn 拉起，这里只清理旧实例。
 set +e
 
-for P in /var/jb/Library/LaunchDaemons/com.doubao.siribridge.sbd.plist \
-         /Library/LaunchDaemons/com.doubao.siribridge.sbd.plist; do
-    if [ -f "$P" ]; then
-        launchctl bootout system "$P" >/dev/null 2>&1
-        launchctl bootstrap system "$P" >/dev/null 2>&1 || launchctl load -w "$P" >/dev/null 2>&1
-        echo "sbd: bootstrap $P"
-        break
-    fi
-done
+launchctl bootout system/com.doubao.siribridge.sbd >/dev/null 2>&1
+killall -9 sbd >/dev/null 2>&1
 
 mkdir -p /var/mobile/Library/SiriBridge
 chown mobile:mobile /var/mobile/Library/SiriBridge 2>/dev/null
+rm -f /var/mobile/Library/SiriBridge/sbd.pid /var/mobile/Library/SiriBridge/sbd.sock
+
 exit 0
