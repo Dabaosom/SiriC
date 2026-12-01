@@ -498,6 +498,119 @@ int SBRunTool(const char *name, const char *argsJson, int taskId, char *out, int
         return 1;
     }
 
+    // Phase 5 第五个模块：文本输入。
+    // 走 AX 的 AXValue 写值，但只对「当前焦点元素」写：不遍历树、不查前台 pid
+    // （那两条是 1.8.114 / 1.8.119 两次拖死进程的路，见 axTypeIntoFocus 注释）。
+    // 必须先让输入框拿到焦点，所以接受可选 x/y，给了就先点一下再写。
+    if (!strcmp(name, "input_text")) {
+        char text[256];
+        rtJsonStr(argsJson, "text", text, (int)sizeof text);
+        if (!text[0]) {
+            rtOut(out, sz, taskId, "failed", NULL, "BAD_ARGS", "text required");
+            return 0;
+        }
+
+        double tx = 0, ty = 0;
+        int hasXY = rtJsonNum(argsJson, "x", &tx) && rtJsonNum(argsJson, "y", &ty);
+        if (hasXY) {
+            if (!SBTouchReady()) {
+                rtOut(out, sz, taskId, "failed", NULL, "TOUCH_NOT_READY", SBTouchStatus());
+                return 0;
+            }
+            SBTouchTap(tx, ty);
+            usleep(420000);   // 等焦点从点到输入框落定
+            SBLogSync("RT input_text tap %.0f,%.0f then type", tx, ty);
+        }
+
+        const char *cmdPath = SB_HOME_DIR "/ax.cmd";
+        const char *resPath = SB_HOME_DIR "/ax_act.json";
+        unlink(resPath);
+
+        char cmd[400];
+        snprintf(cmd, sizeof cmd, "typefocus %s\n", text);
+        FILE *cf = fopen(cmdPath, "w");
+        if (!cf) {
+            SBLogSync("RT input_text: cannot write ax.cmd");
+            rtOut(out, sz, taskId, "failed", NULL, "AX_CMD_WRITE_FAILED", "cannot write ax.cmd");
+            return 0;
+        }
+        fputs(cmd, cf);
+        fclose(cf);
+
+        int got = 0;
+        for (int i = 0; i < 25; i++) {
+            usleep(100000);
+            if (access(resPath, F_OK) == 0) { got = 1; break; }
+        }
+        if (!got) {
+            unlink(cmdPath);
+            SBLogSync("RT input_text: ax_act.json not produced in 2.5s");
+            rtOut(out, sz, taskId, "failed", NULL, "TYPE_TIMEOUT", "ax type produced no result in 2.5s");
+            return 0;
+        }
+
+        char js[512];
+        js[0] = 0;
+        FILE *rf = fopen(resPath, "r");
+        if (rf) { size_t n = fread(js, 1, sizeof js - 1, rf); js[n] = 0; fclose(rf); }
+
+        const char *okp = strstr(js, "\"ok\":");
+        int okv = okp ? atoi(okp + 5) : 0;
+        char reason[64];
+        reason[0] = 0;
+        rtJsonStr(js, "reason", reason, (int)sizeof reason);
+        char role[80];
+        role[0] = 0;
+        rtJsonStr(js, "role", role, (int)sizeof role);
+        if (!okv) {
+            SBLogSync("RT input_text fail reason=%s role=%s", reason, role);
+            rtOut(out, sz, taskId, "failed", NULL, "TYPE_FAILED", reason[0] ? reason : "type failed");
+            return 0;
+        }
+
+        char etxt[300];
+        rtEsc(text, etxt, (int)sizeof etxt);
+        char res[520];
+        snprintf(res, sizeof res,
+                 "{\"typed\":true,\"text\":\"%s\",\"role\":\"%s\",\"note\":\"已写入输入框，是否生效需截图确认\"}",
+                 etxt, role);
+        SBLogSync("RT input_text ok role=%s", role);
+        rtOut(out, sz, taskId, "success", res, NULL, NULL);
+        return 1;
+    }
+
+    // Phase 5 第六个模块：滑动手势。
+    // 和 tap 同一条 IOHID 队列，任意线程投递都安全。只报已投递，
+    // 是否真的滚动了必须由调用方截图确认，执行层不自证成功。
+    if (!strcmp(name, "swipe")) {
+        double x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+        if (!rtJsonNum(argsJson, "x1", &x1) || !rtJsonNum(argsJson, "y1", &y1) ||
+            !rtJsonNum(argsJson, "x2", &x2) || !rtJsonNum(argsJson, "y2", &y2)) {
+            rtOut(out, sz, taskId, "failed", NULL, "BAD_ARGS", "x1 y1 x2 y2 required");
+            return 0;
+        }
+        int ms = 380;
+        double msv = 0;
+        if (rtJsonNum(argsJson, "ms", &msv) && msv > 50 && msv < 3000) ms = (int)msv;
+        if (!SBTouchReady()) {
+            rtOut(out, sz, taskId, "failed", NULL, "TOUCH_NOT_READY", SBTouchStatus());
+            return 0;
+        }
+        SBLogSync("RT swipe %.0f,%.0f -> %.0f,%.0f ms=%d", x1, y1, x2, y2, ms);
+        int rc = SBTouchSwipe(x1, y1, x2, y2, ms);
+        if (rc != 0) {
+            rtOut(out, sz, taskId, "failed", NULL, "TOUCH_QUEUE_FULL", "touch queue full");
+            return 0;
+        }
+        usleep(320000);
+        char res[300];
+        snprintf(res, sizeof res,
+                 "{\"dispatched\":true,\"from\":[%.0f,%.0f],\"to\":[%.0f,%.0f],\"note\":\"已投递滑动，是否滚动需截图确认\"}",
+                 x1, y1, x2, y2);
+        rtOut(out, sz, taskId, "success", res, NULL, NULL);
+        return 1;
+    }
+
     // 已注册但还没实现执行体的工具，必须如实报「未实现」，不能假装成功
     rtOut(out, sz, taskId, "failed", NULL, "TOOL_NOT_IMPLEMENTED", name);
     return 0;
