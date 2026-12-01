@@ -10,6 +10,7 @@
 #include <string.h>
 #include <stdarg.h>
 #include <errno.h>
+#include <pthread/qos.h>
 
 static NSRecursiveLock *gLock = nil;
 static NSMutableArray *gDefs = nil;         // 定义（jobs.json 原样）
@@ -91,13 +92,19 @@ static time_t nextDaily(NSDictionary *trig, time_t from) {
     return from + 86400;
 }
 
-static time_t computeNext(NSDictionary *job, time_t from) {
+static time_t computeNext(NSDictionary *job, time_t from, time_t prev) {
     NSDictionary *trig = [job[@"trigger"] isKindOfClass:[NSDictionary class]] ? job[@"trigger"] : nil;
     NSString *type = trig[@"type"];
     if ([type isEqualToString:@"interval"]) {
         int every = [trig[@"every"] intValue];
         if (every < 30) every = 30;
-        return from + every;
+        // 0.2.1：以「上一次计划的时刻」为基准往后推，而不是以「实际触发的时刻」。
+        // iOS 会在锁屏/后台对定时器做 coalescing，迟到几十秒是常态；若用 now 起算，
+        // 每次迟到都会被累加进下一次计划（实测 60 秒的任务漂成 83 秒一次）。
+        long long base = (prev > 0) ? (long long)prev : (long long)from;
+        long long nxt = base + every;
+        while (nxt <= (long long)from) nxt += every;   // 错过整轮就对齐到下一个在未来时刻
+        return (time_t)nxt;
     }
     // 默认按 daily 处理（type 缺失也走这里，配置写错时至少不会完全不跑）
     return nextDaily(trig ?: @{}, from);
@@ -126,12 +133,13 @@ static void fireJob(NSMutableDictionary *job, NSString *why) {
 
     time_t now = time(NULL);
     NSMutableDictionary *st = stateFor(jid);
+    long long prevNext = [st[@"nextAt"] longLongValue];
     int runs = [st[@"runs"] intValue] + 1;
     st[@"runs"] = @(runs);
     st[@"lastAt"] = @((long long)now);
     st[@"lastStatus"] = @"fired";
     st[@"lastWhy"] = why ?: @"-";
-    st[@"nextAt"] = @((long long)computeNext(job, now));
+    st[@"nextAt"] = @((long long)computeNext(job, now, (time_t)prevNext));
     saveState();
     appendRun(jid, why ?: @"-", now);
 
@@ -153,7 +161,7 @@ static void tick(time_t now) {
         long long nextAt = [st[@"nextAt"] longLongValue];
         if (nextAt <= 0) {
             // 首次见到这个任务（或刚启用）：算下一次，不立刻补跑
-            long long n = (long long)computeNext(job, now);
+            long long n = (long long)computeNext(job, now, 0);
             st[@"nextAt"] = @(n);
             st[@"lastStatus"] = @"armed";
             saveState();
@@ -168,8 +176,11 @@ static void tick(time_t now) {
 
 static void *jobsThread(void *arg) {
     (void)arg;
+    // 0.2.1：iOS 在锁屏/后台会合并低优先级线程的睡眠，60 秒的间隔实测被拖到 83 秒。
+    // 提到 user-initiated 并把单次睡眠切成 0.5 秒，尽量把合并带来的延迟压小。
+    pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
     for (;;) {
-        sleep(1);
+        usleep(500000);
         @autoreleasepool {
             [gLock lock];
             tick(time(NULL));
