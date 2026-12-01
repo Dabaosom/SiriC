@@ -175,6 +175,8 @@ int SBAxisExec(const char *cmd);
 int SBAxisBundleForName(const char *name, char *out, int cap);
 // 1.8.114 Phase 5：前台 App 的 UI 树压成精简 JSON（只读），给 Agent 的 get_ui_tree 用
 int SBAxisUITree(int limit, char *out, int sz);
+// 1.8.116：带等待侧超时的版本，超时返回 {"ok":0,"reason":"TIMEOUT"}，永不阻塞调用方
+int SBAxisUITreeWait(int limit, char *out, int sz, int timeoutMs);
 
 // ===== 1.8.35 Siri 接入执行层（SBExec.m）=====
 // 模型下发 {"action":"ui","verb":"…","text":"…","app":"…","x":..,"y":..,"steps":[..]}，
