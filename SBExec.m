@@ -419,7 +419,12 @@ static const char *exSearchLinkFor(const char *app) {
     return NULL;
 }
 
-static int exRunSearch(const char *app, const char *kw, char *out, int sz) {
+// ===== 1.8.132：深链搜索的单一实现 =====
+// 工具 search_in_app 和上面的 search 动词都调这里 —— 只有一份表、一份编码、一次发起。
+// 只做深链，不碰 AX：表里没有这个 App 就如实报 NO_DEEPLINK，由 AI 自己决定换剪贴板还是别的路。
+// 返回 1 = 深链已发起；0 = 没有深链或发起失败（out 里写 {"ok":0,...}）
+int SBExecDeepLinkSearch(const char *app, const char *kw, char *out, int sz) {
+    if (!out || sz <= 0) return 0;
     if (!kw || !*kw) { exSet(out, sz, "{\"ok\":0,\"err\":\"need-text\"}"); return 0; }
     char useApp[64];
     useApp[0] = 0;
@@ -427,19 +432,35 @@ static int exRunSearch(const char *app, const char *kw, char *out, int sz) {
     else snprintf(useApp, sizeof useApp, "%s", SBActAppName());
 
     const char *fmt = exSearchLinkFor(useApp);
-    if (fmt) {
-        char enc[600], url[900];
-        exPctEncode(enc, sizeof enc, kw);
-        snprintf(url, sizeof url, fmt, enc);
-        SBLogSync("SEARCH deeplink app=%s kw=%s url=%s", useApp, kw, url);
-        BOOL ok = SBOpenSchemeURL(url);
-        usleep(700000);
+    if (!fmt) {
+        SBLogSync("SEARCH no-deeplink app=%s", useApp);
         snprintf(out, (size_t)sz,
-                 "{\"ok\":%d,\"verb\":\"search\",\"via\":\"deeplink\",\"app\":\"%s\",\"text\":\"%s\"}",
-                 ok ? 1 : 0, useApp, kw);
-        if (ok) SBNoteActApp(useApp);
+                 "{\"ok\":0,\"err\":\"NO_DEEPLINK\",\"app\":\"%s\",\"text\":\"%s\"}",
+                 useApp, kw);
         return 0;
     }
+    char enc[600], url[900];
+    exPctEncode(enc, sizeof enc, kw);
+    snprintf(url, sizeof url, fmt, enc);
+    SBLogSync("SEARCH deeplink app=%s kw=%s url=%s", useApp, kw, url);
+    BOOL ok = SBOpenSchemeURL(url);
+    usleep(700000);
+    snprintf(out, (size_t)sz,
+             "{\"ok\":%d,\"verb\":\"search\",\"via\":\"deeplink\",\"app\":\"%s\",\"text\":\"%s\",\"url\":\"%s\"}",
+             ok ? 1 : 0, useApp, kw, url);
+    if (ok) SBNoteActApp(useApp);
+    return ok ? 1 : 0;
+}
+
+static int exRunSearch(const char *app, const char *kw, char *out, int sz) {
+    if (!kw || !*kw) { exSet(out, sz, "{\"ok\":0,\"err\":\"need-text\"}"); return 0; }
+    char useApp[64];
+    useApp[0] = 0;
+    if (app && app[0]) snprintf(useApp, sizeof useApp, "%s", app);
+    else snprintf(useApp, sizeof useApp, "%s", SBActAppName());
+
+    // 1.8.132：深链改走单一实现（SBExecDeepLinkSearch），不再在这里复制一份
+    if (SBExecDeepLinkSearch(useApp, kw, out, sz)) return 0;
 
     // 兜底：AX 往当前 App 的输入框里填词，再点一次搜索
     if (!useApp[0]) { exSet(out, sz, "{\"ok\":0,\"err\":\"no-app\"}"); return 0; }
