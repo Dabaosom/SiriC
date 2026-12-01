@@ -6,7 +6,9 @@
 #import "SiriBridge.h"
 #include <string.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <time.h>
+#include <pthread.h>
 
 const char *SBAgStateName(int st) {
     switch (st) {
@@ -73,4 +75,103 @@ int SBAgBusy(void) {
         if (s != SB_AG_COMPLETED && s != SB_AG_FAILED && s != SB_AG_CANCELLED) return 1;
     }
     return 0;
+}
+
+// ============ 1.8.144：token 额度闸 ============
+// 为什么要有这一层：方舟的免费额度是按模型各 50 万，用尽后服务端在 HTTP 200 里
+// 回一个 AccountOverdueError，post 的 rc 照样是 0，这一轮请求已经计费、无法撤回。
+// 所以必须在请求发出前就拦住，而不是等它回错误再处理。
+//
+// 记账口径：服务端返回的 usage.total_tokens（输入+输出），和计费口径一致。
+// 计数按模型名分开存：模型名一变就归零，换模型换额度不需要改代码。
+
+static char g_qModel[64];
+static long long g_qUsed = -1;          // -1 = 还没从文件读过
+static pthread_mutex_t g_qLock = PTHREAD_MUTEX_INITIALIZER;
+
+static long long qTokensFromResp(const char *resp) {
+    if (!resp || !*resp) return 0;
+    const char *u = strstr(resp, "\"usage\"");
+    if (!u) return 0;
+    const char *p = strstr(u, "\"total_tokens\"");
+    if (!p) return 0;
+    p = strchr(p, ':');
+    if (!p) return 0;
+    p++;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p < '0' || *p > '9') return 0;
+    return atoll(p);
+}
+
+static void qLoadLocked(void) {
+    if (g_qUsed >= 0) return;
+    g_qUsed = 0;
+    g_qModel[0] = 0;
+    FILE *f = fopen(SB_QUOTA_PATH, "r");
+    if (!f) return;
+    char line[160];
+    while (fgets(line, sizeof line, f)) {
+        if (!strncmp(line, "model=", 6)) {
+            char *v = line + 6;
+            size_t n = strlen(v);
+            while (n && (v[n - 1] == '\n' || v[n - 1] == '\r')) v[--n] = 0;
+            snprintf(g_qModel, sizeof g_qModel, "%s", v);
+        } else if (!strncmp(line, "tokens=", 7)) {
+            g_qUsed = atoll(line + 7);
+        }
+    }
+    fclose(f);
+    SBLogSync("QUOTA load model=%s used=%lld", g_qModel, g_qUsed);
+}
+
+static void qSaveLocked(void) {
+    FILE *f = fopen(SB_QUOTA_PATH, "w");
+    if (!f) { SBLogSync("QUOTA save failed"); return; }
+    fprintf(f, "model=%s\ntokens=%lld\n", g_qModel, g_qUsed);
+    fclose(f);
+}
+
+// 模型名变了 = 换了一份独立额度，计数归零
+static void qSyncLocked(void) {
+    const char *m = SBAdModel();
+    if (!m) m = "";
+    if (!strcmp(g_qModel, m)) return;
+    SBLogSync("QUOTA model switch <%s> -> <%s>, reset", g_qModel, m);
+    snprintf(g_qModel, sizeof g_qModel, "%s", m);
+    g_qUsed = 0;
+    qSaveLocked();
+}
+
+long long SBQuotaUsed(void) {
+    pthread_mutex_lock(&g_qLock);
+    qLoadLocked();
+    qSyncLocked();
+    long long v = g_qUsed;
+    pthread_mutex_unlock(&g_qLock);
+    return v;
+}
+
+int SBQuotaBlocked(void) {
+    pthread_mutex_lock(&g_qLock);
+    qLoadLocked();
+    qSyncLocked();
+    int b = (g_qUsed >= SB_QUOTA_LIMIT) ? 1 : 0;
+    long long v = g_qUsed;
+    pthread_mutex_unlock(&g_qLock);
+    if (b) SBLogSync("QUOTA blocked used=%lld limit=%lld", v, (long long)SB_QUOTA_LIMIT);
+    return b;
+}
+
+long long SBQuotaAdd(const char *respJson) {
+    long long add = qTokensFromResp(respJson);
+    pthread_mutex_lock(&g_qLock);
+    qLoadLocked();
+    qSyncLocked();
+    if (add > 0) {
+        g_qUsed += add;
+        qSaveLocked();
+    }
+    long long v = g_qUsed;
+    pthread_mutex_unlock(&g_qLock);
+    return v;
 }
