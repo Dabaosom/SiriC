@@ -258,9 +258,13 @@ int  SBQuotaBlocked(void);                    // 1 = 已到上限，禁止再发
 #define SB_OWNER_NATIVE 2
 #define SB_OWNER_USER   3
 const char *SBGateOwnerName(int o);
-int  SBGateAcquire(int owner, int timeoutMs);  // 1 = 拿到；超时返回 0
-void SBGateRelease(int owner);                 // 只有持有者能释放
-int  SBGateOwner(void);                        // 当前持有者
+// 1.8.146：加 holderId。1.8.145 只按 owner 类型判重入，导致两个 Agent 任务
+// （都是 SB_OWNER_AGENT）互相视为可重入，同时发请求把响应缓冲区冲掉，
+// 表现为第二个任务 AD parse fail -> empty turn。现在必须同 owner 且同 holder 才算重入。
+int  SBGateAcquire(int owner, int holderId, int timeoutMs);  // 1 = 拿到；超时返回 0
+void SBGateRelease(int owner, int holderId);                 // 只有持有者能释放
+int  SBGateOwner(void);                                      // 当前持有者类型
+int  SBGateHolder(void);                                     // 当前持有的任务 id
 
 int  SBRegAdd(const char *name, const char *desc, const char *schemaJson);
 int  SBRegCount(void);
