@@ -130,7 +130,9 @@ void SBTapProbe(void);
 void SBTapWatchBB(void);
 void SBAXCmdBoot(void);
 void SBHidProbe(void);
-void SBHidTap(double x, double y);const char *SBHidFront(void);
+void SBHidTap(double x, double y);
+const char *SBHidFront(void);
+int  SBHidFrontPid(void);      // 前台 App 的 pid，只查 SpringBoard 对象图，不碰 AX
 void SBHidFrontProbe(void);
 void SBHidBksTap(double x, double y);
 int  SBTapAt(double x, double y);
