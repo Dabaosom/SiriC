@@ -21,11 +21,23 @@
 #include <errno.h>
 #include <pthread.h>
 #include <stdio.h>
+#include <stdarg.h>
 
 #define SBD_SOCK_PATH "/var/mobile/Library/SiriBridge/sbd.sock"
 
 static volatile int g_serveRun = 0;
 static int g_serveFd = -1;
+
+// Phase C 诊断：绕开 SBLogSync（它在工作线程里行为未知），直接 fopen 追加
+static void sbdMark(const char *fmt, ...) {
+    char buf[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(buf, sizeof buf, fmt, ap);
+    va_end(ap);
+    FILE *f = fopen("/var/mobile/Library/SiriBridge/sbd_exec.log", "a");
+    if (f) { fprintf(f, "%s\n", buf); fclose(f); }
+}
 
 static int sbdConnect(int timeoutMs) {
     int fd = socket(AF_UNIX, SOCK_STREAM, 0);
@@ -146,7 +158,7 @@ static void sbdRunExec(int fd, NSDictionary *req) {
     }
 
     @autoreleasepool {
-        SBLogSync("SBD exec id=%d rc=%d out=%.400s", rid, rc, out);
+        sbdMark("exec id=%d rc=%d out=%.400s", rid, rc, out);
         sbdWrObj(fd, @{ @"op": @"execres", @"id": @(rid), @"rc": @(rc),
                         @"out": sbdPackOut(out) });
     }
@@ -158,11 +170,14 @@ static void sbdServeLoop(void) {
     size_t len = 0;
 
     while (g_serveRun) {
+        sbdMark("loop: connecting run=%d", g_serveRun);
         int fd = sbdConnect(2000);
         if (fd < 0) {
+            sbdMark("loop: connect fail errno=%d", errno);
             sleep(3);
             continue;
         }
+        sbdMark("loop: connected fd=%d", fd);
         // 常驻连接：读不设超时，空闲时不占 CPU
         struct timeval tv;
         tv.tv_sec = 0;
@@ -172,13 +187,15 @@ static void sbdServeLoop(void) {
         setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof tv);
 
         g_serveFd = fd;
-        sbdWrObj(fd, @{ @"op": @"hello", @"role": @"sb", @"ver": @"1.8.166" });
-        SBLogSync("SBD executor connected fd=%d", fd);
+        sbdWrObj(fd, @{ @"op": @"hello", @"role": @"sb", @"ver": @"1.8.167" });
+        sbdMark("loop: hello sent fd=%d", fd);
+        
 
         len = 0;
         for (;;) {
             ssize_t n = read(fd, buf, sizeof buf);
-            if (n <= 0) break;
+            if (n <= 0) { sbdMark("loop: read end n=%ld errno=%d", (long)n, errno); break; }
+            sbdMark("loop: read %ld bytes", (long)n);
             for (ssize_t i = 0; i < n; i++) {
                 char c = buf[i];
                 if (c == '\n') {
@@ -199,9 +216,9 @@ static void sbdServeLoop(void) {
                                         sbdWrObj(fd, @{ @"op": @"sayres", @"id": req[@"id"] ?: @0 });
                                     }
                                 } else if ([op isEqualToString:@"ping"]) {
-                                    sbdWrObj(fd, @{ @"op": @"pong", @"ver": @"1.8.166" });
+                                    sbdWrObj(fd, @{ @"op": @"pong", @"ver": @"1.8.167" });
                                 } else if ([op isEqualToString:@"welcome"]) {
-                                    SBLogSync("SBD executor registered %s", line);
+                                    sbdMark("loop: registered %s", line);
                                 }
                             }
                         }
@@ -216,7 +233,7 @@ static void sbdServeLoop(void) {
 
         close(fd);
         g_serveFd = -1;
-        SBLogSync("SBD executor lost, retry in 3s");
+        sbdMark("loop: lost, retry in 3s");
         sleep(3);
     }
 }
@@ -228,15 +245,18 @@ static void *sbdServeThread(void *p) {
 }
 
 void SBDServeStart(void) {
-    if (__sync_lock_test_and_set(&g_serveRun, 1)) return;   // 已经在跑
+    sbdMark("start: enter");
+    if (__sync_lock_test_and_set(&g_serveRun, 1)) { sbdMark("start: already"); return; }   // 已经在跑
     pthread_t th;
     pthread_attr_t at;
     pthread_attr_init(&at);
     pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
     if (pthread_create(&th, &at, sbdServeThread, NULL) != 0) {
         g_serveRun = 0;
+        sbdMark("start: pthread fail");
         SBLogSync("SBD executor thread fail");
     } else {
+        sbdMark("start: pthread ok");
         SBLogSync("SBD executor thread up");
     }
     pthread_attr_destroy(&at);
