@@ -242,6 +242,7 @@ void SBTTSTest(void) {
     if (zh) SBSetC(u, "setVoice:", zh);
     // 1.8.154：音量拉满，排除 utterance 自身音量为 0
     ((void (*)(id, SEL, float))p_send)(u, sel_registerName("setVolume:"), 1.0f);
+    ((void (*)(id, SEL, float))p_send)(u, sel_registerName("setRate:"), 0.53f);   // 1.8.159：与正式播报同速
 
     // 1.8.154：先把音频会话打开。1.8.153 已证明「合成在跑、正常收尾」，
     // 但一点声都没有 —— 典型的 session 没激活：引擎往一个没打开的通道里写。
