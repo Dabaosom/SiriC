@@ -142,6 +142,22 @@ int SBObsRewriteHeld(id text, id speak) {
         SBLogSync("OBS rewrite view nil");
     }
     SBSetC(cmd, "setDialogPhase:", SBStr("Completion"));
+    // 1.8.151：强制这一轮「要说话」。
+    // 文本源请求（startRequestWithText:）默认 shouldSpeak=NO，只上屏不朗读；
+    // 语音源才念。改写放行前把它扳成 YES，TTS 才会真的跑。
+    if (conn && SBHasSelC(conn, "_setShouldSpeak:")) {
+        static void *p_send2 = NULL;
+        if (!p_send2) p_send2 = dlsym(RTLD_DEFAULT, "objc_msgSend");
+        if (p_send2) {
+            ((void (*)(id, SEL, BOOL))p_send2)(conn, sel_registerName("_setShouldSpeak:"), YES);
+            SBLogSync("OBS rewrite shouldSpeak=YES");
+        }
+    }
+    if (conn && SBHasSelC(conn, "_tellDelegateShouldSpeakChanged:")) {
+        static void *p_send3 = NULL;
+        if (!p_send3) p_send3 = dlsym(RTLD_DEFAULT, "objc_msgSend");
+        if (p_send3) ((void (*)(id, SEL, BOOL))p_send3)(conn, sel_registerName("_tellDelegateShouldSpeakChanged:"), YES);
+    }
     g_holdFired = 1;
     SBLogSync("OBS rewrite held ok");
 
