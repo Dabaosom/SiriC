@@ -3005,4 +3005,66 @@ const char *SBAxisStatus(void) {
     return s;
 }
 
+// ------------------------------------------------------------------ Phase 5：UI 树工具
+// 把前台 App 的可访问元素压成一行精简 JSON，供 Agent 的 get_ui_tree 工具读取。
+// 只读：不点击、不滚动、不改任何状态。前台是 SpringBoard 自己时如实报 NO_APP_ON_SCREEN，
+// 不能拿主屏/Siri 面板的树冒充某个 App 的界面。
+int SBAxisUITree(int limit, char *out, int sz) {
+    if (!out || sz <= 0) return 0;
+    out[0] = 0;
+    if (limit <= 0) limit = 12;
+    if (limit > 24) limit = 24;
+
+    AXFront fr = { 0, "" };
+    axFrontApp(&fr);
+    if (fr.pid <= 0) {
+        snprintf(out, (size_t)sz, "{\"ok\":0,\"reason\":\"NO_FRONT_APP\"}");
+        return 0;
+    }
+    if (fr.pid == (int)getpid()) {
+        snprintf(out, (size_t)sz, "{\"ok\":0,\"reason\":\"NO_APP_ON_SCREEN\"}");
+        return 0;
+    }
+    AXEl app = axAppElement(fr.pid);
+    if (!app) {
+        snprintf(out, (size_t)sz, "{\"ok\":0,\"reason\":\"NO_AX_TREE\",\"app\":\"%s\"}", fr.bundle);
+        return 0;
+    }
+
+    CFTypeRef arr = axCopy(app, (CFStringRef)(uintptr_t)3015);
+    long n = (arr && CFGetTypeID(arr) == CFArrayGetTypeID()) ? (long)CFArrayGetCount((CFArrayRef)arr) : -1;
+    if (n < 0) {
+        if (arr) CFRelease(arr);
+        snprintf(out, (size_t)sz, "{\"ok\":0,\"reason\":\"AX_COPY_FAILED\",\"app\":\"%s\"}", fr.bundle);
+        return 0;
+    }
+
+    int used = snprintf(out, (size_t)sz,
+        "{\"ok\":1,\"app\":\"%s\",\"pid\":%d,\"total\":%ld,\"items\":[", fr.bundle, fr.pid, n);
+    if (used < 0) used = 0;
+    int cnt = 0;
+    for (long i = 0; i < n && cnt < limit; i++) {
+        AXEl el = (AXEl)CFArrayGetValueAtIndex((CFArrayRef)arr, i);
+        if (!el) continue;
+        char lbl[96];
+        axLabelOf(el, lbl, sizeof lbl);
+        if (!lbl[0]) continue;                  // 空标签的元素对模型没用，跳过
+        CGPoint ctr = CGPointZero;
+        CFTypeRef cp = axCopy(el, (CFStringRef)(uintptr_t)2007);
+        if (cp) { axPointGet(cp, &ctr); CFRelease(cp); }
+        if (used > sz - 160) break;
+        char js[160];
+        axEsc(js, sizeof js, lbl);
+        int w = snprintf(out + used, (size_t)(sz - used),
+            "%s{\"l\":\"%s\",\"x\":%.0f,\"y\":%.0f}", cnt ? "," : "", js, ctr.x, ctr.y);
+        if (w <= 0) break;
+        used += w;
+        cnt++;
+    }
+    if (arr) CFRelease(arr);
+    if (used < sz - 8) snprintf(out + used, (size_t)(sz - used), "]}");
+    SBLogSync("AXT tree app=%s pid=%d total=%ld sent=%d", fr.bundle, fr.pid, n, cnt);
+    return 1;
+}
+
 
