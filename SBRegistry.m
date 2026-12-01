@@ -88,7 +88,7 @@ void SBRegBoot(void) {
     // 所以补一条看画面认字的路径：截图 → 识别文字 → 给坐标，之后接 tap_screen 点下去。
     // 纯本地，零网络，返回的 x/y 与 find_element 同一套点坐标口径。
     SBRegAdd("ocr_screen", "截取屏幕并识别上面的文字，返回每段文字的内容、置信度和屏幕坐标（点）。当 find_element 在某个 App 里找不到元素时，用它看界面上到底有什么",
-        "{\"type\":\"object\",\"properties\":{\"max\":{\"type\":\"integer\",\"description\":\"最多返回多少条文字，默认40\"},\"reuse\":{\"type\":\"boolean\",\"description\":\"true 表示复用刚刚截图的结果，不再重新截屏，可省约300毫秒\"}}}");
+        "{\"type\":\"object\",\"properties\":{\"max\":{\"type\":\"integer\",\"description\":\"最多返回多少条文字，默认14\"},\"reuse\":{\"type\":\"boolean\",\"description\":\"true 表示复用刚刚截图的结果，不再重新截屏，可省约300毫秒\"}}}");
     // 第五个能力：写剪贴板。
     // 只提供原子能力，不替 AI 决定怎么粘贴。1.8.130 把整套粘帖塞进一个工具失败过，
     // 原因是输入框聚焦后位置会变，工具内部猜位置必错，而 AI 看不到中间过程无法纠正。
