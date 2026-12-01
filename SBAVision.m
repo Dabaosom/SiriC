@@ -126,20 +126,27 @@ int SBAVisionOCR(const char *jpgPath, int ptW, int ptH, int maxItems, char *json
         ((void (*)(id, SEL, long))objc_msgSend)(req, sel_registerName("setRecognitionLevel:"), 0);
         ((void (*)(id, SEL, signed char))objc_msgSend)(req, sel_registerName("setUsesLanguageCorrection:"), 1);
 
-        // 只有系统真支持中文才设置语言，否则 perform 时会抛异常
+        // 设置识别语言。
+        // 注意：supportedRecognitionLanguagesAndReturnError: 是 VNRecognizeTextRequest 的
+        // **实例方法**，不是类方法。1.8.125 当成类方法调，直接 unrecognized selector，
+        // 语言一个没设上，Vision 用默认英文模型跑，中文全丢。
+        // 这里改成对 req 调用；探测失败则直接强制设置中英（宁可让 perform 抛异常走 catch，
+        // 也不能静默退回英文 —— 那样等于中文能力等于没有）。
+        BOOL langSet = NO;
         @try {
             id probeErr = nil;
-            id sup = ((id (*)(id, SEL, id *))objc_msgSend)((id)RC,
+            id sup = ((id (*)(id, SEL, id *))objc_msgSend)(req,
                         sel_registerName("supportedRecognitionLanguagesAndReturnError:"), &probeErr);
             BOOL hasZh = NO;
             if (sup) {
                 unsigned long sn = ((unsigned long (*)(id, SEL))objc_msgSend)(sup, sel_registerName("count"));
+                SBLogSync("AV supported langs=%lu", (unsigned long)sn);
                 for (unsigned long i = 0; i < sn; i++) {
                     id o = ((id (*)(id, SEL, unsigned long))objc_msgSend)(sup,
                                 sel_registerName("objectAtIndex:"), i);
                     const char *s = o ? ((const char *(*)(id, SEL))objc_msgSend)(o,
                                         sel_registerName("UTF8String")) : NULL;
-                    if (s && !strncmp(s, "zh", 2)) { hasZh = YES; break; }
+                    if (s && !strncmp(s, "zh", 2)) { hasZh = YES; }
                 }
             }
             if (hasZh) {
@@ -147,12 +154,26 @@ int SBAVisionOCR(const char *jpgPath, int ptW, int ptH, int maxItems, char *json
                             sel_registerName("arrayWithObjects:"), SBStr("zh-Hans"), SBStr("en-US"), (id)0);
                 if (arr) {
                     ((void (*)(id, SEL, id))objc_msgSend)(req, sel_registerName("setRecognitionLanguages:"), arr);
+                    langSet = YES;
+                    SBLogSync("AV lang zh-Hans set");
                 }
             } else {
-                SBLogSync("AV no zh-Hans, use default lang");
+                SBLogSync("AV no zh in supported list");
             }
         } @catch (id e) {
             SBLogSync("AV lang probe threw");
+        }
+        if (!langSet) {
+            @try {
+                id arr = ((id (*)(id, SEL, id, ...))objc_msgSend)(objc_getClass("NSArray"),
+                            sel_registerName("arrayWithObjects:"), SBStr("zh-Hans"), SBStr("en-US"), (id)0);
+                if (arr) {
+                    ((void (*)(id, SEL, id))objc_msgSend)(req, sel_registerName("setRecognitionLanguages:"), arr);
+                    SBLogSync("AV lang force zh-Hans");
+                }
+            } @catch (id e) {
+                SBLogSync("AV lang force threw");
+            }
         }
 
         // ---- 4. 同步执行（performRequests:error: 是同步的，不需要 completion block）----
@@ -173,6 +194,15 @@ int SBAVisionOCR(const char *jpgPath, int ptW, int ptH, int maxItems, char *json
         id results = ((id (*)(id, SEL))objc_msgSend)(req, sel_registerName("results"));
         unsigned long total = results
             ? ((unsigned long (*)(id, SEL))objc_msgSend)(results, sel_registerName("count")) : 0;
+
+        // 0 条且带错误：是失败，不是「画面上没字」，必须如实报错，不能返回空数组装成功
+        if (total == 0 && nserr) {
+            SBLogSync("AV ocr failed with error, 0 results");
+            snprintf(json, jsonSz, "{\"count\":0,\"items\":[],\"error\":\"OCR_FAILED_WITH_ERROR\"}");
+            avRel(req);
+            avRel(handler);
+            return 0;
+        }
 
         // ---- 5. 转成屏幕点坐标（boundingBox 归一化、原点左下）----
         int used = 0;
