@@ -74,5 +74,5 @@ void SBRegBoot(void) {
     // 第二个只读能力：按文字在前台 App 里定位一个元素，拿坐标。
     // 内部走 findq（只按文字查，不枚举全树），这是 1.8.25 逐条验证过、SpringBoard 全程存活的路径。
     SBRegAdd("find_element", "在当前前台应用里按文字查找界面元素，返回它的屏幕坐标（点）",
-        "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\",\"description\":\"要查找的文字，支持部分匹配，例如 无线、奶茶、芝士\"}},\"required\":[\"text\"]}");
+        "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\",\"description\":\"要查找的文字，支持部分匹配，例如 无线、奶茶、芝士\"},\"app\":{\"type\":\"string\",\"description\":\"目标应用名或 bundle id，例如 设置、微信。省略则按当前前台应用查找\"}},\"required\":[\"text\"]}");
 }
