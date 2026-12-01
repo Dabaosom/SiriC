@@ -132,7 +132,6 @@ void SBAXCmdBoot(void);
 void SBHidProbe(void);
 void SBHidTap(double x, double y);
 const char *SBHidFront(void);
-int  SBHidFrontPid(void);      // 前台 App 的 pid，只查 SpringBoard 对象图，不碰 AX
 void SBHidFrontProbe(void);
 void SBHidBksTap(double x, double y);
 int  SBTapAt(double x, double y);
@@ -258,3 +257,9 @@ int  SBAdReady(void);
 int  SBAgentStart(const char *userText, id conn);
 int  SBAgentEnabled(void);
 void SBAgentCmdBoot(void);      // 文件触发的 Agent 自测通道（agent.cmd）
+
+// ===== Phase 5：视觉定位（本地 Vision OCR）=====
+// 返回 1 = 有结果（json 里是 items，可能为空数组），0 = 失败（json 里带 error 码）。
+// 全程不碰 AX、不跨进程、不走主线程；Vision 运行时 dlopen，加载失败只降级本工具。
+int  SBAVisionOCR(const char *jpgPath, int ptW, int ptH, int maxItems, char *json, int jsonSz);
+int  SBAVisionState(void);
