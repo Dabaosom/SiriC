@@ -11,9 +11,9 @@
 #include <time.h>
 #include <unistd.h>
 
-#define SB_AG_MAX_STEPS 10
-#define SB_AG_MSG_CAP   32768
-#define SB_AG_BODY_CAP  40960
+#define SB_AG_MAX_STEPS 16
+#define SB_AG_MSG_CAP   49152
+#define SB_AG_BODY_CAP  57344
 #define SB_AG_RESP_CAP  65536
 #define SB_AG_CALL_MAX  4
 
@@ -102,7 +102,9 @@ static const char *kAgSys =
     "只有它返回 NO_DEEPLINK（那个 App 没有深链）才改成手动输入。"
     "手动输入的顺序：截图看输入框在哪 → tap 它聚焦 → 再截一张（聚焦后输入框位置会变）→ "
     "set_clipboard 把文字放进剪贴板 → 在最新位置上 long_press 唤出菜单 → 截图后 ocr_screen 找到「粘贴」→ tap 它。"
-    "每一步的坐标都必须来自最新那张截图，不能沿用上一步的坐标。";
+    "每一步的坐标都必须来自最新那张截图，不能沿用上一步的坐标。"
+    "ocr_screen 每次都会自己截一张新图，所以不要先调 screenshot 再调它，直接调 ocr_screen 就行；"
+    "只有真的想看一眼画面时才单独用 screenshot。";
 
 static void *agThread(void *p) {
     SBAgJob *j = (SBAgJob *)p;
