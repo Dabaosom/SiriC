@@ -1998,6 +1998,16 @@ static void SBOnText(id text, id conn) {
     // 1.8.60：每句新话先弃掉上一轮（作废在途答案 / 取消网络 / 放行回执 / 清 busy），
     // 否则上一轮的异步结果（快捷指令超时提示、旧 AI 答案）会塞进这一轮的窗口。
     SBAbandonTurn("new text");
+    // Phase 2：agent=1 时，任务执行交给 Agent（模型 + 工具循环）。
+    // 只有会话控制（打断/退下/手势）还留在本地，这是文档允许保留的「确定性约束」。
+    if (!forceAI && SBAgentEnabled()) {
+        unsigned long arid = SBRouteNextSeq();
+        if (SBAgentStart(t, conn)) {
+            SBLogSync("RT #%lu <%s> -> agent", arid, t);
+            return;
+        }
+        SBLogSync("RT #%lu agent start failed -> fallback", arid);
+    }
     // 1.8.59：统一路由——只问一处，拿到「谁答 + 凭什么」，日志带请求序号。
     // 原来三段 if 各自打 IRX，快捷指令那条甚至先执行再判，出问题没法复盘顺序。
     {
@@ -2325,6 +2335,8 @@ static void SBBoot(void) {
     sbStageMarker(recOk ? 0x5B31 : 0x5B32);
     SBSetTextFunc(SBOnText);
     sbStageMarker(0x5B41);
+    SBRegBoot();                 // Phase 2：注册工具（目前只有 open_app）
+    SBLogSync("AGENT tools=%d flag=%d", SBRegCount(), SBAgentEnabled());
     {
         pthread_t eth;
         if (pthread_create(&eth, NULL, sbEntryScanThread, NULL) == 0) pthread_detach(eth);
