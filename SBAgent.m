@@ -97,7 +97,12 @@ static const char *kAgSys =
     "每次回复最多只调用一个工具，必须等这个工具的真实结果返回后，再决定下一步该调什么，"
     "禁止在一次回复里同时发起多个工具调用。"
     "任务完成就用一句简短中文口语回复（不超过30字）；还需要动作就继续调用工具。"
-    "涉及支付、发送消息、删除等不可逆操作前必须先向用户确认。";
+    "涉及支付、发送消息、删除等不可逆操作前必须先向用户确认。"
+    "要在某个 App 里搜东西，先用 search_in_app，它直接跳到搜索结果页、一个字都不用打；"
+    "只有它返回 NO_DEEPLINK（那个 App 没有深链）才改成手动输入。"
+    "手动输入的顺序：截图看输入框在哪 → tap 它聚焦 → 再截一张（聚焦后输入框位置会变）→ "
+    "set_clipboard 把文字放进剪贴板 → 在最新位置上 long_press 唤出菜单 → 截图后 ocr_screen 找到「粘贴」→ tap 它。"
+    "每一步的坐标都必须来自最新那张截图，不能沿用上一步的坐标。";
 
 static void *agThread(void *p) {
     SBAgJob *j = (SBAgJob *)p;
@@ -108,7 +113,7 @@ static void *agThread(void *p) {
     char elems[SB_AG_MSG_CAP];
     elems[0] = 0;
     {
-        char sysEsc[1024], usrEsc[1024], tmp[2200];
+        char sysEsc[1800], usrEsc[1024], tmp[3200];
         agEscape(kAgSys, sysEsc, (int)sizeof sysEsc);
         agEscape(j->text, usrEsc, (int)sizeof usrEsc);
         snprintf(tmp, sizeof tmp, "{\"role\":\"system\",\"content\":\"%s\"}", sysEsc);
