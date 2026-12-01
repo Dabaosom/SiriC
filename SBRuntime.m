@@ -207,13 +207,30 @@ int SBRunTool(const char *name, const char *argsJson, int taskId, char *out, int
         if (!ok && nm[0]) ok = SBOpenAppNamed(nm);
         if (!ok && bid[0] && !strchr(bid, '.')) ok = SBOpenAppNamed(bid);
 
+        // 2026-12-01：SpringBoard 刚重启时 LSApplicationWorkspace 是冷的，
+        // 实测重启后约 3 分钟内首次调用 100% 失败，而那条失败并不代表 App 打不开。
+        // 这里只补一次、只等 1.2 秒 —— 文档第 410 行禁止执行层无限重试，
+        // 所以重试次数和等待时长都是硬编码上限，不做自适应延长。
+        int retried = 0;
         if (!ok) {
-            rtOut(out, sz, taskId, "failed", NULL, "APP_LAUNCH_FAILED", "Application launch failed");
+            SBLogSync("RT open_app first try failed, retry once after 1.2s");
+            usleep(1200000);
+            if (bid[0]) ok = SBOpenAppID(bid);
+            if (!ok && nm[0]) ok = SBOpenAppNamed(nm);
+            if (!ok && bid[0] && !strchr(bid, '.')) ok = SBOpenAppNamed(bid);
+            retried = 1;
+            SBLogSync("RT open_app retry ok=%d", (int)ok);
+        }
+
+        if (!ok) {
+            rtOut(out, sz, taskId, "failed", NULL, "APP_LAUNCH_FAILED",
+                  "Application launch failed after 2 attempts");
             return 0;
         }
         char res[320];
         snprintf(res, sizeof res,
-                 "{\"app_opened\":true,\"bundle_id\":\"%s\"}", bid[0] ? bid : "");
+                 "{\"app_opened\":true,\"bundle_id\":\"%s\",\"retried\":%s}",
+                 bid[0] ? bid : "", retried ? "true" : "false");
         rtOut(out, sz, taskId, "success", res, NULL, NULL);
         return 1;
     }
