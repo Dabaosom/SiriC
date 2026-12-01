@@ -1,0 +1,17 @@
+#!/bin/sh
+# sbd 安装后注册到 launchd。roothide 下 plist 在 /var/jb，普通 rootless 在不同前缀，两处都试。
+set +e
+
+for P in /var/jb/Library/LaunchDaemons/com.doubao.siribridge.sbd.plist \
+         /Library/LaunchDaemons/com.doubao.siribridge.sbd.plist; do
+    if [ -f "$P" ]; then
+        launchctl bootout system "$P" >/dev/null 2>&1
+        launchctl bootstrap system "$P" >/dev/null 2>&1 || launchctl load -w "$P" >/dev/null 2>&1
+        echo "sbd: bootstrap $P"
+        break
+    fi
+done
+
+mkdir -p /var/mobile/Library/SiriBridge
+chown mobile:mobile /var/mobile/Library/SiriBridge 2>/dev/null
+exit 0
