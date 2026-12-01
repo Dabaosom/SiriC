@@ -216,14 +216,20 @@ int SBRunTool(const char *name, const char *argsJson, int taskId, char *out, int
             return 0;
         }
         if (tw > 0 && th > 0) fprintf(cf, "shot %d %d\n", tw, th);
-        else fprintf(cf, "shot\n");
+        // 显式指定默认尺寸：不能用裸 shot。
+        // ocr_screen 会用 shot 860 1864 把 sc 线程的默认值改掉，裸 shot 之后就会出 860 宽的图，
+        // 而调用方仍按 430 点算坐标，必然算错。这里把 430x932 钉死。
+        else fprintf(cf, "shot 430 932\n");
         fclose(cf);
 
         // 3 秒上限：sc 线程 300ms 轮询一次，出图实测 268ms
+        // 判完成必须看「大小」而不是「文件存在」：截图线程是先 fopen("w") 建空文件再写，
+        // 只看存在会读到 0 字节，1.8.127 实测踩到 SHOT_EMPTY。
         int got = 0;
         for (int i = 0; i < 30; i++) {
             usleep(100000);
-            if (access(jpgPath, F_OK) == 0) { got = 1; break; }
+            struct stat stq;
+            if (stat(jpgPath, &stq) == 0 && stq.st_size > 2000) { got = 1; break; }
         }
         if (!got) {
             unlink(cmdPath);
@@ -463,9 +469,11 @@ int SBRunTool(const char *name, const char *argsJson, int taskId, char *out, int
             }
             fprintf(cf, "shot 860 1864\n");
             fclose(cf);
+            // 同 screenshot：必须等文件真正写完（>2000 字节），不能只看存在
             for (int i = 0; i < 30; i++) {
                 usleep(100000);
-                if (access(jpgPath, F_OK) == 0) { haveShot = 1; break; }
+                struct stat stq;
+                if (stat(jpgPath, &stq) == 0 && stq.st_size > 2000) { haveShot = 1; break; }
             }
             if (!haveShot) {
                 unlink(cmdPath);
