@@ -1,0 +1,35 @@
+//
+//  SBDJobs.h —— 自动化任务中心：任务定义、定时触发、运行状态
+//
+//  文件分工（Phase B）：
+//    jobs.json        你（或以后的任务中心界面）写的任务定义，daemon 只读不写
+//    jobs.state.json  daemon 独占的运行状态（runs / lastAt / nextAt / lastStatus）
+//    jobs.run.log     每次触发的流水，纯文本追加
+//
+//  触发类型：
+//    daily     {"type":"daily","at":"08:30"}            每天该时刻；可选 "days":[1..7]（1=周一，7=周日）
+//    interval  {"type":"interval","every":600}           每 N 秒（下限 30）
+//
+//  Phase B 只负责「到点触发 + 落记录」。真正把 prompt 交给 Agent 跑，
+//  在 Phase C 把 Agent 循环迁进 daemon 后接在 SBDJobsFire 的落点上。
+//
+
+#import <Foundation/Foundation.h>
+
+// 由 SBDMain.m 实现（内部转发到 daemon 自己的日志通道）
+void SBDJobsLog(const char *fmt, ...);
+
+// 设置工作目录（通常就是 daemon 的 home），必须在 Start 之前调用
+void SBDJobsSetHome(const char *home);
+
+// 启动定时线程：每秒 tick 一次。重复调用无副作用。
+void SBDJobsStart(void);
+
+// 任务快照（定义 + 运行态合并），可直接丢进 JSON
+NSArray *SBDJobsList(void);
+
+// 立即触发一次（手动）。返回 1 = 触发了，0 = 没这个 id 或未启用
+int SBDJobsFire(NSString *jobId, NSString *why);
+
+// 重新读取 jobs.json（改完配置不用重启 daemon）
+int SBDJobsReload(void);
