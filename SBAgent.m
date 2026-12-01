@@ -36,13 +36,40 @@ static void agAppend(char *dst, int cap, const char *piece) {
 static void agEscape(const char *in, char *out, int sz) {
     if (!out || sz <= 0) return;
     int u = 0;
-    for (const char *p = in; p && *p && u < sz - 8; p++) {
+    for (const char *p = in; p && *p && u < sz - 8; ) {
         unsigned char c = (unsigned char)*p;
-        if (c == '"' || c == '\\') { out[u++] = '\\'; out[u++] = (char)c; }
-        else if (c == '\n') { out[u++] = '\\'; out[u++] = 'n'; }
-        else if (c == '\r') { }
-        else if (c == '\t') { out[u++] = ' '; }
-        else out[u++] = (char)c;
+        if (c < 0x80) {
+            if (c == '"' || c == '\\') { out[u++] = '\\'; out[u++] = (char)c; }
+            else if (c == '\n') { out[u++] = '\\'; out[u++] = 'n'; }
+            else if (c == '\r') { }
+            else if (c == '\t') { out[u++] = ' '; }
+            else out[u++] = (char)c;
+            p++;
+            continue;
+        }
+        // 2026-12-01：多字节 UTF-8 必须整段合法才放行。
+        // OCR 按字节缓冲截断会把汉字切成半个，"运动星球全新升�" 里的替换符就是这么来的；
+        // 半个字符进了 JSON body，方舟判 InvalidParameter 拒掉整个请求
+        // （14:47:56 AD resp bytes=196，朋友圈那条），而插件当时还回了「做完了。」。
+        int need;
+        if ((c & 0xE0) == 0xC0) need = 1;
+        else if ((c & 0xF0) == 0xE0) need = 2;
+        else if ((c & 0xF8) == 0xF0) need = 3;
+        else need = -1;
+        int legal = (need >= 0);
+        if (legal) {
+            for (int k = 1; k <= need; k++) {
+                unsigned char c2 = (unsigned char)p[k];
+                if (!c2 || (c2 & 0xC0) != 0x80) { legal = 0; break; }
+            }
+        }
+        if (legal) {
+            for (int k = 0; k <= need; k++) out[u++] = p[k];
+            p += need + 1;
+        } else {
+            out[u++] = '?';   // 非法序列用 ? 顶掉，绝不让它进 JSON
+            p++;
+        }
     }
     out[u] = 0;
 }
@@ -137,6 +164,7 @@ static void *agThread(void *p) {
     char finalText[1024];
     finalText[0] = 0;
     int ok = 0;
+    const char *failWhy = NULL;
 
     for (int step = 0; step < SB_AG_MAX_STEPS; step++) {
         char body[SB_AG_BODY_CAP];
@@ -164,11 +192,20 @@ static void *agThread(void *p) {
         int nc = agScan(parsed, content, (int)sizeof content, ids, names, args, 1);
 
         if (nc <= 0) {
-            // 没有工具调用 = 模型认为任务结束
-            if (content[0]) snprintf(finalText, sizeof finalText, "%s", content);
-            else snprintf(finalText, sizeof finalText, "做完了。");
-            ok = 1;
-            SBAgTaskSet(taskId, SB_AG_COMPLETED, finalText);
+            if (content[0]) {
+                // 没有工具调用、但有内容 = 模型认为任务结束并给出了结论
+                snprintf(finalText, sizeof finalText, "%s", content);
+                ok = 1;
+                SBAgTaskSet(taskId, SB_AG_COMPLETED, finalText);
+                break;
+            }
+            // 2026-12-01：既没有工具调用、也没有任何 content，说明这一轮根本没拿到有效输出
+            // （方舟的 InvalidParameter 是包在 HTTP 200 里回来的，post rc 也是 0）。
+            // 旧代码在这里补一句「做完了。」并置 ok=1，属于文档第 479 行禁止的伪造成功。
+            // 现在如实记失败，交给下面的收尾块再问一次，问不到就照实报。
+            SBLogSync("AGENT empty turn step=%d", step);
+            failWhy = "empty turn";
+            SBAgTaskSet(taskId, SB_AG_FAILED, "empty turn");
             break;
         }
 
@@ -229,8 +266,12 @@ static void *agThread(void *p) {
     }
 
     if (!ok && !finalText[0]) {
-        SBAgTaskSet(taskId, SB_AG_FAILED, "max steps");
-        snprintf(finalText, sizeof finalText, "这个任务我没走通。");
+        SBAgTaskSet(taskId, SB_AG_FAILED, failWhy ? failWhy : "max steps");
+        if (failWhy && !strcmp(failWhy, "empty turn"))
+            snprintf(finalText, sizeof finalText, "刚才没拿到结果，可能是请求出错了，要不要再试一次？");
+        else
+            snprintf(finalText, sizeof finalText, "这个任务我没走通。");
+        SBLogSync("AGENT fail why=%s", failWhy ? failWhy : "max steps");
     }
 
     SBLogSync("AGENT final <%s>", finalText);
