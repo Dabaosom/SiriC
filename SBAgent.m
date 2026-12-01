@@ -195,6 +195,32 @@ static void *agThread(void *p) {
         }
     }
 
+    // 2026-12-01：预算用尽也要交最终回复。
+    // 文档第 235 行要求「任务已经完成，生成最终回复」，第 245 行要求「将最终结果交给 Siri Bridge」，
+    // 第 410 行又要求「必须设置最大重试次数」—— 三条合起来的意思是：步数上限可以有，
+    // 但不能因为撞到上限就当没做完。之前 16 步一到就报「这个任务我没走通」，
+    // 可界面明明已经变对了（搜索框填好、结果已出），等于用本地预算否定了已经发生的事实。
+    // 这里补一次收尾调用：不带 tools、tool_choice=none，让 AI 基于已有历史说最后一句话。
+    // 说什么由它自己判断，执行层不替它编。
+    if (!ok && !finalText[0]) {
+        char body[SB_AG_BODY_CAP];
+        snprintf(body, sizeof body,
+            "{\"model\":\"%s\",\"messages\":[%s],\"tools\":%s,\"tool_choice\":\"none\",\"max_tokens\":%lld}",
+            SBAdModel(), elems, tools, SBAdMaxTok());
+        char resp[SB_AG_RESP_CAP];
+        if (SBAdPostRaw(body, 25.0, resp, (int)sizeof resp) == 0) {
+            char parsed[16384], content[1600];
+            char w1[SB_AG_CALL_MAX][96], w2[SB_AG_CALL_MAX][48], w3[SB_AG_CALL_MAX][1024];
+            SBAdParse(resp, parsed, (int)sizeof parsed);
+            agScan(parsed, content, (int)sizeof content, w1, w2, w3, 0);
+            if (content[0]) {
+                snprintf(finalText, sizeof finalText, "%s", content);
+                ok = 1;
+                SBLogSync("AGENT wrap-up <%s>", finalText);
+            }
+        }
+    }
+
     if (!ok && !finalText[0]) {
         SBAgTaskSet(taskId, SB_AG_FAILED, "max steps");
         snprintf(finalText, sizeof finalText, "这个任务我没走通。");
