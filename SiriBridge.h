@@ -117,6 +117,9 @@ const char *SBSpeakFreshText(void);
 void SBSpeakFreshClear(void);
 // 1.8.152：TTS 合成探针（只统计帧数，不播放）
 void SBTTSTest(void);
+// 1.8.155：本地播报（AVAudioSession Playback + AVSpeechSynthesizer），不依赖 Siri 面板
+void SBTTSSpeak(const char *text);
+void SBTTSSpeakStop(void);
 // 1.6.25：冷却窗 —— AI 答案已提交，但系统自己的回答可能晚几百毫秒才下发，
 // 这段时间仍要吞，否则原生那句会叠在 AI 答案上；冷却期吞完立刻回执（不按住）。
 void SBCoolStart(double secs);
