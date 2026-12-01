@@ -224,6 +224,14 @@ static void *agThread(void *p) {
     int overdue = 0;
 
     for (int step = 0; step < SB_AG_MAX_STEPS; step++) {
+        // 1.8.144：额度硬闸。到上限就不发请求了——方舟用尽额度后仍会在 HTTP 200
+        // 里回 AccountOverdueError，那一次请求是真扣费的，不能靠「等它报错」来止损。
+        if (SBQuotaBlocked()) {
+            SBAgTaskSet(taskId, SB_AG_FAILED, "quota exhausted");
+            snprintf(finalText, sizeof finalText,
+                     "这个模型的免费额度已经用完（50万 token），换个模型或充值后再试。");
+            break;
+        }
         char body[SB_AG_BODY_CAP];
         snprintf(body, sizeof body,
             "{\"model\":\"%s\",\"messages\":[%s],\"tools\":%s,\"tool_choice\":\"auto\","
@@ -241,6 +249,10 @@ static void *agThread(void *p) {
 
         char parsed[16384];
         SBAdParse(resp, parsed, (int)sizeof parsed);
+
+        // 1.8.144：这一轮已经发出去并计费了，不管内容处理成什么样都要先记账
+        SBLogSync("QUOTA used=%lld/%lld",
+                  SBQuotaAdd(resp), (long long)SB_QUOTA_LIMIT);
 
         char content[1600];
         char ids[SB_AG_CALL_MAX][96], names[SB_AG_CALL_MAX][48], args[SB_AG_CALL_MAX][1024];
@@ -312,13 +324,14 @@ static void *agThread(void *p) {
     // 可界面明明已经变对了（搜索框填好、结果已出），等于用本地预算否定了已经发生的事实。
     // 这里补一次收尾调用：不带 tools、tool_choice=none，让 AI 基于已有历史说最后一句话。
     // 说什么由它自己判断，执行层不替它编。
-    if (!ok && !finalText[0] && !overdue) {
+    if (!ok && !finalText[0] && !overdue && !SBQuotaBlocked()) {
         char body[SB_AG_BODY_CAP];
         snprintf(body, sizeof body,
             "{\"model\":\"%s\",\"messages\":[%s],\"tools\":%s,\"tool_choice\":\"none\",\"max_tokens\":%lld}",
             SBAdModel(), elems, tools, SBAdMaxTok());
         char resp[SB_AG_RESP_CAP];
         if (SBAdPostRaw(body, 25.0, resp, (int)sizeof resp) == 0) {
+            SBQuotaAdd(resp);   // 1.8.144：收尾调用同样计费，必须记账
             char parsed[16384], content[1600];
             char w1[SB_AG_CALL_MAX][96], w2[SB_AG_CALL_MAX][48], w3[SB_AG_CALL_MAX][1024];
             SBAdParse(resp, parsed, (int)sizeof parsed);
