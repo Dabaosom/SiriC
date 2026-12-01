@@ -1,8 +1,8 @@
 Package: com.doubao.siribridge
 Name: SiriBridge
-Version: 1.8.141
+Version: 1.8.142
 Architecture: iphoneos-arm64e
-Description: Siri AI bridge - overdue hint (1.8.141)
+Description: Siri AI bridge - session history (1.8.142)
 Maintainer: doubao
 Author: doubao
 Section: Tweaks
