@@ -2337,6 +2337,7 @@ static void SBBoot(void) {
     sbStageMarker(0x5B41);
     SBRegBoot();                 // Phase 2：注册工具（目前只有 open_app）
     SBLogSync("AGENT tools=%d flag=%d", SBRegCount(), SBAgentEnabled());
+    SBAgentCmdBoot();            // Phase 2：agent.cmd 自测通道
     {
         pthread_t eth;
         if (pthread_create(&eth, NULL, sbEntryScanThread, NULL) == 0) pthread_detach(eth);
