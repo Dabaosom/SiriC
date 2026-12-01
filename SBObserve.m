@@ -155,6 +155,10 @@ int SBObsRewriteHeld(id text, id speak) {
     return 1;
 }
 
+int SBObsHeldAlive(void) {
+    return g_holdCmd ? 1 : 0;
+}
+
 // _requestDidEnd 是「本轮请求结束」的收尾点，void、无回执，按住它不会悬挂任何东西。
 static void sbObsReqEnd(id self, SEL _cmd) {
     if (SBAIPending()) { SBLogSync("OBS hold reqEnd"); return; }
@@ -240,6 +244,19 @@ static void sbObsCmd(id self, SEL _cmd, id cmd, id reply) {
             g_heldReply = p_blockCopy ? p_blockCopy(reply) : (void *)reply;
             int gen = ++g_holdGen;
             SBLogSync("OBS held reply save copy=%d gen=%d", p_blockCopy ? 1 : 0, gen);
+            // 1.8.148：fresh 播报 —— 待播文本已在手，扣住即改写放行。
+            // 这一条走的是原实现的原生渲染 + 原生 TTS，所以会真的念出来。
+            const char *ft = SBSpeakFreshText();
+            if (ft && *ft) {
+                SBLogSync("OBS fresh hit len=%lu", (unsigned long)strlen(ft));
+                id t2 = SBStr(ft);
+                SBSpeakFreshClear();
+                if (t2 && SBObsRewriteHeld(t2, t2)) {
+                    SBLogSync("OBS fresh rewrite ok");
+                    return;
+                }
+                SBLogSync("OBS fresh rewrite fail");
+            }
             // 1.5.5 兜底：AI 迟迟不回来（或失败路径没走到）时，12 秒后自己放行回执。
             // 1.6.8：定时器必须带轮次，否则上一轮的 timer 会提前放行这一轮的回执。
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12 * NSEC_PER_SEC)),
