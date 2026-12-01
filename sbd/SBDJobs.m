@@ -11,6 +11,9 @@
 #include <stdarg.h>
 #include <errno.h>
 #include <pthread/qos.h>
+#include <dlfcn.h>
+#import <objc/runtime.h>
+#import <objc/message.h>
 
 static NSRecursiveLock *gLock = nil;
 static NSMutableArray *gDefs = nil;         // 定义（jobs.json 原样）
@@ -125,6 +128,78 @@ static void saveState(void) {
     writeJson(@{ @"ver": @1, @"at": @((long long)time(NULL)), @"state": gState }, statePath());
 }
 
+// ---------- 动作执行 ----------
+//
+//  Phase B 的最小执行面：jobs.json 里可以带 action，daemon 直接做，不经过模型。
+//  这样「30 秒后打开微信」这种验证不依赖 Agent 循环是否已迁进来。
+//    {"type":"open_app","bundle":"com.tencent.xin"}
+//    {"type":"url","url":"prefs:root=WIFI"}
+//
+//  LSApplicationWorkspace 走 dlopen + objc_msgSend 动态取，避免为它加 link 依赖。
+static void *lswHandle(void) {
+    static void *h = NULL;
+    static int tried = 0;
+    if (tried) return h;
+    tried = 1;
+    const char *paths[] = {
+        "/System/Library/Frameworks/MobileCoreServices.framework/MobileCoreServices",
+        "/System/Library/PrivateFrameworks/MobileCoreServices.framework/MobileCoreServices",
+        "/System/Library/Frameworks/CoreServices.framework/CoreServices",
+        NULL
+    };
+    for (int i = 0; paths[i]; i++) {
+        h = dlopen(paths[i], RTLD_LAZY);
+        if (h) { SBDJobsLog("ACT dlopen %s ok", paths[i]); return h; }
+    }
+    SBDJobsLog("ACT dlopen all fail");
+    return NULL;
+}
+
+static id lsWorkspace(void) {
+    lswHandle();
+    Class cls = objc_getClass("LSApplicationWorkspace");
+    if (!cls) { SBDJobsLog("ACT no LSApplicationWorkspace"); return nil; }
+    SEL sel = sel_registerName("defaultWorkspace");
+    if (![cls respondsToSelector:sel]) return nil;
+    return ((id (*)(id, SEL))objc_msgSend)((id)cls, sel);
+}
+
+static int actOpenApp(NSString *bundle) {
+    if (bundle.length == 0) return 0;
+    id ws = lsWorkspace();
+    if (!ws) return 0;
+    SEL sel = sel_registerName("openApplicationWithBundleID:");
+    if (![ws respondsToSelector:sel]) return 0;
+    BOOL ok = ((BOOL (*)(id, SEL, id))objc_msgSend)(ws, sel, bundle);
+    SBDJobsLog("ACT open_app %s -> %d", bundle.UTF8String, ok ? 1 : 0);
+    return ok ? 1 : 0;
+}
+
+static int actOpenURL(NSString *url) {
+    if (url.length == 0) return 0;
+    id ws = lsWorkspace();
+    NSURL *u = [NSURL URLWithString:url];
+    if (!ws || !u) return 0;
+    SEL sel = sel_registerName("openURL:withOptions:");
+    if ([ws respondsToSelector:sel]) {
+        BOOL ok = ((BOOL (*)(id, SEL, id, id))objc_msgSend)(ws, sel, u, @{});
+        SBDJobsLog("ACT open_url %s -> %d", url.UTF8String, ok ? 1 : 0);
+        return ok ? 1 : 0;
+    }
+    return 0;
+}
+
+// 返回 1 成功 / 0 失败 / -1 没配 action（交给 Phase C 的 Agent 跑 prompt）
+static int runAction(NSDictionary *job) {
+    NSDictionary *act = [job[@"action"] isKindOfClass:[NSDictionary class]] ? job[@"action"] : nil;
+    if (!act) return -1;
+    NSString *type = act[@"type"];
+    if ([type isEqualToString:@"open_app"])  return actOpenApp(act[@"bundle"]);
+    if ([type isEqualToString:@"url"])       return actOpenURL(act[@"url"]);
+    SBDJobsLog("ACT unknown type %s", (type ?: @"-").UTF8String);
+    return 0;
+}
+
 // ---------- 核心 ----------
 
 static void fireJob(NSMutableDictionary *job, NSString *why) {
@@ -137,14 +212,24 @@ static void fireJob(NSMutableDictionary *job, NSString *why) {
     int runs = [st[@"runs"] intValue] + 1;
     st[@"runs"] = @(runs);
     st[@"lastAt"] = @((long long)now);
-    st[@"lastStatus"] = @"fired";
     st[@"lastWhy"] = why ?: @"-";
     st[@"nextAt"] = @((long long)computeNext(job, now, (time_t)prevNext));
+
+    // 有 action 就直接做；没配 action 的留给 Phase C 的 Agent 执行 prompt
+    int act = runAction(job);
+    if (act == 1) {
+        st[@"lastStatus"] = @"ok";
+    } else if (act == 0) {
+        st[@"lastStatus"] = @"act-fail";
+    } else {
+        st[@"lastStatus"] = @"fired";
+    }
+    st[@"lastAct"] = @(act);
     saveState();
     appendRun(jid, why ?: @"-", now);
 
-    SBDJobsLog("JOB fire id=%s why=%s runs=%d next=%lld",
-               jid.UTF8String, (why ?: @"-").UTF8String, runs,
+    SBDJobsLog("JOB fire id=%s why=%s runs=%d act=%d next=%lld",
+               jid.UTF8String, (why ?: @"-").UTF8String, runs, act,
                (long long)[st[@"nextAt"] longLongValue]);
 }
 
@@ -158,6 +243,8 @@ static void tick(time_t now) {
         if (![jid isKindOfClass:[NSString class]] || jid.length == 0) continue;
 
         NSMutableDictionary *st = stateFor(jid);
+        int maxRuns = [job[@"maxRuns"] intValue];
+        if (maxRuns > 0 && [st[@"runs"] intValue] >= maxRuns) continue;   // 跑够次数就停
         long long nextAt = [st[@"nextAt"] longLongValue];
         if (nextAt <= 0) {
             // 首次见到这个任务（或刚启用）：算下一次，不立刻补跑
@@ -278,10 +365,13 @@ NSArray *SBDJobsList(void) {
             @"enabled": @([j[@"enabled"] boolValue]),
             @"trigger": j[@"trigger"] ?: @{},
             @"prompt": j[@"prompt"] ?: @"",
+            @"action": j[@"action"] ?: @{},
+            @"maxRuns": j[@"maxRuns"] ?: @0,
             @"runs": st[@"runs"] ?: @0,
             @"lastAt": st[@"lastAt"] ?: @0,
             @"nextAt": st[@"nextAt"] ?: @0,
             @"lastStatus": st[@"lastStatus"] ?: @"idle",
+            @"lastAct": st[@"lastAct"] ?: @(-2),
         }];
     }
     [gLock unlock];
