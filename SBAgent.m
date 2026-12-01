@@ -11,9 +11,9 @@
 #include <time.h>
 #include <unistd.h>
 
-#define SB_AG_MAX_STEPS 16
-#define SB_AG_MSG_CAP   49152
-#define SB_AG_BODY_CAP  57344
+#define SB_AG_MAX_STEPS 30
+#define SB_AG_MSG_CAP   81920
+#define SB_AG_BODY_CAP  98304
 #define SB_AG_RESP_CAP  65536
 #define SB_AG_CALL_MAX  4
 
@@ -22,7 +22,14 @@ typedef struct { char *text; id conn; } SBAgJob;
 static void agAppend(char *dst, int cap, const char *piece) {
     if (!dst || !piece) return;
     size_t L = strlen(dst), P = strlen(piece);
-    if (L + P >= (size_t)cap - 1) return;
+    if (L + P >= (size_t)cap - 1) {
+        // 30 步的上下文是有限窗口（文档第 368 行：「应该采用有限上下文窗口」）。
+        // 装不下就丢后面的，绝不能写越界；但要留一声 —— 模型少了历史还浑然不知，
+        // 表现就是凭空重复同一个动作，比崩溃更难查。
+        static int warned = 0;
+        if (!warned) { warned = 1; SBLogSync("AGENT ctx full at %d/%d", (int)L, cap); }
+        return;
+    }
     memcpy(dst + L, piece, P + 1);
 }
 
