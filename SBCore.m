@@ -2526,6 +2526,14 @@ static void SBBoot(void) {
     // 不做批量试听 —— 1.8.158 一次排 8 句把 SpringBoard 崩进安全模式，那条路废弃。
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6 * NSEC_PER_SEC)),
                    dispatch_get_main_queue(), ^{ SBTTSTest(); });
+    // Phase A：独立进程握手。sbd 没装/没起来只会打一行 fail，不影响任何现有功能。
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(9 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        char rb[512];
+        rb[0] = 0;
+        if (SBDPing(rb, (int)sizeof rb)) SBLogSync("SBD ping ok %s", rb);
+        else SBLogSync("SBD ping fail");
+    });
     // 1.8.66：1.8.64/1.8.65 的"Siri 类枚举"实测会把 SpringBoard 打死（launchctl 显示 -9），
     // 全表扫类的路径整体移除。1.8.67 改成按名字精确探针，且只有 dumpcls 文件在时才跑。
     if (sbProbeRequested()) {
