@@ -198,7 +198,7 @@ static int runAction(NSDictionary *job) {
     NSString *type = act[@"type"];
     if ([type isEqualToString:@"open_app"])  return actOpenApp(act[@"bundle"]);
     if ([type isEqualToString:@"url"])       return actOpenURL(act[@"url"]);
-    if (![SBDExecReady()]) {
+    if (!SBDExecReady()) {
         // SpringBoard 还没连上（刚重启/刚装包）：先别算失败，让上层延后重试
         SBDJobsLog("ACT wait: no executor");
         return 2;
