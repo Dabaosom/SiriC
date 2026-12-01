@@ -17,6 +17,77 @@
 static int g_ttsDone = 0;
 static void *g_ttsSend = NULL;
 static id g_ttsSyn = nil;
+static id g_saySyn = nil;      // 1.8.155：正式播报用的复用实例
+static int g_audioUp = 0;      // 1.8.155：音频会话是否已激活（一次即可，不要反复 deactivate）
+
+// 1.8.155：激活音频会话。1.8.153/154 的结论 —— 合成正常但完全静音，
+// 唯一差别就是这一步；setCategory:Playback + setActive:YES 之后立刻出声。
+static void sbTTSAudioUp(void) {
+    if (g_audioUp) return;
+    void *p_send = g_ttsSend ? g_ttsSend : dlsym(RTLD_DEFAULT, "objc_msgSend");
+    if (!p_send) return;
+    g_ttsSend = p_send;
+    Class asc = objc_getClass("AVAudioSession");
+    if (!asc) { SBLogSync("SAYP no session cls"); return; }
+    id inst = ((id (*)(id, SEL))p_send)((id)asc, sel_registerName("sharedInstance"));
+    if (!inst) { SBLogSync("SAYP no session inst"); return; }
+    id err = nil;
+    ((BOOL (*)(id, SEL, id, id *))p_send)(inst, sel_registerName("setCategory:error:"),
+                                          SBStr("AVAudioSessionCategoryPlayback"), &err);
+    err = nil;
+    BOOL ok = ((BOOL (*)(id, SEL, BOOL, id *))p_send)(inst, sel_registerName("setActive:error:"), YES, &err);
+    g_audioUp = ok ? 1 : 0;
+    SBLogSync("SAYP session active=%d", (int)ok);
+}
+
+// 1.8.155：正式播报入口。念 AI 的回复，不依赖 Siri 面板、不另起请求。
+void SBTTSSpeak(const char *text) {
+    if (!text || !*text) return;
+    void *p_send = g_ttsSend ? g_ttsSend : dlsym(RTLD_DEFAULT, "objc_msgSend");
+    if (!p_send) { SBLogSync("SAYP no msgSend"); return; }
+    g_ttsSend = p_send;
+
+    void *h = dlopen("/System/Library/Frameworks/AVFAudio.framework/AVFAudio", RTLD_LAZY | RTLD_GLOBAL);
+    if (!h) dlopen("/System/Library/Frameworks/AVFoundation.framework/AVFoundation", RTLD_LAZY | RTLD_GLOBAL);
+
+    Class utt = objc_getClass("AVSpeechUtterance");
+    Class voi = objc_getClass("AVSpeechSynthesisVoice");
+    if (!utt) { SBLogSync("SAYP no utterance cls"); return; }
+
+    sbTTSAudioUp();
+
+    if (!g_saySyn) {
+        g_saySyn = SBMsgC(SBNewC("AVSpeechSynthesizer"), "retain");
+        if (!g_saySyn) { SBLogSync("SAYP no synth"); return; }
+    }
+    // 新的一句来了，先把上一句掐掉，避免叠在一起
+    if (SBHasSelC(g_saySyn, "stopSpeakingAtBoundary:")) {
+        ((void (*)(id, SEL, long))p_send)(g_saySyn, sel_registerName("stopSpeakingAtBoundary:"), 0L);
+    }
+
+    id u = ((id (*)(id, SEL, id))p_send)((id)utt, sel_registerName("speechUtteranceWithString:"), SBStr(text));
+    if (!u) { SBLogSync("SAYP utterance nil"); return; }
+    if (voi && SBHasSelC((id)voi, "voiceWithLanguage:")) {
+        id zh = ((id (*)(id, SEL, id))p_send)((id)voi, sel_registerName("voiceWithLanguage:"), SBStr("zh-CN"));
+        if (zh) SBSetC(u, "setVoice:", zh);
+    }
+    ((void (*)(id, SEL, float))p_send)(u, sel_registerName("setVolume:"), 1.0f);
+
+    SBLogSync("SAYP speak len=%lu", (unsigned long)strlen(text));
+    ((void (*)(id, SEL, id))p_send)(g_saySyn, sel_registerName("speakUtterance:"), u);
+    SBMsgC(u, "release");
+}
+
+// 1.8.155：任务被新指令打断时，把还没念完的那句停掉。
+void SBTTSSpeakStop(void) {
+    if (!g_saySyn) return;
+    void *p_send = g_ttsSend ? g_ttsSend : dlsym(RTLD_DEFAULT, "objc_msgSend");
+    if (!p_send) return;
+    if (SBHasSelC(g_saySyn, "stopSpeakingAtBoundary:")) {
+        ((void (*)(id, SEL, long))p_send)(g_saySyn, sel_registerName("stopSpeakingAtBoundary:"), 0L);
+        SBLogSync("SAYP stop");
+    }
+}
 
 void SBTTSTest(void) {
     if (g_ttsDone) return;
