@@ -78,4 +78,10 @@ void SBRegBoot(void) {
     // 第三个能力：坐标点击。坐标口径与 screenshot / find_element 完全一致（点，430x932）。
     SBRegAdd("tap_screen", "在屏幕指定坐标点一下，坐标单位是点，直接使用 find_element 返回的 x、y",
         "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"description\":\"横坐标（点）\"},\"y\":{\"type\":\"number\",\"description\":\"纵坐标（点）\"}},\"required\":[\"x\",\"y\"]}");
+    // 第四个能力：视觉定位（本地 Vision OCR）。
+    // 文档 Phase 5 的「视觉定位」。findq 只能按 label 匹配，第三方 App 里大量元素没 label，
+    // 所以补一条看画面认字的路径：截图 → 识别文字 → 给坐标，之后接 tap_screen 点下去。
+    // 纯本地，零网络，返回的 x/y 与 find_element 同一套点坐标口径。
+    SBRegAdd("ocr_screen", "截取屏幕并识别上面的文字，返回每段文字的内容、置信度和屏幕坐标（点）。当 find_element 在某个 App 里找不到元素时，用它看界面上到底有什么",
+        "{\"type\":\"object\",\"properties\":{\"max\":{\"type\":\"integer\",\"description\":\"最多返回多少条文字，默认40\"},\"reuse\":{\"type\":\"boolean\",\"description\":\"true 表示复用刚刚截图的结果，不再重新截屏，可省约300毫秒\"}}}");
 }
