@@ -1,8 +1,8 @@
 Package: com.doubao.siribridge
 Name: SiriBridge
-Version: 1.8.115
+Version: 1.8.116
 Architecture: iphoneos-arm64e
-Description: Siri AI bridge - uitree timeout+tool test channel (1.8.115)
+Description: Siri AI bridge - uitree waiter-side timeout (1.8.116)
 Maintainer: doubao
 Author: doubao
 Section: Tweaks
