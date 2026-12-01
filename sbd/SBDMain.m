@@ -21,11 +21,13 @@
 #include <time.h>
 #include <string.h>
 #include <errno.h>
+#include <sys/types.h>
+#include <dlfcn.h>
 
 #define SBD_HOME        "/var/mobile/Library/SiriBridge"
 #define SBD_SOCK_PATH   SBD_HOME "/sbd.sock"
 #define SBD_LOG_PATH    SBD_HOME "/sbd.log"
-#define SBD_VER         "0.1.1"
+#define SBD_VER         "0.1.3"
 
 // 0.1.1：路径不再是常量。RootHide 下 daemon 的 /var/mobile 可能落不到 SpringBoard
 // 看到的那份目录上，所以启动时逐候选试探，谁可写就用谁；同时把每个失败原因打到
@@ -68,6 +70,44 @@ static void sbdLog(const char *fmt, ...) {
         fprintf(stderr, "SBD LOGFAIL %s errno=%d | %s\n", g_log, errno, buf);
     }
     pthread_mutex_unlock(&g_logMx);
+}
+
+// 0.1.3：直接问内核「这条路径的 file-write-create 是否被沙箱拒」。
+// 返回 0 = 允许，非 0 = 拒绝，-999 = 拿不到 sandbox_check。
+static int sbdSbx(const char *op, const char *path) {
+    static void *chk = NULL;
+    static int tried = 0;
+    if (!tried) {
+        tried = 1;
+        void *h = dlopen("/usr/lib/system/libsystem_sandbox.dylib", RTLD_LAZY);
+        if (!h) h = dlopen("/usr/lib/libsystem_sandbox.dylib", RTLD_LAZY);
+        if (h) chk = dlsym(h, "sandbox_check");
+        fprintf(stderr, "SBD sbx lib=%p sym=%p\n", h, chk);
+    }
+    if (!chk) return -999;
+    int (*f)(pid_t, const char *, int, const char *) =
+        (int (*)(pid_t, const char *, int, const char *))chk;
+    // sandbox_filter_type: SANDBOX_FILTER_PATH = 3
+    return f(getpid(), op, 3, path);
+}
+
+// 返回 0 表示 bind 成功，非 0 失败，*outErr 带 errno。
+static int sbdProbeBind(const char *dir, int *outErr) {
+    char sp[400];
+    snprintf(sp, sizeof sp, "%s/.bindtest", dir);
+    unlink(sp);
+    int s = socket(AF_UNIX, SOCK_STREAM, 0);
+    if (s < 0) { *outErr = errno; return -1; }
+    struct sockaddr_un a;
+    memset(&a, 0, sizeof a);
+    a.sun_family = AF_UNIX;
+    strncpy(a.sun_path, sp, sizeof(a.sun_path) - 1);
+    int r = bind(s, (struct sockaddr *)&a, sizeof a);
+    int e = errno;
+    if (r == 0) unlink(sp);
+    close(s);
+    *outErr = e;
+    return r;
 }
 
 static void sbdWriteLine(int fd, id obj) {
@@ -166,29 +206,62 @@ int main(int argc, char **argv) {
         fprintf(stderr, "SBD start ver=%s pid=%d uid=%d euid=%d\n",
                 SBD_VER, getpid(), getuid(), geteuid());
 
+        fprintf(stderr, "SBD env HOME=%s TMPDIR=%s CFFIXED_USER_HOME=%s\n",
+                getenv("HOME") ? getenv("HOME") : "-",
+                getenv("TMPDIR") ? getenv("TMPDIR") : "-",
+                getenv("CFFIXED_USER_HOME") ? getenv("CFFIXED_USER_HOME") : "-");
+
+        // 0.1.3：以 uid=501 由 launchd 拉起时，/var/mobile/Library/SiriBridge 即使
+        // chown mobile:mobile 755，fopen 与 bind 仍返回 EPERM(1) —— 这是 user/501 域
+        // 服务的沙箱策略，不是文件权限。所以把候选面铺开，每个候选同时报
+        // 「mkdir / 写探针 / sandbox_check / bind 探针」四项，一次跑出可用位置。
         const char *cands[] = {
             "/var/mobile/Library/SiriBridge",
-            "/private/var/mobile/Library/SiriBridge",
-            "/var/jb/var/mobile/Library/SiriBridge",
+            "/var/mobile/Documents/siriai",
+            "/var/mobile/Library/Caches/SiriBridge",
+            "/var/tmp",
+            "/tmp",
+            "/var/mobile/Media/SiriBridge",
+            "/private/var/mobile/Documents/siriai",
         };
-        int homeOk = 0;
-        for (unsigned i = 0; i < sizeof(cands) / sizeof(cands[0]); i++) {
-            int mr = mkdir(cands[i], 0755);
+        const int nCand = (int)(sizeof(cands) / sizeof(cands[0]));
+
+        int bestWrite = -1, bestBind = -1, bestBoth = -1;
+        for (int i = 0; i < nCand; i++) {
+            const char *dir = cands[i];
+            int mr = mkdir(dir, 0755);
             int me = errno;
-            sbdSetHome(cands[i]);
+
             char probe[400];
-            snprintf(probe, sizeof probe, "%s/.probe", g_home);
+            snprintf(probe, sizeof probe, "%s/.probe", dir);
             FILE *pf = fopen(probe, "a");
             int pe = errno;
-            int ok = (pf != NULL);
+            int wok = (pf != NULL);
             if (pf) { fclose(pf); unlink(probe); }
-            fprintf(stderr, "SBD try %s mkdir=%d(%d) probe=%s(%d)\n",
-                    cands[i], mr, me, ok ? "ok" : "fail", ok ? 0 : pe);
-            if (ok) { homeOk = 1; break; }
+
+            int sbx = sbdSbx("file-write-create", dir);
+
+            int be = 0;
+            int bok = (sbdProbeBind(dir, &be) == 0);
+
+            fprintf(stderr,
+                    "SBD cand[%d] %s mkdir=%d(%d) write=%s(%d) sbx=%d bind=%s(%d)\n",
+                    i, dir, mr, me, wok ? "ok" : "fail", wok ? 0 : pe,
+                    sbx, bok ? "ok" : "fail", bok ? 0 : be);
+
+            if (wok && bestWrite < 0) bestWrite = i;
+            if (bok && bestBind < 0) bestBind = i;
+            if (wok && bok && bestBoth < 0) bestBoth = i;
         }
-        if (!homeOk) {
+
+        int pick = bestBoth >= 0 ? bestBoth : (bestWrite >= 0 ? bestWrite : bestBind);
+        if (pick >= 0) {
+            sbdSetHome(cands[pick]);
+            fprintf(stderr, "SBD pick[%d] %s (both=%d write=%d bind=%d)\n",
+                    pick, g_home, bestBoth, bestWrite, bestBind);
+        } else {
             sbdSetHome(SBD_HOME);
-            fprintf(stderr, "SBD no writable home, fallback %s\n", g_home);
+            fprintf(stderr, "SBD no usable home, fallback %s\n", g_home);
         }
 
         sbdLog("SBD boot ver=%s pid=%d uid=%d home=%s", SBD_VER, getpid(), getuid(), g_home);
