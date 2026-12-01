@@ -1,8 +1,8 @@
 Package: com.doubao.siribridge
 Name: SiriBridge
-Version: 1.8.131
+Version: 1.8.132
 Architecture: iphoneos-arm64e
-Description: Siri AI bridge - atomic set_clipboard/long_press (1.8.131)
+Description: Siri AI bridge - search_in_app deeplink (1.8.132)
 Maintainer: doubao
 Author: doubao
 Section: Tweaks
