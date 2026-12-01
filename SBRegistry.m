@@ -87,10 +87,10 @@ void SBRegBoot(void) {
     // 第五个能力：写剪贴板。
     // 只提供原子能力，不替 AI 决定怎么粘贴。1.8.130 把整套粘帖塞进一个工具失败过，
     // 原因是输入框聚焦后位置会变，工具内部猜位置必错，而 AI 看不到中间过程无法纠正。
-    SBRegAdd("set_clipboard", "把一段文字放进系统剪贴板，不改变屏幕。之后可以用长按唤出编辑菜单再点「粘贴」把它放进去",
+    SBRegAdd("set_clipboard", "把一段文字放进系统剪贴板，不改变屏幕。往输入框写字的标准用法：tap 输入框聚焦 → 重新截图确认位置 → long_press 该位置唤出菜单 → 截图用 ocr_screen 找「粘贴」→ tap 它",
         "{\"type\":\"object\",\"properties\":{\"text\":{\"type\":\"string\",\"description\":\"要放进剪贴板的文字，例如 奶茶\"}},\"required\":[\"text\"]}");
     // 第六个能力：长按。和 tap 同一条 IOHID 队列，只报已投递。
-    SBRegAdd("long_press", "在屏幕某点按住不放，用来唤出编辑菜单、长按菜单或拖动。坐标单位是点",
+    SBRegAdd("long_press", "在屏幕某点按住不放。按住输入框会弹出「粘贴/自动填充」菜单，按住普通元素会出长按菜单，也可用来拖动。坐标单位是点，必须用最新截图里的位置",
         "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\",\"description\":\"横坐标（点）\"},\"y\":{\"type\":\"number\",\"description\":\"纵坐标（点）\"},\"ms\":{\"type\":\"integer\",\"description\":\"按住时长毫秒，默认800，太短会变成单击\"}},\"required\":[\"x\",\"y\"]}");
     // 第七个能力：滑动手势。和 tap 同一条 IOHID 队列，只报已投递。
     SBRegAdd("swipe", "在屏幕上从一点滑到另一点，用于滚动列表。从下往上滑（y1大 y2小）内容向下滚动，方向别搞反",
