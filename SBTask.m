@@ -185,7 +185,7 @@ long long SBQuotaAdd(const char *respJson) {
 // 这里只处理 1 和 2；3 需要识别真实触摸源，风险更高，单独做。
 
 static int g_gateOwner = SB_OWNER_NONE;
-static int g_gateWaiters = 0;
+static int g_gateHolder = 0;
 static pthread_mutex_t g_gateLock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t  g_gateCond = PTHREAD_COND_INITIALIZER;
 
@@ -205,8 +205,16 @@ int SBGateOwner(void) {
     return o;
 }
 
-// 同 owner 重复获取视为可重入，直接放行（Agent 内部不会嵌套，但调试通道可能同一时刻再要一次）
-int SBGateAcquire(int owner, int timeoutMs) {
+int SBGateHolder(void) {
+    pthread_mutex_lock(&g_gateLock);
+    int h = g_gateHolder;
+    pthread_mutex_unlock(&g_gateLock);
+    return h;
+}
+
+// 重入判据 = 同 owner 且同 holderId。只比 owner 类型是不够的：
+// 两个 Agent 任务都是 SB_OWNER_AGENT，那样会被判成可重入而同时跑。
+int SBGateAcquire(int owner, int holderId, int timeoutMs) {
     if (owner == SB_OWNER_NONE) return 0;
     struct timespec ts;
     clock_gettime(CLOCK_REALTIME, &ts);
@@ -215,29 +223,32 @@ int SBGateAcquire(int owner, int timeoutMs) {
     if (ts.tv_nsec >= 1000000000L) { ts.tv_sec++; ts.tv_nsec -= 1000000000L; }
 
     pthread_mutex_lock(&g_gateLock);
-    while (g_gateOwner != SB_OWNER_NONE && g_gateOwner != owner) {
+    while (g_gateOwner != SB_OWNER_NONE &&
+           !(g_gateOwner == owner && g_gateHolder == holderId)) {
         if (timeoutMs <= 0) { pthread_mutex_unlock(&g_gateLock); return 0; }
         int rc = pthread_cond_timedwait(&g_gateCond, &g_gateLock, &ts);
         if (rc != 0) {   // ETIMEDOUT
+            SBLogSync("GATE acquire timeout holder=%d, held by %s#%d",
+                      holderId, SBGateOwnerName(g_gateOwner), g_gateHolder);
             pthread_mutex_unlock(&g_gateLock);
-            SBLogSync("GATE acquire timeout, held by %s", SBGateOwnerName(g_gateOwner));
             return 0;
         }
     }
     if (g_gateOwner == SB_OWNER_NONE) {
         g_gateOwner = owner;
-        g_gateWaiters = 0;
-        SBLogSync("GATE acquired by %s", SBGateOwnerName(owner));
+        g_gateHolder = holderId;
+        SBLogSync("GATE acquired by %s#%d", SBGateOwnerName(owner), holderId);
     }
     pthread_mutex_unlock(&g_gateLock);
     return 1;
 }
 
-void SBGateRelease(int owner) {
+void SBGateRelease(int owner, int holderId) {
     pthread_mutex_lock(&g_gateLock);
-    if (g_gateOwner == owner) {
+    if (g_gateOwner == owner && g_gateHolder == holderId) {
+        SBLogSync("GATE released by %s#%d", SBGateOwnerName(owner), holderId);
         g_gateOwner = SB_OWNER_NONE;
-        SBLogSync("GATE released by %s", SBGateOwnerName(owner));
+        g_gateHolder = 0;
     }
     pthread_cond_broadcast(&g_gateCond);
     pthread_mutex_unlock(&g_gateLock);
