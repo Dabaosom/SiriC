@@ -4,4 +4,5 @@ set +e
 launchctl bootout system/com.doubao.siribridge.sbd >/dev/null 2>&1
 killall -9 sbd >/dev/null 2>&1
 rm -f /var/mobile/Library/SiriBridge/sbd.pid /var/mobile/Library/SiriBridge/sbd.sock
+rm -f /var/mobile/Library/SiriBridge/sbd.bin
 exit 0
