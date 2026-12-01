@@ -72,7 +72,8 @@ static void sbdLog(const char *fmt, ...) {
 
     pthread_mutex_lock(&g_logMx);
     FILE *f = fopen(g_log, "a");
-    SBD_MARK(f ? "t4 fopen-ok" : "t4 fopen-fail");
+    if (f) SBD_MARK("t4 fopen-ok");
+    else   SBD_MARK("t4 fopen-fail");
     if (f) {
         fprintf(f, "%s.%03d %s\n", ts, (int)(tv.tv_usec / 1000), buf);
         fclose(f);
