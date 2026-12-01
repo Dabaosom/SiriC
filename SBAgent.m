@@ -94,8 +94,10 @@ static int agScan(const char *parsed, char *content, int cSz,
 
 static const char *kAgSys =
     "你是 iOS 上的语音执行助手。必须优先调用已注册的工具来完成用户指令，绝不能凭空编造执行结果。"
-    "每次拿到工具的真实返回后再决定下一步：任务完成就用一句简短中文口语回复（不超过30字）；"
-    "还需要动作就继续调用工具。涉及支付、发送消息、删除等不可逆操作前必须先向用户确认。";
+    "每次回复最多只调用一个工具，必须等这个工具的真实结果返回后，再决定下一步该调什么，"
+    "禁止在一次回复里同时发起多个工具调用。"
+    "任务完成就用一句简短中文口语回复（不超过30字）；还需要动作就继续调用工具。"
+    "涉及支付、发送消息、删除等不可逆操作前必须先向用户确认。";
 
 static void *agThread(void *p) {
     SBAgJob *j = (SBAgJob *)p;
@@ -125,7 +127,8 @@ static void *agThread(void *p) {
     for (int step = 0; step < SB_AG_MAX_STEPS; step++) {
         char body[SB_AG_BODY_CAP];
         snprintf(body, sizeof body,
-            "{\"model\":\"%s\",\"messages\":[%s],\"tools\":%s,\"tool_choice\":\"auto\",\"max_tokens\":%lld}",
+            "{\"model\":\"%s\",\"messages\":[%s],\"tools\":%s,\"tool_choice\":\"auto\","
+            "\"parallel_tool_calls\":false,\"max_tokens\":%lld}",
             SBAdModel(), elems, tools, SBAdMaxTok());
 
         char resp[SB_AG_RESP_CAP];
@@ -142,7 +145,9 @@ static void *agThread(void *p) {
 
         char content[1600];
         char ids[SB_AG_CALL_MAX][96], names[SB_AG_CALL_MAX][48], args[SB_AG_CALL_MAX][1024];
-        int nc = agScan(parsed, content, (int)sizeof content, ids, names, args, SB_AG_CALL_MAX);
+        // 只取第一个调用：Phase 4 要求「根据上一次结果决定下一次调用」，
+        // 一次执行多个等于让模型提前把后面几步也猜完，结果驱动就不成立了。
+        int nc = agScan(parsed, content, (int)sizeof content, ids, names, args, 1);
 
         if (nc <= 0) {
             // 没有工具调用 = 模型认为任务结束
