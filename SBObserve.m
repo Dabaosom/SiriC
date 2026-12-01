@@ -216,6 +216,20 @@ static void sbProbeAddViews(id cmd) {
     SBLogSync("SIG addviews ace=%s", ac ? ac : "(nil)");
 }
 
+// 1.8.158：扣住的原生回答续期。AI 还在跑就再等一轮，不再到点就放行。
+static void sbHoldTick(int gen, int n) {
+    if (g_holdGen != gen) { SBLogSync("OBS tick stale gen=%d now=%d", gen, g_holdGen); return; }
+    if (!g_heldReply) return;
+    if (SBAIPending() && n < 40) {
+        SBLogSync("OBS tick keep n=%d", n);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{ sbHoldTick(gen, n + 1); });
+        return;
+    }
+    SBLogSync("OBS held reply timeout");
+    SBFlushHeldReply();
+}
+
 static void sbObsCmd(id self, SEL _cmd, id cmd, id reply) {
     const char *cn = cmd ? class_getName(object_getClass(cmd)) : "(nil)";
     g_siriVis = 1;
@@ -275,17 +289,11 @@ static void sbObsCmd(id self, SEL _cmd, id cmd, id reply) {
             }
             // 1.5.5 兜底：AI 迟迟不回来（或失败路径没走到）时，12 秒后自己放行回执。
             // 1.6.8：定时器必须带轮次，否则上一轮的 timer 会提前放行这一轮的回执。
+            // 1.8.158：AI 还在跑（长任务 30~60 秒很常见）就不能放行 —— SBFlushHeldReply
+            // 会把原生回答原样交给系统念出来，用户就听到「原生 + 本地」两个声音。
+            // 改成 pending 期间每 12 秒续期一次，最多续 40 次（8 分钟）兜底。
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12 * NSEC_PER_SEC)),
-                           dispatch_get_main_queue(), ^{
-                if (g_holdGen != gen) {
-                    SBLogSync("OBS timeout stale gen=%d now=%d", gen, g_holdGen);
-                    return;
-                }
-                if (g_heldReply) {
-                    SBLogSync("OBS held reply timeout");
-                    SBFlushHeldReply();
-                }
-            });
+                           dispatch_get_main_queue(), ^{ sbHoldTick(gen, 1); });
         } else if (reply) {
             ((void (^)(id, id))reply)(nil, nil);
             SBLogSync("OBS swallow reply done");
