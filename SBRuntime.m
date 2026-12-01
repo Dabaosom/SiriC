@@ -230,7 +230,15 @@ int SBRunTool(const char *name, const char *argsJson, int taskId, char *out, int
             rtOut(out, sz, taskId, "failed", NULL, "BAD_ARGS", "text required");
             return 0;
         }
-        SBLogSync("RT find_element text=<%s>", text);
+        // 前台 pid 只从 SpringBoard 对象图取（SBApplicationController.frontmostApplication），
+        // 不碰 AX。实测 axFrontApp 在设置前台时会拖死进程，这条链必须绕开。
+        int fpid = SBHidFrontPid();
+        if (fpid <= 0) {
+            SBLogSync("RT find_element: no front app");
+            rtOut(out, sz, taskId, "failed", NULL, "NO_FRONT_APP", "no frontmost application");
+            return 0;
+        }
+        SBLogSync("RT find_element text=<%s> pid=%d", text, fpid);
 
         const char *cmdPath = SB_HOME_DIR "/ax.cmd";
         const char *resPath = SB_HOME_DIR "/ax_query.json";
@@ -238,7 +246,7 @@ int SBRunTool(const char *name, const char *argsJson, int taskId, char *out, int
         unlink(resPath);
 
         char cmd[320];
-        snprintf(cmd, sizeof cmd, "findq front label=%s\n", text);
+        snprintf(cmd, sizeof cmd, "findq %d label=%s\n", fpid, text);
 
         FILE *cf = fopen(cmdPath, "w");
         if (!cf) {
