@@ -77,7 +77,7 @@ static void SBTAlert(NSString *title, NSString *msg, UIViewController *from) {
     return s;
 }
 
-- (NSArray *)sbBuildSpecifiers {
+- (NSMutableArray *)sbBuildSpecifiers {
     NSMutableArray *out = [NSMutableArray array];
 
     if (!self.jobs) {
