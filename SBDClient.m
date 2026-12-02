@@ -222,7 +222,7 @@ static void sbdServeLoop(void) {
     static char line[16384];
     static char buf[4096];
 
-    const char *hello = "{\"op\":\"hello\",\"role\":\"sb\",\"ver\":\"1.8.182\"}\n";
+    const char *hello = "{\"op\":\"hello\",\"role\":\"sb\",\"ver\":\"1.8.183\"}\n";
 
     while (g_serveRun) {
         int fd = sbdConnect(2000);
@@ -416,43 +416,79 @@ static int sbdDequeue(char *name, size_t nsz, char *app, size_t asz, int *pct) {
 
 // 前台 App：不再在采样线程里问 SBApplicationController（那是 SpringBoard 的对象，
 // 跨线程访问会挂），改成监听系统广播，回调本来就在主线程，只读 bundleIdentifier。
+//
+// 1.8.183 修正：这里原来用 @"SBApplicationDidBecomeActiveNotification" + block 注册，
+// RootHide 注入下常量字符串的 isa 没被修复，addObserver 第一跳就 SIGBUS；崩在主线程，
+// 信号处理器返回后又重跑同一条指令，一直循环到 watchdog 杀进程（整机卡死）。
+// 现在全部运行时构造：类用 objc_allocateClassPair 现场建，通知名用 stringWithUTF8String，
+// 回调走 target-action，一个 @"…" 和 block 都不出现。
 static char g_frontBundle[128] = {0};
 static pthread_mutex_t g_frontLock = PTHREAD_MUTEX_INITIALIZER;
 
-static void sbdOnAppActive(NSNotification *n) {
-    @autoreleasepool {
-        id app = n.object;
-        NSString *bid = nil;
-        @try {
-            SEL bs = sel_registerName("bundleIdentifier");
-            if (app && [app respondsToSelector:bs])
-                bid = ((id (*)(id, SEL))objc_msgSend)(app, bs);
-        } @catch (NSException *e) {}
-        if (![bid isKindOfClass:[NSString class]] || !bid.length) return;
+static id sbStrRuntime(const char *s) {
+    Class c = objc_getClass("NSString");
+    if (!c || !s) return nil;
+    return ((id (*)(id, SEL, const char *))objc_msgSend)((id)c,
+             sel_registerName("stringWithUTF8String:"), s);
+}
 
-        char old[128] = {0};
-        char cur[128] = {0};
-        snprintf(cur, sizeof cur, "%s", bid.UTF8String);
-        pthread_mutex_lock(&g_frontLock);
-        snprintf(old, sizeof old, "%s", g_frontBundle);
-        snprintf(g_frontBundle, sizeof g_frontBundle, "%s", cur);
-        pthread_mutex_unlock(&g_frontLock);
+static BOOL sbIsStr(id v) {
+    Class c = objc_getClass("NSString");
+    if (!c || !v) return NO;
+    return ((BOOL (*)(id, SEL, Class))objc_msgSend)(v, sel_registerName("isKindOfClass:"), c);
+}
 
-        if (old[0] && strcmp(old, cur)) sbdEnqueue("app_leave", old, -1);
-        sbdEnqueue("app_enter", cur, -1);
-    }
+static void sbdOnAppActiveIMP(id self, SEL _cmd, id note) {
+    (void)self; (void)_cmd;
+    if (!note) return;
+    id app = ((id (*)(id, SEL))objc_msgSend)(note, sel_registerName("object"));
+    if (!app) return;
+
+    SEL bs = sel_registerName("bundleIdentifier");
+    if (!((BOOL (*)(id, SEL, SEL))objc_msgSend)(app, sel_registerName("respondsToSelector:"), bs))
+        return;
+    id bid = ((id (*)(id, SEL))objc_msgSend)(app, bs);
+    if (!sbIsStr(bid)) return;
+    const char *cs = ((const char *(*)(id, SEL))objc_msgSend)(bid, sel_registerName("UTF8String"));
+    if (!cs || !*cs) return;
+
+    char old[128] = {0};
+    pthread_mutex_lock(&g_frontLock);
+    snprintf(old, sizeof old, "%s", g_frontBundle);
+    snprintf(g_frontBundle, sizeof g_frontBundle, "%s", cs);
+    pthread_mutex_unlock(&g_frontLock);
+
+    if (old[0] && strcmp(old, cs)) sbdEnqueue("app_leave", old, -1);
+    sbdEnqueue("app_enter", cs, -1);
 }
 
 static void sbdInstallAppObserver(void) {
     static int done = 0;
     if (done) return;
     done = 1;
-    [[NSNotificationCenter defaultCenter] addObserverForName:@"SBApplicationDidBecomeActiveNotification"
-                                                      object:nil
-                                                       queue:[NSOperationQueue mainQueue]
-                                                  usingBlock:^(NSNotification *note) {
-        sbdOnAppActive(note);
-    }];
+
+    Class base = objc_getClass("NSObject");
+    if (!base) { sbdMark("evt: app observer no NSObject"); return; }
+
+    Class cls = objc_allocateClassPair(base, "SBDAppActiveObserver", 0);
+    if (!cls) { sbdMark("evt: app observer alloc fail"); return; }
+    class_addMethod(cls, sel_registerName("onAppActive:"), (IMP)sbdOnAppActiveIMP, "v@:@");
+    objc_registerClassPair(cls);
+
+    id inst = ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("new"));
+    if (!inst) { sbdMark("evt: app observer no instance"); return; }
+
+    Class ncc = objc_getClass("NSNotificationCenter");
+    id center = ncc ? ((id (*)(id, SEL))objc_msgSend)((id)ncc, sel_registerName("defaultCenter")) : nil;
+    if (!center) { sbdMark("evt: app observer no center"); return; }
+
+    id nm = sbStrRuntime("SBApplicationDidBecomeActiveNotification");
+    if (!nm) { sbdMark("evt: app observer no name"); return; }
+
+    ((void (*)(id, SEL, id, SEL, id, id))objc_msgSend)(center,
+        sel_registerName("addObserver:selector:name:object:"),
+        inst, sel_registerName("onAppActive:"), nm, nil);
+
     sbdMark("evt: app observer installed");
 }
 
@@ -487,7 +523,8 @@ static NSString *sbdBundleFromNotifReq(id req) {
         if (![req respondsToSelector:s]) continue;
         @try {
             id v = ((id (*)(id, SEL))objc_msgSend)(req, s);
-            if ([v isKindOfClass:[NSString class]] && [v length]) return v;
+            if (sbIsStr(v) && ((unsigned long (*)(id, SEL))objc_msgSend)(v, sel_registerName("length")))
+                return v;
         } @catch (NSException *e) {}
     }
     return nil;
@@ -496,8 +533,10 @@ static NSString *sbdBundleFromNotifReq(id req) {
 static void sbdNotifRecv(id self, SEL _cmd, id req) {
     if (g_origNotifRecv) ((void (*)(id, SEL, id))g_origNotifRecv)(self, _cmd, req);
     @autoreleasepool {
-        NSString *bid = sbdBundleFromNotifReq(req);
-        if ([bid length]) sbdEnqueue("notif", [bid UTF8String], -1);
+        id bid = sbdBundleFromNotifReq(req);
+        if (!bid) return;
+        const char *cs = ((const char *(*)(id, SEL))objc_msgSend)(bid, sel_registerName("UTF8String"));
+        if (cs && *cs) sbdEnqueue("notif", cs, -1);
     }
 }
 
@@ -617,8 +656,10 @@ void SBDEventsStart(void) {
         g_evtRun = 0;
         SBLogSync("SBD events thread fail rc=%d", rc);
     } else {
-        // 前台 App 的监听必须在主线程装，通知也在主线程回调
-        dispatch_async(dispatch_get_main_queue(), ^{ sbdInstallAppObserver(); });
+        // 前台 App 的监听：在事件线程里装（NSNotificationCenter 添加观察者本身线程安全，
+        // 通知由主线程投递，回调也就在主线程）。这里不再 dispatch_async 到主线程，
+        // 免得再引入一个 block 常量。
+        sbdInstallAppObserver();
         SBLogSync("SBD events up (lock/screen/wifi/app)");
     }
 }
