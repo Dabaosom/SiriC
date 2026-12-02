@@ -608,16 +608,56 @@ NSString *SBDJobsRaw(int maxLen) {
     return s;
 }
 
-// ---------- 系统事件触发（0.5.0）----------
+// ---------- 系统事件触发（0.5.0 / 1.8.180 扩展）----------
 //
-//  SpringBoard 侧 SBDEventsStart 监听解锁与网络变化，认出来就发 {"op":"event","name":"..."}。
+//  SpringBoard 侧 SBDEventsStart 统一采样后发 {"op":"event","name":"…","app":"…","pct":N}。
 //  这里只做匹配：trigger.type=event 且 trigger.name 与事件同名、已启用、没跑够次数，就当作
 //  一次正常触发（和手动 jobfire 同一条 fireJob 路径，状态、流水、重试口径完全一致）。
-int SBDJobsEvent(const char *name) {
+//
+//  两类特殊：
+//   · battery  只上报电量，不触发任务；由这里的 battery_low 做阈值「下落穿过」判断。
+//   · app_enter / app_leave / notif  任务可以指定 trigger.app，留空表示任意 App。
+int SBDJobsEvent2(const char *name, const char *app, int pct) {
     if (!name || !*name) return 0;
     jobsInit();
     NSString *ev = [NSString stringWithUTF8String:name];
     if (!ev) return 0;
+    NSString *appStr = (app && *app) ? [NSString stringWithUTF8String:app] : nil;
+
+    // 电量上报：不计为事件，只有「从高于阈值跌到不高于阈值」才触发 battery_low
+    if ([ev isEqualToString:@"battery"]) {
+        if (pct < 0) return 0;
+        int fired = 0;
+        [gLock lock];
+        NSMutableDictionary *bs = stateFor(@"__battery");
+        int last = bs[@"pct"] ? [bs[@"pct"] intValue] : -1;
+        bs[@"pct"] = @(pct);
+        if (last >= 0 && pct < last) {
+            NSArray *snapshot = [gDefs copy];
+            for (NSMutableDictionary *job in snapshot) {
+                if (![job isKindOfClass:[NSDictionary class]]) continue;
+                if (![job[@"enabled"] boolValue]) continue;
+                if (!isEventJob(job)) continue;
+                NSDictionary *trig = job[@"trigger"];
+                NSString *want = trig[@"name"];
+                if (![want isKindOfClass:[NSString class]] || ![want isEqualToString:@"battery_low"]) continue;
+                int lv = trig[@"level"] ? [trig[@"level"] intValue] : 20;
+                if (lv <= 0) lv = 20;
+                if (!(last > lv && pct <= lv)) continue;
+
+                NSString *jid = job[@"id"];
+                if (![jid isKindOfClass:[NSString class]] || jid.length == 0) continue;
+                NSMutableDictionary *st = stateFor(jid);
+                int maxRuns = [job[@"maxRuns"] intValue];
+                if (maxRuns > 0 && [st[@"runs"] intValue] >= maxRuns) continue;
+                fireJob(job, @"battery_low");
+                fired++;
+            }
+        }
+        [gLock unlock];
+        if (fired) SBDJobsLog("EVT battery pct=%d fired=%d", pct, fired);
+        return fired;
+    }
 
     int fired = 0;
     [gLock lock];
@@ -631,6 +671,12 @@ int SBDJobsEvent(const char *name) {
         NSDictionary *trig = job[@"trigger"];
         NSString *want = trig[@"name"];
         if (![want isKindOfClass:[NSString class]] || ![want isEqualToString:ev]) continue;
+
+        // 指定了 App 的事件（进入/离开/通知）：bundle 必须对得上，留空就是任意
+        NSString *wantApp = trig[@"app"];
+        if ([wantApp isKindOfClass:[NSString class]] && wantApp.length > 0) {
+            if (!appStr || ![appStr isEqualToString:wantApp]) continue;
+        }
 
         NSString *jid = job[@"id"];
         if (![jid isKindOfClass:[NSString class]] || jid.length == 0) continue;
@@ -647,6 +693,8 @@ int SBDJobsEvent(const char *name) {
     }
     [gLock unlock];
 
-    SBDJobsLog("EVT %s fired=%d", name, fired);
+    SBDJobsLog("EVT %s app=%s fired=%d", name, appStr ? appStr.UTF8String : "-", fired);
     return fired;
 }
+
+int SBDJobsEvent(const char *name) { return SBDJobsEvent2(name, NULL, -1); }
