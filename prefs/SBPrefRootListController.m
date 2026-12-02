@@ -16,7 +16,38 @@
 #import "SBPrefStore.h"
 #import "SBInterfaceController.h"
 #import "SBTasksListController.h"
+#import "SBPrefStyle.h"
 #include <unistd.h>
+
+// 每行左侧的彩色圆角图标（视觉稿里的 tile）。
+// 按标题映射，新增行时在这里补一条即可。
+static UIImage *SBIconForRow(NSString *title) {
+    static NSDictionary *map = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        map = @{
+            @"守护进程": @[@(SBTileGreen), @"gearshape"],
+            @"自动化任务": @[@(SBTilePurple), @"list.bullet"],
+            @"接入点": @[@(SBTileGreen), @"globe"],
+            @"模型": @[@(SBTileGreen), @"bolt.fill"],
+            @"密钥": @[@(SBTileGray), @"key.fill"],
+            @"max_tokens": @[@(SBTileGray), @"slider.horizontal.3"],
+            @"修改接口配置": @[@(SBTileBlue), @"globe"],
+            @"任务收尾单独播报": @[@(SBTileOrange), @"speaker.wave.2"],
+            @"测试接口连通性": @[@(SBTileGreen), @"play.fill"],
+            @"重载任务定义": @[@(SBTileBlue), @"arrow.clockwise"],
+            @"复制诊断信息": @[@(SBTileGray), @"doc.on.doc"],
+            @"主包版本": @[@(SBTileGray), @"info.circle"],
+            @"数据目录": @[@(SBTileGray), @"folder"],
+            @"重启 SpringBoard": @[@(SBTileRed), @"power"],
+        };
+    });
+    if (![title isKindOfClass:[NSString class]]) return nil;
+    NSArray *v = map[title];
+    if (!v && [title hasPrefix:@"自动化任务（"]) v = @[@(SBTilePurple), @"list.bullet"];
+    if (!v) return nil;
+    return SBTileImage((SBTileColor)[v[0] integerValue], v[1]);
+}
 
 // 统一弹窗：优先挂在当前控制器上，拿不到再退回 rootViewController
 static void SBPrefAlert(NSString *title, NSString *msg, UIViewController *from) {
@@ -288,6 +319,7 @@ static NSDictionary *SBSection(NSString *title, NSString *footer, NSArray *rows)
         }
         cell.textLabel.text = row[@"title"];
         cell.detailTextLabel.text = row[@"value"] ?: @"—";
+        cell.imageView.image = SBIconForRow(row[@"title"]);
         return cell;
     }
 
@@ -298,6 +330,7 @@ static NSDictionary *SBSection(NSString *title, NSString *footer, NSArray *rows)
     cell.accessoryType = UITableViewCellAccessoryNone;
     cell.textLabel.textColor = [UIColor labelColor];
     cell.textLabel.text = row[@"title"];
+    cell.imageView.image = SBIconForRow(row[@"title"]);
 
     if ([kind isEqualToString:@"nav"]) {
         cell.textLabel.textColor = [UIColor labelColor];
