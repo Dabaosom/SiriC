@@ -222,7 +222,7 @@ static void sbdServeLoop(void) {
     static char line[16384];
     static char buf[4096];
 
-    const char *hello = "{\"op\":\"hello\",\"role\":\"sb\",\"ver\":\"1.8.181\"}\n";
+    const char *hello = "{\"op\":\"hello\",\"role\":\"sb\",\"ver\":\"1.8.182\"}\n";
 
     while (g_serveRun) {
         int fd = sbdConnect(2000);
@@ -378,6 +378,42 @@ static int sbdScreenBlank(void) {
     return -1;
 }
 
+// 事件队列：通知回调、前台 App 回调都在主线程，绝不能在里面做 socket 往返
+// （SBDReq 是同步短连接，sbd 慢一拍就会把界面卡住）。这里只入队，由采样线程发。
+#define SBEVQ_N 32
+static char g_qName[SBEVQ_N][32];
+static char g_qApp[SBEVQ_N][128];
+static int g_qPct[SBEVQ_N];
+static int g_qHead = 0, g_qTail = 0;
+static pthread_mutex_t g_qLock = PTHREAD_MUTEX_INITIALIZER;
+
+static void sbdEnqueue(const char *name, const char *app, int pct) {
+    if (!name || !*name) return;
+    pthread_mutex_lock(&g_qLock);
+    int next = (g_qTail + 1) % SBEVQ_N;
+    if (next != g_qHead) {                     // 满了就丢最新的一个，不阻塞
+        snprintf(g_qName[g_qTail], sizeof g_qName[0], "%s", name);
+        snprintf(g_qApp[g_qTail], sizeof g_qApp[0], "%s", app ? app : "");
+        g_qPct[g_qTail] = pct;
+        g_qTail = next;
+    }
+    pthread_mutex_unlock(&g_qLock);
+}
+
+static int sbdDequeue(char *name, size_t nsz, char *app, size_t asz, int *pct) {
+    int got = 0;
+    pthread_mutex_lock(&g_qLock);
+    if (g_qHead != g_qTail) {
+        snprintf(name, nsz, "%s", g_qName[g_qHead]);
+        snprintf(app, asz, "%s", g_qApp[g_qHead]);
+        if (pct) *pct = g_qPct[g_qHead];
+        g_qHead = (g_qHead + 1) % SBEVQ_N;
+        got = 1;
+    }
+    pthread_mutex_unlock(&g_qLock);
+    return got;
+}
+
 // 前台 App：不再在采样线程里问 SBApplicationController（那是 SpringBoard 的对象，
 // 跨线程访问会挂），改成监听系统广播，回调本来就在主线程，只读 bundleIdentifier。
 static char g_frontBundle[128] = {0};
@@ -402,8 +438,8 @@ static void sbdOnAppActive(NSNotification *n) {
         snprintf(g_frontBundle, sizeof g_frontBundle, "%s", cur);
         pthread_mutex_unlock(&g_frontLock);
 
-        if (old[0] && strcmp(old, cur)) sbdEmit2("app_leave", old, -1);
-        sbdEmit2("app_enter", cur, -1);
+        if (old[0] && strcmp(old, cur)) sbdEnqueue("app_leave", old, -1);
+        sbdEnqueue("app_enter", cur, -1);
     }
 }
 
@@ -461,8 +497,14 @@ static void sbdNotifRecv(id self, SEL _cmd, id req) {
     if (g_origNotifRecv) ((void (*)(id, SEL, id))g_origNotifRecv)(self, _cmd, req);
     @autoreleasepool {
         NSString *bid = sbdBundleFromNotifReq(req);
-        if ([bid length]) sbdEmit2("notif", [bid UTF8String], -1);
+        if ([bid length]) sbdEnqueue("notif", [bid UTF8String], -1);
     }
+}
+
+static int sbdCountChar(const char *s, char c) {
+    int n = 0;
+    for (; s && *s; s++) if (*s == c) n++;
+    return n;
 }
 
 static void sbdInstallNotifHook(void) {
@@ -478,6 +520,13 @@ static void sbdInstallNotifHook(void) {
         for (int si = 0; si < 2; si++) {
             Method m = class_getInstanceMethod(c, sel_registerName(sels[si]));
             if (!m) continue;
+            // 参数对不上就别碰：self + _cmd + 一个对象参数，编码里正好两个 '@'。
+            // 签名一变就把 IMP 换上去，等于把 SpringBoard 整个干掉，宁可这功能没有。
+            const char *enc = method_getTypeEncoding(m);
+            if (sbdCountChar(enc, '@') != 2) {
+                sbdMark("notif hook skip %s (enc=%s)", sels[si], enc ? enc : "-");
+                continue;
+            }
             g_origNotifRecv = method_setImplementation(m, (IMP)sbdNotifRecv);
             sbdMark("notif hook ok %s %s", classes[ci], sels[si]);
             break;
@@ -501,6 +550,14 @@ static void *sbdEvtThread(void *p) {
 
     while (g_evtRun) {
         sbdInstallNotifHook();   // 通知分发类可能晚于 SpringBoard 加载，前 20 轮反复试
+
+        // 把主线程攒下来的事件（通知 / 前台 App）发出去，socket 往返只在这条线程里做
+        char qn[32], qa[128];
+        int qp = -1;
+        while (sbdDequeue(qn, sizeof qn, qa, sizeof qa, &qp)) {
+            sbdEmit2(qn, qa[0] ? qa : NULL, qp);
+            qp = -1;
+        }
 
         // 锁屏 / 解锁
         if (!lockBad) {
