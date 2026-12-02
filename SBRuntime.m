@@ -147,8 +147,58 @@ static int rtJsonNum(const char *json, const char *key, double *out) {
     return 1;
 }
 
-// 前台 App 的 pid：只走 SpringBoard 自己的对象图（SBApplicationController / SBWorkspace），
-// 绝不碰 AX。实测 axFrontApp 在设置这类 App 前台时会走 _accessibilityFrontMostApplication 拖死进程。
+// 从 daemon 的 jobs 回包里按任务名解析出 id。
+// 口语场景用户只说得出「起床看天气」，说不出 siri_1a2b3c4d，所以删除/开关必须支持按名字。
+// 只做字符串扫描，工作线程里照样安全（不碰 NSJSONSerialization）。
+static int rtFindIdByName(const char *js, const char *want, char *out, int outSz) {
+    if (!js || !want || !*want || !out || outSz <= 0) return 0;
+    out[0] = 0;
+    const char *p = strstr(js, "\"brief\":");
+    p = p ? p : js;
+    p = strchr(p, '[');
+    if (!p) return 0;
+
+    char hit[64] = { 0 };
+    char part[64] = { 0 };
+    while ((p = strstr(p, "{\"id\":\"")) != NULL) {
+        const char *ids = p + 7;
+        const char *ide = strchr(ids, '"');
+        if (!ide) break;
+        int ilen = (int)(ide - ids);
+        if (ilen <= 0 || ilen >= 64) { p = ide; continue; }
+        char id[64];
+        memcpy(id, ids, ilen);
+        id[ilen] = 0;
+
+        // name 必须落在同一个对象内：出现在下一个 {"id":" 之前
+        const char *nextObj = strstr(ide, "{\"id\":\"");
+        const char *nm = strstr(ide, "\"name\":\"");
+        char nmbuf[128] = { 0 };
+        if (nm && (!nextObj || nm < nextObj)) {
+            const char *ns = nm + 8;
+            int k = 0;
+            while (*ns && *ns != '"' && k < 127) {
+                if (*ns == '\\' && ns[1]) ns++;
+                nmbuf[k++] = *ns++;
+            }
+            nmbuf[k] = 0;
+        }
+        if (nmbuf[0]) {
+            if (!strcmp(nmbuf, want)) {
+                if (!hit[0]) snprintf(hit, sizeof hit, "%s", id);
+            } else if (!part[0] && strlen(nmbuf) >= 2 &&
+                       (strstr(nmbuf, want) || strstr(want, nmbuf))) {
+                snprintf(part, sizeof part, "%s", id);
+            }
+        }
+        p = ide;
+    }
+    if (hit[0]) { snprintf(out, outSz, "%s", hit); return 1; }
+    if (part[0]) { snprintf(out, outSz, "%s", part); return 1; }
+    return 0;
+}
+
+
 static int rtFrontPid(void) {
     Class ac = objc_getClass("SBApplicationController");
     Class ws = objc_getClass("SBWorkspace");
@@ -817,12 +867,30 @@ int SBRunTool(const char *name, const char *argsJson, int taskId, char *out, int
 
     if (!strcmp(name, "job_delete") || !strcmp(name, "job_toggle")) {
         char jid[64] = { 0 };
-        char req[256], resp[6144];
+        char jname[96] = { 0 };
+        char req[320], resp[6144];
         rtJsonStr(argsJson, "id", jid, (int)sizeof jid);
+        rtJsonStr(argsJson, "name", jname, (int)sizeof jname);
         if (!jid[0]) {
-            rtOut(out, sz, taskId, "failed", NULL, "BAD_ARGS",
-                  "需要 id，先用 job_list 查到要操作的那条任务的 id");
-            return 0;
+            // 口语场景：用户只会说任务名。这里自己查一次 brief 把名字翻成 id，
+            // 不指望模型先调 job_list 再回填——多步调用在语音链路里几乎必然断。
+            if (!jname[0]) {
+                rtOut(out, sz, taskId, "failed", NULL, "BAD_ARGS",
+                      "要给 id 或 name：直接说任务名就行，例如「删掉起床看天气」");
+                return 0;
+            }
+            static char all[6144];
+            if (!SBDReq("{\"op\":\"jobs\"}", all, (int)sizeof all, 5000)) {
+                rtOut(out, sz, taskId, "failed", NULL, "SBD_UNREACHABLE",
+                      "任务守护进程没有响应");
+                return 0;
+            }
+            if (!rtFindIdByName(all, jname, jid, (int)sizeof jid)) {
+                rtOut(out, sz, taskId, "failed", NULL, "JOB_NOT_FOUND",
+                      "没有叫这个名字的任务，先用 job_list 看准确名字");
+                return 0;
+            }
+            SBLogSync("RT %s name=%s -> id=%s", name, jname, jid);
         }
         if (!strcmp(name, "job_delete")) {
             snprintf(req, sizeof req, "{\"op\":\"jobdel\",\"id\":\"%s\"}", jid);
@@ -845,8 +913,13 @@ int SBRunTool(const char *name, const char *argsJson, int taskId, char *out, int
                   "没有这个 id 的任务");
             return 0;
         }
-        char res[160];
-        snprintf(res, sizeof res, "{\"id\":\"%s\",\"ok\":true}", jid);
+        char esc[160];
+        char res[320];
+        rtEsc(jname, esc, (int)sizeof esc);
+        if (esc[0])
+            snprintf(res, sizeof res, "{\"id\":\"%s\",\"name\":\"%s\",\"ok\":true}", jid, esc);
+        else
+            snprintf(res, sizeof res, "{\"id\":\"%s\",\"ok\":true}", jid);
         rtOut(out, sz, taskId, "success", res, NULL, NULL);
         return 1;
     }
