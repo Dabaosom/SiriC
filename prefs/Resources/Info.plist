@@ -21,6 +21,6 @@
 	<key>CFBundleVersion</key>
 	<string>1.0.0</string>
 	<key>NSPrincipalClass</key>
-	<string>PSListController</string>
+	<string>SBPrefRootListController</string>
 </dict>
 </plist>
