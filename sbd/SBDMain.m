@@ -29,7 +29,7 @@
 #define SBD_HOME        "/var/mobile/Library/SiriBridge"
 #define SBD_SOCK_PATH   SBD_HOME "/sbd.sock"
 #define SBD_LOG_PATH    SBD_HOME "/sbd.log"
-#define SBD_VER         "0.4.0"
+#define SBD_VER         "0.5.0"
 
 // 0.3.0（Phase C）：反向指令通道 —— SpringBoard 连上来发 hello 注册成 executor，
 // daemon 需要执行 UI 动作时写 {"op":"exec","id":N,"json":...} 过去，等它回 execres。
@@ -300,9 +300,25 @@ static void sbdHandle(int fd, NSDictionary *req) {
     }
     // ---- Phase B：任务中心 ----
     if ([op isEqualToString:@"jobs"]) {
+        NSArray *list = SBDJobsList() ?: @[];
+        // 0.5.0：附一份精简列表。语音侧（SpringBoard 工具层）只装得下两千字节，
+        // 整个定义搬过去会被截断成坏 JSON，所以单独给 id/名字/开关/下次执行/上次结果。
+        NSMutableArray *brief = [NSMutableArray arrayWithCapacity:list.count];
+        for (NSDictionary *j in list) {
+            if (![j isKindOfClass:[NSDictionary class]]) continue;
+            [brief addObject:@{
+                @"id":    j[@"id"] ?: @"",
+                @"name":  j[@"name"] ?: @"",
+                @"on":    @([j[@"enabled"] boolValue] ? 1 : 0),
+                @"next":  j[@"nextAt"] ?: @0,
+                @"last":  j[@"lastStatus"] ?: @"idle",
+                @"runs":  j[@"runs"] ?: @0,
+            }];
+        }
         sbdWriteLine(fd, @{ @"op": @"jobs",
                             @"home": [NSString stringWithUTF8String:g_home],
-                            @"jobs": SBDJobsList() ?: @[] });
+                            @"brief": brief,
+                            @"jobs": list });
         return;
     }
     if ([op isEqualToString:@"jobfire"]) {
@@ -345,6 +361,19 @@ static void sbdHandle(int fd, NSDictionary *req) {
     if ([op isEqualToString:@"jobraw"]) {
         sbdWriteLine(fd, @{ @"op": @"jobraw",
                             @"raw": SBDJobsRaw(20000) ?: @"" });
+        return;
+    }
+    // ---- 0.5.0：系统事件（SpringBoard 认出解锁 / 连上 Wi-Fi 后送进来）----
+    if ([op isEqualToString:@"event"]) {
+        NSString *ename = req[@"name"];
+        if (![ename isKindOfClass:[NSString class]] || ename.length == 0) {
+            sbdWriteLine(fd, @{ @"op": @"event", @"rc": @0, @"msg": @"no name" });
+            return;
+        }
+        int n = SBDJobsEvent(ename.UTF8String);
+        sbdWriteLine(fd, @{ @"op": @"event", @"rc": @(n),
+                            @"name": ename, @"fired": @(n),
+                            @"jobs": SBDJobsList() ?: @[] });
         return;
     }
 
