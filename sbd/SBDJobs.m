@@ -200,12 +200,50 @@ static int actOpenURL(NSString *url) {
 }
 
 // 返回 2 = executor 暂时不在（可等一会重试）/ 1 成功 / 0 失败 / -1 没配 action
+static int runAction(NSDictionary *job);
+
 static int runAction(NSDictionary *job) {
     NSDictionary *act = [job[@"action"] isKindOfClass:[NSDictionary class]] ? job[@"action"] : nil;
     if (!act) return -1;
     NSString *type = act[@"type"];
     if ([type isEqualToString:@"open_app"])  return actOpenApp(act[@"bundle"]);
     if ([type isEqualToString:@"url"])       return actOpenURL(act[@"url"]);
+
+    // 运行快捷指令：走系统的 shortcuts:// 协议，不需要 SpringBoard 参与。
+    // 名称必须和「快捷指令」App 里的完全一致，这里只做 URL 编码。
+    if ([type isEqualToString:@"shortcut"]) {
+        NSString *nm = act[@"name"];
+        if (![nm isKindOfClass:[NSString class]] || nm.length == 0) {
+            SBDJobsLog("ACT shortcut: empty name");
+            return 0;
+        }
+        NSString *esc = [nm stringByAddingPercentEncodingWithAllowedCharacters:
+                         [NSCharacterSet URLQueryAllowedCharacterSet]];
+        NSString *u = [NSString stringWithFormat:@"shortcuts://run-shortcut?name=%@", esc];
+        SBDJobsLog("ACT shortcut %s", u.UTF8String);
+        return actOpenURL(u);
+    }
+
+    // 多步：按顺序执行 steps 里的动作，全部成功才算成功。
+    // 中途 2（executor 不在）就整体返回 2，交给上层按原逻辑延后重试。
+    if ([type isEqualToString:@"steps"]) {
+        NSArray *steps = act[@"steps"];
+        if (![steps isKindOfClass:[NSArray class]] || steps.count == 0) {
+            SBDJobsLog("ACT steps: empty");
+            return 0;
+        }
+        NSUInteger i = 0;
+        for (id one in steps) {
+            i++;
+            if (![one isKindOfClass:[NSDictionary class]]) continue;
+            NSDictionary *wrap = @{ @"action": one };
+            int rc = runAction(wrap);
+            SBDJobsLog("ACT step %lu -> %d", (unsigned long)i, rc);
+            if (rc != 1) return rc;
+        }
+        return 1;
+    }
+
     if (!SBDExecReady()) {
         // SpringBoard 还没连上（刚重启/刚装包）：先别算失败，让上层延后重试
         SBDJobsLog("ACT wait: no executor");
