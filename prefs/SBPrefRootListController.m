@@ -1,113 +1,169 @@
 //
-//  SBPrefRootListController.m —— 设置主页
+//  SBPrefRootListController.m —— 设置主页（纯 UIKit 表格，不依赖 Preferences 私有 cell）
 //
-//  信息层级与预览稿一致：状态 / 接口 / 语音 / 自动化 / 诊断 / 关于。
-//  页面里所有取值都是现场读的（daemon socket + sb.conf），没有缓存值，
-//  所以 daemon 重启、改完配置回来，数字都是新的。
+//  1.0.6 的三处改动，都是从实机「点进去打不开」倒推的：
+//    1) 不再继承 PSListController、不再用 PSSpecifier —— cell 类型是纯数字枚举，
+//       值传错就会取到不匹配的 cell 类。现在用 UITableView 自己画，行为完全可控。
+//    2) 数据读取（socket + 读文件）放到后台队列，主线程只刷表格。
+//       原来在 viewDidLoad 里同步连 sbd.sock，daemon 不在时主线程被按住几秒，
+//       Preferences 会被看门狗判卡死。
+//    3) 界面先画出来再填数据：一进页面就能看到「读取中…」，如果一直停在那儿，
+//       说明是 daemon 的问题而不是 bundle 的问题，一眼能分清。
 //
 
 #import "SBPrefRootListController.h"
+#import "SBPrefTrace.h"
 #import "SBPrefStore.h"
 #import "SBInterfaceController.h"
 #import "SBTasksListController.h"
 #include <unistd.h>
 
-static void SBAlert(NSString *title, NSString *msg) {
+// 统一弹窗：优先挂在当前控制器上，拿不到再退回 rootViewController
+static void SBPrefAlert(NSString *title, NSString *msg, UIViewController *from) {
     dispatch_async(dispatch_get_main_queue(), ^{
+        UIViewController *top = from;
+        if (!top) top = [UIApplication sharedApplication].keyWindow.rootViewController;
+        while (top.presentedViewController) top = top.presentedViewController;
+        if (!top) return;
         UIAlertController *ac = [UIAlertController alertControllerWithTitle:title
                                                                    message:msg
                                                             preferredStyle:UIAlertControllerStyleAlert];
         [ac addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
-        UIViewController *top = [UIApplication sharedApplication].keyWindow.rootViewController;
-        while (top.presentedViewController) top = top.presentedViewController;
         [top presentViewController:ac animated:YES completion:nil];
     });
 }
 
+static NSDictionary *SBRow(NSString *kind, NSString *title, NSString *value, NSString *act) {
+    NSMutableDictionary *d = [NSMutableDictionary dictionary];
+    d[@"kind"] = kind;
+    d[@"title"] = title ?: @"";
+    if (value) d[@"value"] = value;
+    if (act) d[@"act"] = act;
+    return d;
+}
+
+static NSDictionary *SBSection(NSString *title, NSString *footer, NSArray *rows) {
+    NSMutableDictionary *d = [NSMutableDictionary dictionary];
+    if (title) d[@"title"] = title;
+    if (footer) d[@"footer"] = footer;
+    d[@"rows"] = rows ?: @[];
+    return d;
+}
+
+@interface SBPrefRootListController ()
+@property (nonatomic, strong) NSArray *sections;
+@property (nonatomic, strong) NSDictionary *snap;
+@end
+
 @implementation SBPrefRootListController
 
+- (instancetype)init {
+    // PL 用 [[cls alloc] init] 实例化，父类默认是 plain，这里改成分组样式
+    SBTrace("controller init");
+    self = [super initWithStyle:UITableViewStyleGrouped];
+    SBTrace("controller init done self=%p", self);
+    return self;
+}
+
 - (void)viewDidLoad {
+    SBTrace("viewDidLoad enter");
     [super viewDidLoad];
+    SBTrace("viewDidLoad after super tv=%p", self.tableView);
     self.title = @"SiriBridge";
-    [self sbReload];
+    self.tableView.tableFooterView = [[UIView alloc] init];
+
+    // 先摆一屏占位：只要这行能看见，就说明 bundle 与控制器都活着
+    self.sections = @[SBSection(nil,
+        @"正在向 sbd 取状态。如果一直停在这一行，就是 daemon 没起或 socket 连不上，"
+        @"跟设置界面本身无关。",
+        @[SBRow(@"value", @"读取中…", nil, nil)])];
+    [self.tableView reloadData];
+    SBTrace("viewDidLoad after reloadData count=%lu", (unsigned long)self.sections.count);
+
+    [self sbRefresh];
+    SBTrace("viewDidLoad exit");
 }
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
-    [self sbReload];        // 从子页回来，版本/任务数可能已经变了
+    [self sbRefresh];      // 从子页回来，版本/任务数可能已经变了
 }
 
-- (void)sbReload {
-    [self setSpecifiers:[self sbBuildSpecifiers]];
-    [self reloadSpecifiers];
+#pragma mark - 取数据
+
+- (void)sbRefresh {
+    SBTrace("sbRefresh start");
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        SBTrace("bg enter");
+        NSMutableDictionary *snap = [NSMutableDictionary dictionary];
+        @try {
+            snap[@"conf"] = SBConfLoad() ?: @{};
+            SBTrace("bg conf ok");
+            snap[@"pkg"] = SBPackageVersion() ?: @"—";
+            SBTrace("bg pkg ok");
+
+            BOOL up = SBHasDaemon();
+            snap[@"daemonUp"] = @(up);
+            SBTrace("bg ping up=%d", (int)up);
+            if (up) {
+                NSString *ver = SBDaemonVersion();
+                if (ver) snap[@"daemonVer"] = ver;
+                NSError *err = nil;
+                NSArray *jobs = SBJobsFetch(&err);
+                if (jobs) snap[@"jobs"] = jobs;
+                else snap[@"jobsErr"] = err.localizedDescription ?: @"读取任务失败";
+                SBTrace("bg jobs n=%lu", (unsigned long)jobs.count);
+            }
+        } @catch (NSException *e) {
+            snap[@"fatal"] = [NSString stringWithFormat:@"%@: %@", e.name, e.reason ?: @""];
+            SBTrace("bg caught %s", e.reason.UTF8String ?: "?");
+        }
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            SBTrace("ui apply enter");
+            self.snap = snap;
+            @try {
+                self.sections = [self sbBuildSections:snap];
+                SBTrace("ui build ok n=%lu", (unsigned long)self.sections.count);
+            } @catch (NSException *e) {
+                self.sections = @[SBSection(@"界面构建失败",
+                    [NSString stringWithFormat:@"%@\n%@\n把这段发给我。", e.name, e.reason ?: @""],
+                    @[])];
+                SBTrace("ui build caught %s", e.reason.UTF8String ?: "?");
+            }
+            [self.tableView reloadData];
+            SBTrace("ui apply done");
+        });
+    });
 }
 
-// 所有「值行」共用一个 getter，值放在 specifier 的 sbValue 属性里，
-// 这样不必为每一项写一个 getX: 方法。
-- (id)sbValueFor:(PSSpecifier *)spec {
-    id v = [spec propertyForKey:@"sbValue"];
-    return v ?: @"";
-}
-
-- (PSSpecifier *)sbGroup:(NSString *)title footer:(NSString *)footer {
-    PSSpecifier *g = [PSSpecifier groupSpecifierWithName:title];
-    if (footer.length) [g setProperty:footer forKey:@"footerText"];
-    return g;
-}
-
-- (PSSpecifier *)sbValueRow:(NSString *)label value:(NSString *)value {
-    PSSpecifier *s = [PSSpecifier preferenceSpecifierNamed:label
-                                                    target:self
-                                                       set:nil
-                                                       get:@selector(sbValueFor:)
-                                                    detail:nil
-                                                      cell:SB_CELL_TYPE(SBCellValue)
-                                                      edit:nil];
-    [s setProperty:(value ?: @"—") forKey:@"sbValue"];
-    return s;
-}
-
-- (PSSpecifier *)sbButton:(NSString *)label action:(NSString *)act {
-    PSSpecifier *s = [PSSpecifier preferenceSpecifierNamed:label
-                                                    target:self
-                                                       set:nil
-                                                       get:nil
-                                                    detail:nil
-                                                      cell:SB_CELL_TYPE(SBCellButton)
-                                                      edit:nil];
-    [s setProperty:act forKey:@"sbAct"];
-    [s setButtonAction:@selector(sbButtonTap:)];
-    return s;
-}
-
-- (NSMutableArray *)sbBuildSpecifiers {
+- (NSArray *)sbBuildSections:(NSDictionary *)snap {
     NSMutableArray *out = [NSMutableArray array];
-    NSDictionary *conf = SBConfLoad();
+    NSDictionary *conf = snap[@"conf"] ?: @{};
+    NSString *fatal = snap[@"fatal"];
 
-    BOOL daemonUp = SBHasDaemon();
-    NSString *daemonVer = daemonUp ? SBDaemonVersion() : nil;
-    NSError *jerr = nil;
-    NSArray *jobs = daemonUp ? SBJobsFetch(&jerr) : nil;
+    BOOL daemonUp = [snap[@"daemonUp"] boolValue];
+    NSString *daemonVer = snap[@"daemonVer"];
+    NSArray *jobs = snap[@"jobs"];
     NSUInteger enabled = 0;
     for (NSDictionary *j in jobs) if ([j[@"enabled"] boolValue]) enabled++;
 
-    // ---- 状态 ----
-    NSString *daemonText;
-    if (daemonUp) {
-        daemonText = daemonVer ? [NSString stringWithFormat:@"运行中 · v%@", daemonVer] : @"运行中";
-    } else {
-        daemonText = @"未运行（sbd 没起）";
-    }
-    NSString *jobsText = jobs ? [NSString stringWithFormat:@"%lu 个 · %lu 个启用",
-                                 (unsigned long)jobs.count, (unsigned long)enabled]
-                              : @"读不到（daemon 未连上）";
-    [out addObject:[self sbGroup:@"状态" footer:
-        @"sbd 是独立的常驻进程，SpringBoard 只负责把动作下发过去；它没起时任务不会触发，"
-        @"但 Siri 接管本身不受影响。"]];
-    [out addObject:[self sbValueRow:@"守护进程" value:daemonText]];
-    [out addObject:[self sbValueRow:@"自动化任务" value:jobsText]];
+    if (fatal.length) [out addObject:SBSection(@"初始化异常", fatal, @[])];
 
-    // ---- 接口 ----
+    // 状态
+    NSString *daemonText = daemonUp
+        ? (daemonVer ? [NSString stringWithFormat:@"运行中 · v%@", daemonVer] : @"运行中")
+        : @"未运行";
+    NSString *jobsText = jobs
+        ? [NSString stringWithFormat:@"%lu 个 · %lu 个启用", (unsigned long)jobs.count, (unsigned long)enabled]
+        : (snap[@"jobsErr"] ?: @"未读取");
+    [out addObject:SBSection(@"状态",
+        @"sbd 是独立的常驻进程，SpringBoard 只负责把动作下发过去；它没起时任务不会触发，"
+        @"但 Siri 接管本身不受影响。",
+        @[SBRow(@"value", @"守护进程", daemonText, nil),
+          SBRow(@"value", @"自动化任务", jobsText, nil)])];
+
+    // 接口
     NSString *url = conf[@"url"] ?: @"";
     NSString *host = url;
     NSRange scheme = [host rangeOfString:@"://"];
@@ -119,95 +175,165 @@ static void SBAlert(NSString *title, NSString *msg) {
         ? [NSString stringWithFormat:@"••••••%@", [key substringFromIndex:key.length - 4]]
         : (key.length ? @"已填写" : @"未填写");
 
-    [out addObject:[self sbGroup:@"AI 接口"
-                         footer:@"改完写回 sb.conf，tweak 每 10 秒重读一次，不用重启 SpringBoard。"]];
-    [out addObject:[self sbValueRow:@"接入点" value:(host.length ? host : @"未配置")]];
-    [out addObject:[self sbValueRow:@"模型" value:(conf[@"model"] ?: @"未配置")]];
-    [out addObject:[self sbValueRow:@"密钥" value:keyText]];
-    [out addObject:[self sbValueRow:@"max_tokens" value:(conf[@"max_tokens"] ?: @"—")]];
-    [out addObject:[self sbButton:@"修改接口配置…" action:@"interface"]];
+    [out addObject:SBSection(@"AI 接口",
+        @"改完写回 sb.conf，tweak 每 10 秒重读一次，不用重启 SpringBoard。",
+        @[SBRow(@"value", @"接入点", (host.length ? host : @"未配置"), nil),
+          SBRow(@"value", @"模型", (conf[@"model"] ?: @"未配置"), nil),
+          SBRow(@"value", @"密钥", keyText, nil),
+          SBRow(@"value", @"max_tokens", (conf[@"max_tokens"] ?: @"—"), nil),
+          SBRow(@"nav", @"修改接口配置", nil, @"interface")])];
 
-    // ---- 语音 ----
-    NSString *speak = conf[@"speak_fresh"];
-    BOOL speakOn = speak ? ([speak intValue] != 0) : YES;   // 缺省值跟着 1.8.153 的行为走
-    PSSpecifier *speakCell = [PSSpecifier preferenceSpecifierNamed:@"任务收尾单独播报"
-                                                            target:self
-                                                               set:@selector(sbSetSpeakFresh:specifier:)
-                                                               get:@selector(sbGetSpeakFresh:)
-                                                            detail:nil
-                                                              cell:SB_CELL_TYPE(SBCellSwitch)
-                                                              edit:nil];
-    [speakCell setProperty:@(speakOn) forKey:@"sbOn"];
-    [out addObject:[self sbGroup:@"语音"
-                         footer:@"关掉后任务完成只上屏、不另起一轮播报（对应 sb.conf 的 speak_fresh=0）。"
-                                @"音色由 1.8.156 起的自动优选决定，这里不做人工指定。"]];
-    [out addObject:speakCell];
+    // 语音
+    NSMutableDictionary *sw = [SBRow(@"switch", @"任务收尾单独播报", nil, @"speak_fresh") mutableCopy];
+    NSString *sf = conf[@"speak_fresh"];
+    sw[@"on"] = @(sf ? ([sf intValue] != 0) : YES);
+    [out addObject:SBSection(@"语音",
+        @"关掉后任务完成只上屏、不另起一轮播报（对应 sb.conf 的 speak_fresh=0）。"
+        @"音色由 1.8.156 起的自动优选决定，这里不做人工指定。",
+        @[sw])];
 
-    // ---- 自动化 ----
+    // 自动化
     NSString *taskLabel = jobs
         ? [NSString stringWithFormat:@"自动化任务（%lu）", (unsigned long)jobs.count]
         : @"自动化任务";
-    [out addObject:[self sbGroup:@"自动化"
-                         footer:@"任务增删改由 daemon 落盘（jobs.json），界面不直接改文件，"
-                                @"避免定时线程读到写了一半的内容。"]];
-    [out addObject:[self sbButton:taskLabel action:@"tasks"]];
+    [out addObject:SBSection(@"自动化",
+        @"任务增删改由 daemon 落盘（jobs.json），界面不直接改文件，避免定时线程读到写了一半的内容。",
+        @[SBRow(@"nav", taskLabel, nil, @"tasks")])];
 
-    // ---- 诊断 ----
-    [out addObject:[self sbGroup:@"诊断" footer:nil]];
-    [out addObject:[self sbButton:@"测试接口连通性" action:@"ping_ai"]];
-    [out addObject:[self sbButton:@"重载任务定义" action:@"reload_jobs"]];
-    [out addObject:[self sbButton:@"复制诊断信息" action:@"diag"]];
+    // 诊断
+    [out addObject:SBSection(@"诊断", nil,
+        @[SBRow(@"action", @"测试接口连通性", nil, @"ping_ai"),
+          SBRow(@"action", @"重载任务定义", nil, @"reload_jobs"),
+          SBRow(@"action", @"复制诊断信息", nil, @"diag")])];
 
-    // ---- 关于 ----
-    NSString *pkg = SBPackageVersion() ?: @"—";
-    [out addObject:[self sbGroup:@"关于" footer:@"设置界面本身不带逻辑，所有状态都来自 sb.conf 与 sbd。"]];
-    [out addObject:[self sbValueRow:@"主包版本" value:pkg]];
-    [out addObject:[self sbValueRow:@"守护进程" value:(daemonVer ?: @"—")]];
-    [out addObject:[self sbValueRow:@"数据目录" value:SBPHome()]];
-    if (daemonUp) [out addObject:[self sbButton:@"重启 SpringBoard" action:@"respring"]];
+    // 关于
+    NSMutableArray *about = [NSMutableArray array];
+    [about addObject:SBRow(@"value", @"主包版本", (snap[@"pkg"] ?: @"—"), nil)];
+    [about addObject:SBRow(@"value", @"守护进程", (daemonVer ?: @"—"), nil)];
+    [about addObject:SBRow(@"value", @"数据目录", SBPHome(), nil)];
+    if (daemonUp) [about addObject:SBRow(@"action", @"重启 SpringBoard", nil, @"respring")];
+    [out addObject:SBSection(@"关于", @"设置界面本身不带逻辑，所有状态都来自 sb.conf 与 sbd。", about)];
 
     return out;
 }
 
-// ---------- 开关 ----------
+#pragma mark - 表格
 
-- (id)sbGetSpeakFresh:(PSSpecifier *)spec {
-    NSDictionary *conf = SBConfLoad();
-    NSString *v = conf[@"speak_fresh"];
-    return @(v ? ([v intValue] != 0) : YES);
+- (NSDictionary *)sbRowAtIndexPath:(NSIndexPath *)ip {
+    NSDictionary *sec = self.sections[ip.section];
+    NSArray *rows = sec[@"rows"];
+    if (ip.row >= (NSInteger)rows.count) return nil;
+    return rows[ip.row];
 }
 
-- (void)sbSetSpeakFresh:(id)value specifier:(PSSpecifier *)spec {
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tv {
+    return self.sections.count;
+}
+
+- (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)section {
+    return [self.sections[section][@"rows"] count];
+}
+
+- (NSString *)tableView:(UITableView *)tv titleForHeaderInSection:(NSInteger)section {
+    return self.sections[section][@"title"];
+}
+
+- (NSString *)tableView:(UITableView *)tv titleForFooterInSection:(NSInteger)section {
+    return self.sections[section][@"footer"];
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)ip {
+    static BOOL once = NO;
+    if (!once) { once = YES; SBTrace("cellForRow first sec=%ld row=%ld", (long)ip.section, (long)ip.row); }
+    NSDictionary *row = [self sbRowAtIndexPath:ip];
+    NSString *kind = row[@"kind"];
+
+    if ([kind isEqualToString:@"value"]) {
+        static NSString *cid = @"value";
+        UITableViewCell *cell = [tv dequeueReusableCellWithIdentifier:cid];
+        if (!cell) {
+            cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleValue1 reuseIdentifier:cid];
+            cell.selectionStyle = UITableViewCellSelectionStyleNone;
+            cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+            cell.detailTextLabel.adjustsFontSizeToFitWidth = YES;
+            cell.detailTextLabel.minimumScaleFactor = 0.7;
+        }
+        cell.textLabel.text = row[@"title"];
+        cell.detailTextLabel.text = row[@"value"] ?: @"—";
+        return cell;
+    }
+
+    static NSString *cid2 = @"basic";
+    UITableViewCell *cell = [tv dequeueReusableCellWithIdentifier:cid2];
+    if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:cid2];
+    cell.accessoryView = nil;
+    cell.accessoryType = UITableViewCellAccessoryNone;
+    cell.textLabel.textColor = [UIColor labelColor];
+    cell.textLabel.text = row[@"title"];
+
+    if ([kind isEqualToString:@"nav"]) {
+        cell.textLabel.textColor = [UIColor labelColor];
+        cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    } else if ([kind isEqualToString:@"action"]) {
+        cell.textLabel.textColor = [UIColor systemBlueColor];
+    } else if ([kind isEqualToString:@"switch"]) {
+        UISwitch *sw = [[UISwitch alloc] init];
+        sw.on = [row[@"on"] boolValue];
+        sw.tag = ip.section * 1000 + ip.row;
+        [sw addTarget:self action:@selector(sbSwitchChanged:) forControlEvents:UIControlEventValueChanged];
+        cell.accessoryView = sw;
+        cell.selectionStyle = UITableViewCellSelectionStyleNone;
+    }
+    return cell;
+}
+
+- (NSIndexPath *)tableView:(UITableView *)tv willSelectRowAtIndexPath:(NSIndexPath *)ip {
+    NSDictionary *row = [self sbRowAtIndexPath:ip];
+    NSString *kind = row[@"kind"];
+    if ([kind isEqualToString:@"nav"] || [kind isEqualToString:@"action"]) return ip;
+    return nil;
+}
+
+- (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)ip {
+    [tv deselectRowAtIndexPath:ip animated:YES];
+    NSDictionary *row = [self sbRowAtIndexPath:ip];
+    [self sbHandleAction:row[@"act"]];
+}
+
+#pragma mark - 动作
+
+- (void)sbSwitchChanged:(UISwitch *)sw {
+    NSIndexPath *ip = [NSIndexPath indexPathForRow:(sw.tag % 1000) inSection:(sw.tag / 1000)];
+    NSDictionary *row = [self sbRowAtIndexPath:ip];
+    NSString *key = row[@"act"];
+    if (!key.length) return;
+
     NSMutableDictionary *conf = SBConfLoad();
-    conf[@"speak_fresh"] = [value boolValue] ? @"1" : @"0";
+    conf[key] = sw.isOn ? @"1" : @"0";
     NSError *err = nil;
-    if (!SBConfSave(conf, &err)) SBAlert(@"保存失败", err.localizedDescription);
+    if (!SBConfSave(conf, &err)) {
+        SBPrefAlert(@"保存失败", err.localizedDescription ?: @"写 sb.conf 失败", self);
+        sw.on = !sw.isOn;
+    }
 }
 
-// ---------- 按钮 ----------
-
-- (void)sbButtonTap:(PSSpecifier *)spec {
-    NSString *act = [spec propertyForKey:@"sbAct"];
+- (void)sbHandleAction:(NSString *)act {
+    if (!act.length) return;
 
     if ([act isEqualToString:@"interface"]) {
-        SBInterfaceController *vc = [[SBInterfaceController alloc] init];
-        [self.navigationController pushViewController:vc animated:YES];
+        [self.navigationController pushViewController:[[SBInterfaceController alloc] init] animated:YES];
         return;
     }
     if ([act isEqualToString:@"tasks"]) {
-        SBTasksListController *vc = [[SBTasksListController alloc] init];
-        [self.navigationController pushViewController:vc animated:YES];
+        [self.navigationController pushViewController:[[SBTasksListController alloc] init] animated:YES];
         return;
     }
     if ([act isEqualToString:@"ping_ai"])  { [self sbTestInterface];   return; }
     if ([act isEqualToString:@"reload_jobs"]) {
         NSError *err = nil;
-        if (SBJobsReload(&err)) {
-            SBAlert(@"已重载", @"daemon 重新读了 jobs.json。");
-        } else {
-            SBAlert(@"重载失败", err.localizedDescription);
-        }
-        [self sbReload];
+        if (SBJobsReload(&err)) SBPrefAlert(@"已重载", @"daemon 重新读了 jobs.json。", self);
+        else SBPrefAlert(@"重载失败", err.localizedDescription ?: @"daemon 没响应", self);
+        [self sbRefresh];
         return;
     }
     if ([act isEqualToString:@"diag"])     { [self sbCopyDiagnostics]; return; }
@@ -219,7 +345,7 @@ static void SBAlert(NSString *title, NSString *msg) {
     NSDictionary *conf = SBConfLoad();
     NSString *urlStr = conf[@"url"], *key = conf[@"key"], *model = conf[@"model"];
     if (!urlStr.length || !model.length) {
-        SBAlert(@"配置不全", @"url 或 model 是空的，先在「修改接口配置」里填上。");
+        SBPrefAlert(@"配置不全", @"url 或 model 是空的，先在「修改接口配置」里填上。", self);
         return;
     }
 
@@ -234,20 +360,21 @@ static void SBAlert(NSString *title, NSString *msg) {
     req.HTTPBody = [NSJSONSerialization dataWithJSONObject:body options:0 error:nil];
 
     NSDate *t0 = [NSDate date];
+    UIViewController *from = self;
     [[[NSURLSession sharedSession] dataTaskWithRequest:req
                                      completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
         double ms = [[NSDate date] timeIntervalSinceDate:t0] * 1000.0;
         if (err) {
-            SBAlert(@"连不上", [NSString stringWithFormat:@"%@（%.0f ms）", err.localizedDescription, ms]);
+            SBPrefAlert(@"连不上", [NSString stringWithFormat:@"%@（%.0f ms）", err.localizedDescription, ms], from);
             return;
         }
         NSInteger code = [(NSHTTPURLResponse *)resp statusCode];
         NSString *snippet = data.length ? [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] : @"";
         if (snippet.length > 300) snippet = [snippet substringToIndex:300];
         if (code == 200) {
-            SBAlert(@"正常", [NSString stringWithFormat:@"HTTP 200 · %.0f ms", ms]);
+            SBPrefAlert(@"正常", [NSString stringWithFormat:@"HTTP 200 · %.0f ms", ms], from);
         } else {
-            SBAlert([NSString stringWithFormat:@"HTTP %ld", (long)code], snippet ?: @"没有返回内容");
+            SBPrefAlert([NSString stringWithFormat:@"HTTP %ld", (long)code], snippet ?: @"没有返回内容", from);
         }
     }] resume];
 }
@@ -264,11 +391,10 @@ static void SBAlert(NSString *title, NSString *msg) {
     [s appendFormat:@"home %@\n", SBPHome()];
     [s appendFormat:@"model %@\n", conf[@"model"] ?: @"-"];
     [s appendFormat:@"url %@\n", conf[@"url"] ?: @"-"];
-    NSString *diagKey = conf[@"key"];
-    [s appendFormat:@"key %@\n", (diagKey.length ? @"已设置" : @"未设置")];
+    [s appendFormat:@"key %@\n", (conf[@"key"].length ? @"已设置" : @"未设置")];
 
     [UIPasteboard generalPasteboard].string = s;
-    SBAlert(@"已复制", @"诊断摘要已放进剪贴板，直接粘给我就行。");
+    SBPrefAlert(@"已复制", @"诊断摘要已放进剪贴板，直接粘给我就行。", self);
 }
 
 - (void)sbRespring {
@@ -277,17 +403,13 @@ static void SBAlert(NSString *title, NSString *msg) {
                                                         preferredStyle:UIAlertControllerStyleAlert];
     [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
     [ac addAction:[UIAlertAction actionWithTitle:@"重启" style:UIAlertActionStyleDestructive handler:^(UIAlertAction *a) {
-        // RootHide / rootless / rootful 三个位置都试，命中哪个用哪个
         NSArray *paths = @[@"/var/jb/usr/bin/sbreload", @"/usr/bin/sbreload", @"/usr/bin/killall"];
         for (NSString *p in paths) {
             if (![[NSFileManager defaultManager] isExecutableFileAtPath:p]) continue;
             pid_t pid = fork();
             if (pid == 0) {
-                if ([p hasSuffix:@"killall"]) {
-                    execl(p.UTF8String, "killall", "-9", "SpringBoard", (char *)NULL);
-                } else {
-                    execl(p.UTF8String, "sbreload", (char *)NULL);
-                }
+                if ([p hasSuffix:@"killall"]) execl(p.UTF8String, "killall", "-9", "SpringBoard", (char *)NULL);
+                else execl(p.UTF8String, "sbreload", (char *)NULL);
                 _exit(1);
             }
             break;
