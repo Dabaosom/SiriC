@@ -53,9 +53,37 @@ static NSDictionary *SBSection(NSString *title, NSString *footer, NSArray *rows)
 @interface SBPrefRootListController ()
 @property (nonatomic, strong) NSArray *sections;
 @property (nonatomic, strong) NSDictionary *snap;
+// PreferenceLoader 仍按 PSViewController 的协议调这几个 setter，
+// 需要一个地方把值存下来（界面不用它们，纯粹为了不崩）
+@property (nonatomic, weak) UIViewController *psRootController;
+@property (nonatomic, weak) UIViewController *psParentController;
+@property (nonatomic, strong) id psSpecifier;
 @end
 
 @implementation SBPrefRootListController
+
+#pragma mark - PreferenceLoader 兼容层
+// 为什么要有这一段：入口 plist 里声明的是 isController + detail，PreferenceLoader
+// 实例化之后会按 PSViewController 的协议继续调 setRootController: / setParentController: /
+// setSpecifier:。我们的类继承的是 UITableViewController，这些方法不存在，
+// 第一次调用就是 unrecognized selector -> abort，表现是点进去闪退。
+// 1.0.11 的崩溃栈末尾就是 -[SBPrefRootListController setRootController:]。
+// 这里只做存取，界面一律不用它们。
+
+- (void)setRootController:(id)rc { self.psRootController = rc; }
+- (id)rootController { return self.psRootController; }
+
+- (void)setParentController:(id)pc { self.psParentController = pc; }
+- (id)parentController { return self.psParentController; }
+
+- (void)setSpecifier:(id)spec { self.psSpecifier = spec; }
+- (id)specifier { return self.psSpecifier; }
+
+// PSViewController 上还有几个 PL 会顺手调一下的，给个空实现更保险
+- (instancetype)initForContentSize:(CGSize)size { return [self init]; }
+- (void)setPreferenceValue:(id)value specifier:(id)spec {}
+- (id)readPreferenceValue:(id)spec { return nil; }
+- (void)reloadSpecifiers {}
 
 - (instancetype)init {
     // PL 用 [[cls alloc] init] 实例化，父类默认是 plain，这里改成分组样式
