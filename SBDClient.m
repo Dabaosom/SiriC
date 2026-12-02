@@ -12,6 +12,7 @@
 //
 
 #import "SiriBridge.h"
+#import <UIKit/UIKit.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/time.h>
@@ -357,19 +358,201 @@ static int sbdWiFiUp(void) {
     return up;
 }
 
-static void sbdEmit(const char *name) {
-    char req[160], out[1024];
-    snprintf(req, sizeof req, "{\"op\":\"event\",\"name\":\"%s\"}", name);
+// ---------- 统一事件采样（1.8.180）----------
+// 事件从「锁屏一路、Wi-Fi 一路」改成「一条线程一次读全」。
+// 事件多了以后每类各开一个循环会重复读状态、也难保证顺序，这里统一采样再逐个比对变化。
+// 全部只读，不注册任何系统回调（0.5.0 就是死在往主线程注册上）。
+
+static void sbdEmit2(const char *name, const char *app, int pct);
+
+// 屏幕是否被熄灭。锁屏之外还有「亮屏但已 blank」的状态，单独用这条通知判断。
+static int sbdScreenBlank(void) {
+    static int tok = -2;
+    if (tok == -2) {
+        int t = 0;
+        tok = (notify_register_check("com.apple.springboard.hasBlankedScreen", &t) == NOTIFY_STATUS_OK) ? t : -1;
+    }
+    if (tok >= 0) {
+        uint64_t st = 0;
+        if (notify_get_state(tok, &st) == NOTIFY_STATUS_OK) return st ? 1 : 0;
+    }
+    return -1;
+}
+
+// 电池：UIDevice 只能在主线程碰，这里主线程读、缓存给采样线程看
+static volatile int g_batPct = -1;
+static volatile int g_batChg = -1;
+
+static void sbdReadBatteryMain(void) {
+    UIDevice *d = [UIDevice currentDevice];
+    if (!d.batteryMonitoringEnabled) d.batteryMonitoringEnabled = YES;
+    float lv = d.batteryLevel;
+    g_batPct = (lv < 0.0f) ? -1 : (int)(lv * 100.0f + 0.5f);
+    UIDeviceBatteryState s = d.batteryState;
+    g_batChg = (s == UIDeviceBatteryStateCharging || s == UIDeviceBatteryStateFull) ? 1
+             : (s == UIDeviceBatteryStateUnplugged ? 0 : -1);
+}
+
+// 蓝牙总开关：SpringBoard 里本来就有 BluetoothManager 单例
+static int sbdBtOn(void) {
+    static id mgr = nil;
+    static int tried = 0;
+    if (!tried) {
+        tried = 1;
+        Class c = objc_getClass("BluetoothManager");
+        if (c && [c respondsToSelector:sel_registerName("sharedInstance")])
+            mgr = ((id (*)(id, SEL))objc_msgSend)((id)c, sel_registerName("sharedInstance"));
+    }
+    if (!mgr) return -1;
+    SEL s = sel_registerName("enabled");
+    if (![mgr respondsToSelector:s]) {
+        s = sel_registerName("isEnabled");
+        if (![mgr respondsToSelector:s]) return -1;
+    }
+    @try {
+        return ((BOOL (*)(id, SEL))objc_msgSend)(mgr, s) ? 1 : 0;
+    } @catch (NSException *e) {
+        return -1;
+    }
+}
+
+// 音频系统控制器：静音拨片与音频路由都从它读，读不到就返回 -1（当作「未知」，不触发）
+static id sbdAVSysCtl(void) {
+    static id inst = nil;
+    static int tried = 0;
+    if (!tried) {
+        tried = 1;
+        Class c = objc_getClass("AVSystemController");
+        if (c && [c respondsToSelector:sel_registerName("sharedAVSystemController")])
+            inst = ((id (*)(id, SEL))objc_msgSend)((id)c, sel_registerName("sharedAVSystemController"));
+    }
+    return inst;
+}
+
+static int sbdSilentOn(void) {
+    id ctl = sbdAVSysCtl();
+    if (!ctl) return -1;
+    @try {
+        id v = [ctl valueForKey:@"silentMode"];
+        if ([v isKindOfClass:[NSNumber class]]) return [v boolValue] ? 1 : 0;
+    } @catch (NSException *e) {}
+    return -1;
+}
+
+static int sbdHeadphoneOn(void) {
+    id ctl = sbdAVSysCtl();
+    if (!ctl) return -1;
+    @try {
+        id v = [ctl valueForKey:@"audioRoute"];
+        if ([v isKindOfClass:[NSString class]])
+            return (([v rangeOfString:@"Headphone"].location != NSNotFound) ||
+                    ([v rangeOfString:@"Headset"].location != NSNotFound)) ? 1 : 0;
+    } @catch (NSException *e) {}
+    return -1;
+}
+
+// 当前前台 App 的 bundle id，取不到就留空
+static void sbdFrontBundle(char *out, size_t sz) {
+    if (sz) out[0] = 0;
+    static Class ctl = NULL;
+    static int looked = 0;
+    if (!looked) { looked = 1; ctl = objc_getClass("SBApplicationController"); }
+    if (!ctl) return;
+    id inst = ((id (*)(id, SEL))objc_msgSend)((id)ctl, sel_registerName("sharedInstance"));
+    if (!inst) return;
+    SEL fm = sel_registerName("frontmostApplication");
+    if (![inst respondsToSelector:fm]) return;
+    id app = ((id (*)(id, SEL))objc_msgSend)(inst, fm);
+    if (!app) return;
+    SEL bs = sel_registerName("bundleIdentifier");
+    if (![app respondsToSelector:bs]) return;
+    id bid = ((id (*)(id, SEL))objc_msgSend)(app, bs);
+    if ([bid isKindOfClass:[NSString class]] && [bid length])
+        snprintf(out, sz, "%s", [bid UTF8String]);
+}
+
+
+// 发事件。app 非空带上 app，pct>=0 带上电量，其余就是纯名字。
+// 这里手拼 JSON：这条线程里不能碰 NSJSONSerialization（见文件头）。
+static void sbdEmit2(const char *name, const char *app, int pct) {
+    char req[320], out[1024];
+    if (app && app[0])
+        snprintf(req, sizeof req, "{\"op\":\"event\",\"name\":\"%s\",\"app\":\"%s\"}", name, app);
+    else if (pct >= 0)
+        snprintf(req, sizeof req, "{\"op\":\"event\",\"name\":\"%s\",\"pct\":%d}", name, pct);
+    else
+        snprintf(req, sizeof req, "{\"op\":\"event\",\"name\":\"%s\"}", name);
     int ok = SBDReq(req, out, (int)sizeof out, 4000);
-    sbdMark("evt emit %s ok=%d out=%.200s", name, ok, out);
+    sbdMark("evt emit %s app=%s pct=%d ok=%d out=%.160s", name, (app && app[0]) ? app : "-", pct, ok, out);
     if (!ok) SBLogSync("SBD event %s fail", name);
+}
+
+static void sbdEmit(const char *name) { sbdEmit2(name, NULL, -1); }
+
+// ---------- 收到 App 通知 ----------
+// 通知在 SpringBoard 进程内分发，挂一个最外层的方法就能拿到。只读 bundle id，立刻返回，
+// 不改通知流程；取不到类就当作没这功能，不重试到死。
+static IMP g_origNotifRecv = NULL;
+
+static NSString *sbdBundleFromNotifReq(id req) {
+    if (!req) return nil;
+    const char *keys[] = { "sectionIdentifier", "_sectionIdentifier", "bundleIdentifier", "sectionId" };
+    for (int i = 0; i < 4; i++) {
+        SEL s = sel_registerName(keys[i]);
+        if (![req respondsToSelector:s]) continue;
+        @try {
+            id v = ((id (*)(id, SEL))objc_msgSend)(req, s);
+            if ([v isKindOfClass:[NSString class]] && [v length]) return v;
+        } @catch (NSException *e) {}
+    }
+    return nil;
+}
+
+static void sbdNotifRecv(id self, SEL _cmd, id req) {
+    if (g_origNotifRecv) ((void (*)(id, SEL, id))g_origNotifRecv)(self, _cmd, req);
+    @autoreleasepool {
+        NSString *bid = sbdBundleFromNotifReq(req);
+        if ([bid length]) sbdEmit2("notif", [bid UTF8String], -1);
+    }
+}
+
+static void sbdInstallNotifHook(void) {
+    static int attempts = 0, finished = 0;
+    if (finished || attempts >= 20) return;
+    attempts++;
+
+    const char *classes[] = { "NCNotificationDispatcher", "SBNotificationDispatcher" };
+    const char *sels[] = { "didReceiveNotificationRequest:", "_didReceiveNotificationRequest:" };
+    for (int ci = 0; ci < 2 && !g_origNotifRecv; ci++) {
+        Class c = objc_getClass(classes[ci]);
+        if (!c) continue;
+        for (int si = 0; si < 2; si++) {
+            Method m = class_getInstanceMethod(c, sel_registerName(sels[si]));
+            if (!m) continue;
+            g_origNotifRecv = method_setImplementation(m, (IMP)sbdNotifRecv);
+            sbdMark("notif hook ok %s %s", classes[ci], sels[si]);
+            break;
+        }
+    }
+    if (g_origNotifRecv) { finished = 1; return; }
+    if (attempts >= 20) {
+        finished = 1;
+        sbdMark("notif hook: class/method not found (gave up)");
+    }
 }
 
 static void *sbdEvtThread(void *p) {
     (void)p;
-    int lastLock = -1, lastWifi = -1, lockBad = 0;
-    sbdMark("evt: thread enter (poll 500ms)");
+    int lockBad = 0, tick = 0;
+    int lastLock = -1, lastWifi = -1, lastBlank = -1;
+    int lastChg = -1, lastLpm = -1, lastBt = -1, lastSil = -1, lastHp = -1, lastPct = -1;
+    char lastApp[128] = {0};
+    sbdMark("evt: thread enter (unified sample 500ms / slow 5s)");
+
     while (g_evtRun) {
+        sbdInstallNotifHook();   // 通知分发类可能晚于 SpringBoard 加载，前 20 轮反复试
+
+        // 锁屏 / 解锁
         if (!lockBad) {
             int lk = sbdLockedNow();
             if (lk < 0) {
@@ -383,6 +566,8 @@ static void *sbdEvtThread(void *p) {
                 sbdEmit(lk ? "lock" : "unlock");
             }
         }
+
+        // Wi-Fi 连上 / 断开
         int wf = sbdWiFiUp();
         if (wf >= 0) {
             if (lastWifi < 0) {
@@ -393,6 +578,79 @@ static void *sbdEvtThread(void *p) {
                 sbdEmit(wf ? "wifi_on" : "wifi_off");
             }
         }
+
+        // 屏幕点亮 / 熄灭
+        int blank = sbdScreenBlank();
+        if (blank >= 0) {
+            if (lastBlank < 0) lastBlank = blank;
+            else if (blank != lastBlank) {
+                lastBlank = blank;
+                sbdEmit(blank ? "screen_off" : "screen_on");
+            }
+        }
+
+        // 前台 App 进 / 出
+        char cur[128] = {0};
+        sbdFrontBundle(cur, sizeof cur);
+        if (cur[0]) {
+            if (!lastApp[0]) {
+                snprintf(lastApp, sizeof lastApp, "%s", cur);
+            } else if (strcmp(cur, lastApp)) {
+                char old[128];
+                snprintf(old, sizeof old, "%s", lastApp);
+                snprintf(lastApp, sizeof lastApp, "%s", cur);
+                sbdEmit2("app_leave", old, -1);
+                sbdEmit2("app_enter", cur, -1);
+            }
+        }
+
+        // 变化慢的一组，5 秒一次
+        if ((tick % 10) == 0) {
+            dispatch_async(dispatch_get_main_queue(), ^{ sbdReadBatteryMain(); });
+
+            int chg = g_batChg;
+            if (chg >= 0) {
+                if (lastChg < 0) lastChg = chg;
+                else if (chg != lastChg) {
+                    lastChg = chg;
+                    sbdEmit(chg ? "charging" : "unplug");
+                }
+            }
+
+            int pct = g_batPct;
+            if (pct >= 0 && pct != lastPct) {
+                lastPct = pct;
+                sbdEmit2("battery", NULL, pct);   // 电量只上报，阈值判断在 sbd 那边
+            }
+
+            int lpm = [[NSProcessInfo processInfo] isLowPowerModeEnabled] ? 1 : 0;
+            if (lastLpm < 0) lastLpm = lpm;
+            else if (lpm != lastLpm) {
+                lastLpm = lpm;
+                sbdEmit(lpm ? "lowpower_on" : "lowpower_off");
+            }
+
+            int bt = sbdBtOn();
+            if (bt >= 0) {
+                if (lastBt < 0) lastBt = bt;
+                else if (bt != lastBt) { lastBt = bt; sbdEmit(bt ? "bt_on" : "bt_off"); }
+            }
+
+            int sil = sbdSilentOn();
+            if (sil >= 0) {
+                if (lastSil < 0) lastSil = sil;
+                else if (sil != lastSil) { lastSil = sil; sbdEmit(sil ? "silent_on" : "silent_off"); }
+            }
+
+            int hp = sbdHeadphoneOn();
+            if (hp >= 0) {
+                if (lastHp < 0) lastHp = hp;
+                else if (hp != lastHp) { lastHp = hp; sbdEmit(hp ? "headphone_in" : "headphone_out"); }
+            }
+
+            tick = 0;
+        }
+        tick++;
         usleep(500000);
     }
     sbdMark("evt: thread exit");
