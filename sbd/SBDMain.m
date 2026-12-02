@@ -29,7 +29,11 @@
 #define SBD_HOME        "/var/mobile/Library/SiriBridge"
 #define SBD_SOCK_PATH   SBD_HOME "/sbd.sock"
 #define SBD_LOG_PATH    SBD_HOME "/sbd.log"
-#define SBD_VER         "0.5.0"
+#define SBD_VER         "0.5.2"
+
+// SBDEnv.m：sbd 侧的系统状态采样（电量/充电/低电量/蓝牙/静音/耳机）
+void SBDEnvStart(void);
+void SBDEnvStop(void);
 
 // 0.3.0（Phase C）：反向指令通道 —— SpringBoard 连上来发 hello 注册成 executor，
 // daemon 需要执行 UI 动作时写 {"op":"exec","id":N,"json":...} 过去，等它回 execres。
@@ -499,6 +503,10 @@ int main(int argc, char **argv) {
         }
 
         sbdLog("SBD boot ver=%s pid=%d uid=%d home=%s", SBD_VER, getpid(), getuid(), g_home);
+
+        // 1.8.181：电量/充电/低电量/蓝牙/静音/耳机改成 sbd 自己采样。
+        // 这几项原来在 SpringBoard 里读，会把界面主线程卡死；放这里崩也只崩 daemon。
+        SBDEnvStart();
 
         // 上一个实例的 socket 残留会让 bind 报 EADDRINUSE
         unlink(g_sock);
