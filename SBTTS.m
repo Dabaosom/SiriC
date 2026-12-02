@@ -152,7 +152,7 @@ void SBTTSSample(void) {
         SBSetC(u, "setVoice:", list[i]);
         ((void (*)(id, SEL, float))p)(u, sel_registerName("setVolume:"), 1.0f);
         ((void (*)(id, SEL, id))p)(g_saySyn, sel_registerName("speakUtterance:"), u);
-        SBMsgC(u, "release");
+        // 同上：autoreleased 对象不可手动 release
         SBLogSync("SAYP sample %d %s sc=%d", i + 1, nm ? nm : "-", sc[i]);
     }
 }
@@ -197,7 +197,8 @@ void SBTTSSpeak(const char *text) {
 
     SBLogSync("SAYP speak len=%lu", (unsigned long)strlen(text));
     ((void (*)(id, SEL, id))p_send)(g_saySyn, sel_registerName("speakUtterance:"), u);
-    SBMsgC(u, "release");
+    // speechUtteranceWithString: 返回 autoreleased（+0）。这里再 release 就是 over-release；
+    // 合成器念完这一句时再去 retain 同一对象即为 use-after-free（AXSpeech 线程 SIGBUS）。
 }
 
 // 1.8.155：任务被新指令打断时，把还没念完的那句停掉。
