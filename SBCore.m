@@ -2457,32 +2457,21 @@ static void SBBoot(void) {
             // dlopen + NSBundle load，把原始错误写进 sb.log，然后照旧立刻返回 ——
             // 不跑任何 hook、不起 serve/events，避免两个进程抢同一个 socket 与 agent.cmd。
             if (pn && !strcmp(pn, "Preferences")) {
-                // 1.8.176：同步执行，不排到主队列。实测锁屏下设置进程一起来就被挂起，
-                // dispatch_after 3 秒永远等不到，自检一行都出不来。constructor 里直接
-                // dlopen 是常见做法，只读、不改状态，最坏也就是这次探测失败。
-                {
-                    const char *bp = "/Library/PreferenceBundles/SiriBridgePrefs.bundle";
-                    void *h = dlopen(bp, RTLD_LAZY);
-                    const char *e1 = h ? NULL : dlerror();
-                    NSError *berr = nil;
-                    NSBundle *bn = [NSBundle bundleWithPath:[NSString stringWithUTF8String:bp]];
-                    BOOL bl = bn ? [bn loadAndReturnError:&berr] : NO;
-                    Class c = objc_getClass("SBPrefRootListController");
-                    SBLogSync("PREFSELF dlopen=%d cls=%d bload=%d err=%s | %s",
-                              h ? 1 : 0, c ? 1 : 0, bl ? 1 : 0,
-                              e1 ? e1 : "-",
-                              berr ? [[berr localizedDescription] UTF8String] : "-");
-                    // 进程视角：这里看到的东西才是 PreferenceLoader 真正看到的。
+                // 1.8.177：只读探测，不加载我们自己的 bundle（1.8.174/175 的 dlopen 会把设置带崩）。
+                // 延迟 6 秒等设置窗口起来，只列目录 + 试着加载 Crane 的 prefs 做对照。
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
                     NSFileManager *fm = [NSFileManager defaultManager];
-                    NSArray *lv = [fm contentsOfDirectoryAtPath:@"/Library" error:NULL];
-                    NSArray *bun = [fm contentsOfDirectoryAtPath:@"/Library/PreferenceBundles" error:NULL];
-                    NSArray *lod = [fm contentsOfDirectoryAtPath:@"/Library/PreferenceLoader/Preferences" error:NULL];
-                    SBLogSync("PREFVIEW /Library=<%s>",
-                              lv ? [[lv componentsJoinedByString:@","] UTF8String] : "nil");
-                    SBLogSync("PREFVIEW bundles=<%s> loader=<%s>",
-                              bun ? [[bun componentsJoinedByString:@","] UTF8String] : "nil",
-                              lod ? [[lod componentsJoinedByString:@","] UTF8String] : "nil");
-                }
+                    NSArray *b1 = [fm contentsOfDirectoryAtPath:@"/Library/PreferenceBundles" error:NULL];
+                    NSArray *b2 = [fm contentsOfDirectoryAtPath:@"/Library/PreferenceLoader/Preferences" error:NULL];
+                    SBLogSync("PREFVIEW2 bundles=<%s>",
+                              b1 ? [[b1 componentsJoinedByString:@","] UTF8String] : "nil");
+                    SBLogSync("PREFVIEW2 loader=<%s>",
+                              b2 ? [[b2 componentsJoinedByString:@","] UTF8String] : "nil");
+                    void *hc = dlopen("/Library/PreferenceBundles/CranePrefs.bundle", RTLD_LAZY);
+                    const char *ec = hc ? NULL : dlerror();
+                    SBLogSync("PREFVIEW2 crane_dlopen=%d err=%s", hc ? 1 : 0, ec ? ec : "-");
+                });
             }
             char b[192];
             struct timeval tv;
