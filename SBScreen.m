@@ -133,6 +133,27 @@ static void scDictSet(CFMutableDictionaryRef d, const char *key, int value) {
     if (n) CFRelease(n);
 }
 
+// UICreateCGImageFromIOSurface 返回的图与 surface 共享显存，且不持有 surface 生命周期。
+// surface 一旦释放，图像数据指针就是悬空的，后续降采样 / 取色 / 编码一律 SIGBUS。
+// 所以拿到图后必须趁 surface 还活着先拷进独立 bitmap，返回与 surface 完全脱钩的副本。
+static CGImageRef scCopyOut(CGImageRef src) {
+    if (!src) return NULL;
+    size_t w = CGImageGetWidth(src), h = CGImageGetHeight(src);
+    if (w < 1 || h < 1) return NULL;
+
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    if (!cs) return NULL;
+    CGContextRef ctx = CGBitmapContextCreate(NULL, w, h, 8, 0, cs,
+                                             kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+    CGColorSpaceRelease(cs);
+    if (!ctx) return NULL;
+
+    CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)w, (CGFloat)h), src);
+    CGImageRef out = CGBitmapContextCreateImage(ctx);
+    CGContextRelease(ctx);
+    return out;   // +1
+}
+
 static CGImageRef scCaptureViaRender(const char **why) {
     if (!g_scRenderDisplay || !g_scSurfaceCreate || !g_scSurfaceLock ||
         !g_scSurfaceUnlock || !g_scFromSurface) {
@@ -172,12 +193,15 @@ static CGImageRef scCaptureViaRender(const char **why) {
     if (disp) CFRelease(disp);
 
     CGImageRef img = g_scFromSurface(surf);
+    // 趁 surface 还锁着、还没释放，先把像素拷进独立 bitmap
+    CGImageRef copy = img ? scCopyOut(img) : NULL;
+    if (img) CGImageRelease(img);
     g_scSurfaceUnlock(surf, 0, NULL);
     CFRelease(surf);
 
-    if (!img) { if (why) *why = "cgimage-null"; return NULL; }
+    if (!copy) { if (why) *why = "iosurface-copy-fail"; return NULL; }
     if (why) *why = "iosurface-render";
-    return img;   // +1（框架返回的引用）
+    return copy;   // +1
 }
 
 // 旧路线：渲染服务器直接吞吐（本机实测恒 null，留作对照）
@@ -210,10 +234,13 @@ static CGImageRef scCaptureViaWindowSurface(const char **why) {
     if (!surf) { if (why) *why = "surface-null2"; return NULL; }
 
     CGImageRef img = g_scFromSurface(surf);
+    // 同上：surface 一释放像素就悬空，先拷再放
+    CGImageRef copy = img ? scCopyOut(img) : NULL;
+    if (img) CGImageRelease(img);
     CFRelease(surf);
-    if (!img) { if (why) *why = "cgimage-null2"; return NULL; }
+    if (!copy) { if (why) *why = "cgimage-copy-fail2"; return NULL; }
     if (why) *why = "window-surface";
-    return img;
+    return copy;
 }
 
 // 路线三（默认关闭，靠 shot uikit 触发）：_UICreateScreenUIImage。回主线程执行，避免 UIKit 断言。
