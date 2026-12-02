@@ -48,9 +48,12 @@
 @end
 #endif
 
-// cell 类型：只用到这几种，值与 Preferences 里的枚举一致
+// cell 类型：必须与 Preferences.framework 的 PSCellType 枚举逐值对齐。
+// 1.0.6 及之前这里写错了（button=2、value=7），2 实际是 PSLinkListCell，
+// 它要求 specifier 带 values 列表，取不到就抛异常 —— 表现就是点进设置页立刻闪退。
 static const NSInteger SBCellGroup  = 0;   // PSGroupCell
 static const NSInteger SBCellLink   = 1;   // PSLinkCell
-static const NSInteger SBCellButton = 2;   // PSButtonCell
+static const NSInteger SBCellValue  = 4;   // PSTitleValueCell
 static const NSInteger SBCellSwitch = 6;   // PSSwitchCell
-static const NSInteger SBCellValue  = 7;   // PSTitleValueCell
+static const NSInteger SBCellStatic = 7;   // PSStaticTextCell
+static const NSInteger SBCellButton = 8;   // PSButtonCell
