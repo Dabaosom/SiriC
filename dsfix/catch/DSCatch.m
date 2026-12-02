@@ -16,6 +16,7 @@
 //
 
 #import <Foundation/Foundation.h>
+#import <notify.h>
 #import <execinfo.h>
 #import <signal.h>
 #import <unistd.h>
@@ -58,10 +59,14 @@ static void open_log(void) {
     if (g_fd >= 0) return;
 
     mkdir("/var/mobile/Library/StageFix", 0755);
+    mkdir("/var/mobile/Library/SiriBridge", 0755);
 
+    // 顺序有意义：SiriBridge 目录是本机实测 SpringBoard 可写的；其余作为兜底。
     const char *paths[] = {
+        "/var/mobile/Library/SiriBridge/dscatch.log",
+        "/var/mobile/Library/Caches/dscatch.log",
+        "/var/mobile/Documents/dscatch.log",
         "/var/mobile/Library/StageFix/dscatch.log",
-        "/var/mobile/Library/Preferences/dscatch.log",
         "/tmp/dscatch.log",
         NULL
     };
@@ -147,4 +152,8 @@ __attribute__((constructor)) static void dscatch_init(void) {
     sigaction(SIGBUS, &sa, NULL);
 
     if (g_fd >= 0) fsync(g_fd);
+
+    // 即使五个路径全部写不了，也要证明"这个 dylib 被注入了"：
+    // 主机侧 `notifyutil -g com.doubao.dscatch.boot` 能读到即说明加载成功。
+    notify_post("com.doubao.dscatch.boot");
 }
