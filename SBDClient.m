@@ -568,17 +568,68 @@ static int sbdCountChar(const char *s, char c) {
     return n;
 }
 
+// 候选 selector：先探一遍哪些真的存在，存在与否都写日志
+static void sbdProbeNotifSelectors(void) {
+    const char *names[] = { "SBNCNotificationDispatcher", "NCNotificationDispatcher", NULL };
+    const char *sels[] = {
+        "postNotificationRequest:", "postNotificationRequest:completion:",
+        "postNotificationRequests:", "willPresentNotificationRequest:",
+        "insertNotificationRequest:", "modifyNotificationRequest:",
+        "removeNotificationRequest:", "_postNotificationRequest:",
+        "didReceiveNotificationRequest:", "receiveNotificationRequest:",
+        "notificationRequestWasPosted:", "deliverNotificationRequest:",
+        NULL
+    };
+    for (int i = 0; names[i]; i++) {
+        Class c = objc_getClass(names[i]);
+        if (!c) { sbdMark("notif probe %s absent", names[i]); continue; }
+        Class sp = class_getSuperclass(c);
+        sbdMark("notif probe %s super=%s", names[i], sp ? class_getName(sp) : "-");
+        for (int j = 0; sels[j]; j++) {
+            Method m = class_getInstanceMethod(c, sel_registerName(sels[j]));
+            if (m) sbdMark("notif HAS %s %s enc=%s", names[i], sels[j], method_getTypeEncoding(m));
+        }
+    }
+}
+
+// 把类（含继承链）上所有相关方法名打出来，一次看全，不用再猜
+static void sbdDumpClassMethods(const char *clsName) {
+    Class c = objc_getClass(clsName);
+    if (!c) { sbdMark("notif dump %s absent", clsName); return; }
+    int depth = 0;
+    for (Class k = c; k && depth < 5; k = class_getSuperclass(k), depth++) {
+        unsigned int n = 0;
+        Method *ms = class_copyMethodList(k, &n);
+        int shown = 0;
+        for (unsigned i = 0; i < n && shown < 40; i++) {
+            const char *sn = sel_getName(method_getName(ms[i]));
+            if (!sn) continue;
+            if (strstr(sn, "otif") || strstr(sn, "resent") || strstr(sn, "eliver") || strstr(sn, "ispatch")) {
+                sbdMark("notif meth %s %s", class_getName(k), sn);
+                shown++;
+            }
+        }
+        if (ms) free(ms);
+        if (!strcmp(class_getName(k), "NSObject")) break;
+    }
+}
+
 static int sbdTryHookNotif(void) {
-    // 本机实测（iOS 17.0 / 21A327，从 dyld 共享缓存里查出来的）：
-    //   SBNCNotificationDispatcher —— SpringBoard 自己的分发器，通知横幅实际走它
-    //   NCNotificationDispatcher   —— 上面那个的父类
-    //   SBNotificationDispatcher   —— 这个名字根本不存在，旧代码写的就是它
+    // 本机实测（iOS 17.0 / 21A327，dyld 共享缓存 + 运行时）：
+    //   SBNCNotificationDispatcher —— SpringBoard 自己的分发器，类存在
+    //   NCNotificationDispatcher   —— 父类型
+    //   SBNotificationDispatcher   —— 根本不存在，旧代码找的就是它
     const char *classes[] = { "SBNCNotificationDispatcher", "NCNotificationDispatcher" };
-    const char *sels[] = { "postNotificationRequest:", "willPresentNotificationRequest:" };
+    const char *sels[] = {
+        "postNotificationRequest:", "willPresentNotificationRequest:",
+        "insertNotificationRequest:", "postNotificationRequests:",
+        "didReceiveNotificationRequest:", "receiveNotificationRequest:",
+        "deliverNotificationRequest:", NULL
+    };
     for (int ci = 0; ci < 2 && !g_origNotifRecv; ci++) {
         Class c = objc_getClass(classes[ci]);
         if (!c) continue;
-        for (int si = 0; si < 2; si++) {
+        for (int si = 0; sels[si]; si++) {
             Method m = class_getInstanceMethod(c, sel_registerName(sels[si]));
             if (!m) continue;
             // 参数对不上就别碰：self + _cmd + 一个对象参数，编码里正好两个 '@'。
@@ -598,14 +649,13 @@ static int sbdTryHookNotif(void) {
 
 static void sbdInstallNotifHook(void) {
     static int attempts = 0, finished = 0, opened = 0;
-    if (finished || attempts >= 20) return;
+    if (finished || attempts >= 10) return;
     attempts++;
 
     if (sbdTryHookNotif()) { finished = 1; return; }
 
     // 正常情况 SpringBoard 自己会加载 UserNotificationsUIKit（它要画横幅）。
-    // 类还没注册时先等着，第 6 轮（约 6 秒）还没等到才自己去 dlopen，
-    // 且只开一次 —— 少一次主动动 UI 框架的机会。
+    // 类还没注册时先等着，第 6 轮才自己去 dlopen，且只开一次。
     if (!opened && attempts >= 6) {
         opened = 1;
         const char *fws[] = {
@@ -618,13 +668,17 @@ static void sbdInstallNotifHook(void) {
             const char *err = dlerror();
             sbdMark("notif dlopen %d %s %s", h ? 1 : 0, fws[i], h ? "" : (err ? err : "?"));
         }
+        sbdProbeNotifSelectors();
         if (sbdTryHookNotif()) { finished = 1; return; }
+        // 还没成，把真实方法名全打出来 —— 下次直接照日志改，不再试错
+        sbdDumpClassMethods("SBNCNotificationDispatcher");
+        sbdDumpClassMethods("NCNotificationDispatcher");
     }
 
-    if (attempts >= 20) {
+    if (attempts >= 10) {
         finished = 1;
         sbdDumpNotifClasses();
-        sbdMark("notif hook: class/method not found (gave up)");
+        sbdMark("notif hook: gave up after probe");
     }
 }
 
