@@ -12,7 +12,7 @@ include $(THEOS)/makefiles/common.mk
 BUNDLE_NAME = SiriBridgePrefs
 SiriBridgePrefs_FILES = SBPrefRootListController.m SBTasksListController.m \
                         SBTaskEditorController.m SBInterfaceController.m SBPrefStore.m \
-                        SBPrefTrace.m
+                        SBPrefTrace.m SBPrefStyle.m
 SiriBridgePrefs_CFLAGS = -fobjc-arc -Wno-deprecated-declarations -Wno-unused-variable
 SiriBridgePrefs_FRAMEWORKS = UIKit Foundation
 # 1.0.6 起界面改成 UIKit 自绘，代码里不再引用 PSListController / PSSpecifier，
