@@ -2470,6 +2470,16 @@ static void SBBoot(void) {
                               h ? 1 : 0, c ? 1 : 0, bl ? 1 : 0,
                               e1 ? e1 : "-",
                               berr ? [[berr localizedDescription] UTF8String] : "-");
+                    // 进程视角：这里看到的东西才是 PreferenceLoader 真正看到的。
+                    NSFileManager *fm = [NSFileManager defaultManager];
+                    NSArray *lv = [fm contentsOfDirectoryAtPath:@"/Library" error:NULL];
+                    NSArray *bun = [fm contentsOfDirectoryAtPath:@"/Library/PreferenceBundles" error:NULL];
+                    NSArray *lod = [fm contentsOfDirectoryAtPath:@"/Library/PreferenceLoader/Preferences" error:NULL];
+                    SBLogSync("PREFVIEW /Library=<%s>",
+                              lv ? [[lv componentsJoinedByString:@","] UTF8String] : "nil");
+                    SBLogSync("PREFVIEW bundles=<%s> loader=<%s>",
+                              bun ? [[bun componentsJoinedByString:@","] UTF8String] : "nil",
+                              lod ? [[lod componentsJoinedByString:@","] UTF8String] : "nil");
                 });
             }
             char b[192];
