@@ -1,9 +1,5 @@
 //
-//  SBTasksListController.m —— 自动化任务列表
-//
-//  数据全部来自 daemon 的 jobs 应答（定义 + 运行态合并），不读本地文件。
-//  改成按钮行而不是预览稿里的开关行：Preferences 的自定义 cell 在不同 iOS 上
-//  初始化签名不一致，开关放进详情页，列表这一层只用最稳的 group/value/button 三种 cell。
+//  SBTasksListController.m —— 自动化任务列表（纯 UIKit 表格）
 //
 
 #import "SBTasksListController.h"
@@ -21,8 +17,10 @@ static void SBTAlert(NSString *title, NSString *msg, UIViewController *from) {
 }
 
 @interface SBTasksListController ()
-@property (nonatomic, strong) NSArray *jobs;
+@property (nonatomic, strong) NSArray *onJobs;
+@property (nonatomic, strong) NSArray *offJobs;
 @property (nonatomic, strong) NSString *loadError;
+@property (nonatomic, assign) BOOL loaded;
 @end
 
 @implementation SBTasksListController
@@ -30,6 +28,7 @@ static void SBTAlert(NSString *title, NSString *msg, UIViewController *from) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.title = @"自动化";
+    self.tableView.tableFooterView = [[UIView alloc] init];
     self.navigationItem.rightBarButtonItem =
         [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemAdd
                                                       target:self
@@ -43,102 +42,105 @@ static void SBTAlert(NSString *title, NSString *msg, UIViewController *from) {
 }
 
 - (void)sbReload {
-    NSError *err = nil;
-    NSArray *jobs = SBJobsFetch(&err);
-    self.jobs = jobs;
-    self.loadError = jobs ? nil : (err.localizedDescription ?: @"读不到任务列表");
-    [self setSpecifiers:[self sbBuildSpecifiers]];
-    [self reloadSpecifiers];
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSError *err = nil;
+        NSArray *jobs = SBJobsFetch(&err);
+        NSString *errText = jobs ? nil : (err.localizedDescription ?: @"读不到任务列表");
+
+        NSMutableArray *on = [NSMutableArray array], *off = [NSMutableArray array];
+        for (NSDictionary *j in jobs) {
+            if ([j[@"enabled"] boolValue]) [on addObject:j];
+            else [off addObject:j];
+        }
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            self.onJobs = on;
+            self.offJobs = off;
+            self.loadError = errText;
+            self.loaded = (jobs != nil);
+            [self.tableView reloadData];
+        });
+    });
 }
 
-- (PSSpecifier *)sbGroup:(NSString *)title footer:(NSString *)footer {
-    PSSpecifier *g = [PSSpecifier groupSpecifierWithName:title];
-    if (footer.length) [g setProperty:footer forKey:@"footerText"];
-    return g;
+- (NSArray *)sbSectionJobs:(NSInteger)section {
+    if (!self.loaded) return @[];
+    if (section == 0) return self.onJobs;
+    if (section == 1) return self.offJobs;
+    return @[];
 }
 
-- (PSSpecifier *)sbTaskRow:(NSDictionary *)job {
+#pragma mark - 表格
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tv {
+    return self.loaded ? 2 : 1;
+}
+
+- (NSString *)tableView:(UITableView *)tv titleForHeaderInSection:(NSInteger)section {
+    if (!self.loaded) return @"连不上 daemon";
+    if (section == 0) {
+        return self.onJobs.count
+            ? [NSString stringWithFormat:@"运行中（%lu）", (unsigned long)self.onJobs.count] : nil;
+    }
+    return self.offJobs.count
+        ? [NSString stringWithFormat:@"已停用（%lu）", (unsigned long)self.offJobs.count] : nil;
+}
+
+- (NSString *)tableView:(UITableView *)tv titleForFooterInSection:(NSInteger)section {
+    if (!self.loaded) {
+        return [NSString stringWithFormat:@"%@\n任务列表由 sbd 提供。先去主页面确认「守护进程」是运行中；"
+                                          @"sbd 没起时任务不会触发，但已经配好的任务不会丢。",
+                                          self.loadError ?: @"未知错误"];
+    }
+    if (section == 1 && !self.onJobs.count && !self.offJobs.count) {
+        return @"还没有任务。点右上角「＋」新建。任务由 sbd 定时触发，不依赖 App 在前台。";
+    }
+    return nil;
+}
+
+- (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)section {
+    if (!self.loaded) return 0;
+    return [self sbSectionJobs:section].count;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)ip {
+    static NSString *cid = @"task";
+    UITableViewCell *cell = [tv dequeueReusableCellWithIdentifier:cid];
+    if (!cell) {
+        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:cid];
+    }
+
+    NSDictionary *job = [self sbSectionJobs:ip.section][ip.row];
     NSString *name = [job[@"name"] isKindOfClass:[NSString class]] && [job[@"name"] length]
                    ? job[@"name"] : @"（未命名任务）";
     NSString *status = SBStatusText(job[@"lastStatus"]);
-    NSString *next = SBTimeText([job[@"nextAt"] longLongValue]);
-    NSString *label = [NSString stringWithFormat:@"%@  ·  %@  ·  %@", name, SBTriggerSummary(job), status];
+    long long nextAt = [job[@"nextAt"] longLongValue];
+    NSString *next = nextAt > 0 ? [NSString stringWithFormat:@"下次 %@", SBTimeText(nextAt)] : @"未排期";
 
-    PSSpecifier *s = [PSSpecifier preferenceSpecifierNamed:label
-                                                    target:self
-                                                       set:nil
-                                                       get:nil
-                                                    detail:nil
-                                                      cell:SB_CELL_TYPE(SBCellButton)
-                                                      edit:nil];
-    [s setProperty:job forKey:@"sbJob"];
-    [s setProperty:(next.length ? next : @"—") forKey:@"sbNext"];
-    [s setButtonAction:@selector(sbOpenTask:)];
-    return s;
+    cell.textLabel.text = name;
+    cell.detailTextLabel.text = [NSString stringWithFormat:@"%@  ·  %@  ·  %@",
+                                 SBTriggerSummary(job), next, status ?: @"—"];
+    cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
+    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    return cell;
 }
 
-- (NSMutableArray *)sbBuildSpecifiers {
-    NSMutableArray *out = [NSMutableArray array];
-
-    if (!self.jobs) {
-        [out addObject:[self sbGroup:@"连不上 daemon" footer:
-            @"任务列表由 sbd 提供。先去主页面确认「守护进程」是运行中；"
-            @"sbd 没起来时任务不会触发，但已经配好的任务不会丢。"]];
-        PSSpecifier *hint = [PSSpecifier preferenceSpecifierNamed:self.loadError ?: @"未知错误"
-                                                           target:self
-                                                              set:nil
-                                                              get:@selector(sbEmpty:)
-                                                           detail:nil
-                                                             cell:SB_CELL_TYPE(SBCellValue)
-                                                             edit:nil];
-        [hint setProperty:self.loadError ?: @"未知错误" forKey:@"sbValue"];
-        [out addObject:hint];
-        return out;
-    }
-
-    NSMutableArray *on = [NSMutableArray array];
-    NSMutableArray *off = [NSMutableArray array];
-    for (NSDictionary *j in self.jobs) {
-        if ([j[@"enabled"] boolValue]) [on addObject:j];
-        else [off addObject:j];
-    }
-
-    if (on.count) {
-        [out addObject:[self sbGroup:[NSString stringWithFormat:@"运行中（%lu）", (unsigned long)on.count] footer:nil]];
-        for (NSDictionary *j in on) [out addObject:[self sbTaskRow:j]];
-    }
-    if (off.count) {
-        [out addObject:[self sbGroup:[NSString stringWithFormat:@"已停用（%lu）", (unsigned long)off.count] footer:nil]];
-        for (NSDictionary *j in off) [out addObject:[self sbTaskRow:j]];
-    }
-    if (!self.jobs.count) {
-        [out addObject:[self sbGroup:@"还没有任务" footer:
-            @"点右上角「＋」新建。任务由 sbd 定时触发，不依赖 App 在前台。"]];
-    }
-
-    [out addObject:[self sbGroup:@"说明" footer:
-        @"每行显示：名称 · 触发规则 · 上次结果，进入详情可以改规则、立即跑一次或删除。"
-        @"任务只在 sbd 运行期间触发，SpringBoard 重启不影响定时。"]];
-    return out;
+- (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)ip {
+    [tv deselectRowAtIndexPath:ip animated:YES];
+    NSArray *jobs = [self sbSectionJobs:ip.section];
+    if (ip.row >= (NSInteger)jobs.count) return;
+    SBTaskEditorController *vc = [[SBTaskEditorController alloc] initWithJob:jobs[ip.row]];
+    [self.navigationController pushViewController:vc animated:YES];
 }
 
-- (id)sbEmpty:(PSSpecifier *)spec {
-    return [spec propertyForKey:@"sbValue"] ?: @"";
-}
+#pragma mark - 新建
 
 - (void)sbAddTask {
-    if (!self.jobs) {
+    if (!self.loaded) {
         SBTAlert(@"先让 daemon 起来", @"连不上 sbd，新建的任务没有地方落盘。", self);
         return;
     }
     SBTaskEditorController *vc = [[SBTaskEditorController alloc] initWithJob:nil];
-    [self.navigationController pushViewController:vc animated:YES];
-}
-
-- (void)sbOpenTask:(PSSpecifier *)spec {
-    NSDictionary *job = [spec propertyForKey:@"sbJob"];
-    if (![job isKindOfClass:[NSDictionary class]]) return;
-    SBTaskEditorController *vc = [[SBTaskEditorController alloc] initWithJob:job];
     [self.navigationController pushViewController:vc animated:YES];
 }
 
