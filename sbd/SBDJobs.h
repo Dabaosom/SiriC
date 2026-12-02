@@ -49,6 +49,8 @@ int SBDJobsDel(NSString *jobId);            // 1=删掉 0=没这个 id
 int SBDJobsSetEnabled(NSString *jobId, int on);  // 1=改到 0=没这个 id
 NSString *SBDJobsRaw(int maxLen);           // jobs.json 原文（界面展示用）
 
-// 系统事件（0.5.0）：SpringBoard 认出解锁 / 连上 Wi-Fi 后调用，
+// 系统事件（0.5.0）：SpringBoard 统一采样后调用，
 // 把 trigger.type=event 且 trigger.name 匹配的任务立即跑一遍。返回触发条数。
+// 1.8.180：带上 app（进入/离开/通知的 bundle）与 pct（电量上报，只为 battery_low 判阈值）。
 int SBDJobsEvent(const char *name);
+int SBDJobsEvent2(const char *name, const char *app, int pct);
