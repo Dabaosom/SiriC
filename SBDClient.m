@@ -615,16 +615,17 @@ static void sbdDumpClassMethods(const char *clsName) {
 }
 
 static int sbdTryHookNotif(void) {
-    // 本机实测（iOS 17.0 / 21A327，dyld 共享缓存 + 运行时）：
-    //   SBNCNotificationDispatcher —— SpringBoard 自己的分发器，类存在
-    //   NCNotificationDispatcher   —— 父类型
-    //   SBNotificationDispatcher   —— 根本不存在，旧代码找的就是它
-    const char *classes[] = { "SBNCNotificationDispatcher", "NCNotificationDispatcher" };
+    // 本机实测（iOS 17.0 / 21A327，真机 dump 出来的）：
+    //   SBNCNotificationDispatcher 父类是 NSObject，只是个协调器（dispatcher / notificationSource
+    //   的持有者），没有投递方法；
+    //   NCNotificationDispatcher 才是真正投递的地方，方法名是 postNotificationWithRequest:
+    //   —— 注意是 With，不是 postNotificationRequest:，之前两次都栽在这个字上。
+    const char *classes[] = { "NCNotificationDispatcher", "SBNCNotificationDispatcher" };
     const char *sels[] = {
-        "postNotificationRequest:", "willPresentNotificationRequest:",
-        "insertNotificationRequest:", "postNotificationRequests:",
-        "didReceiveNotificationRequest:", "receiveNotificationRequest:",
-        "deliverNotificationRequest:", NULL
+        "postNotificationWithRequest:", "_willPostNotificationRequest:",
+        "_didPostNotificationRequest:", "modifyNotificationWithRequest:",
+        "withdrawNotificationWithRequest:", "postNotificationRequest:",
+        "willPresentNotificationRequest:", NULL
     };
     for (int ci = 0; ci < 2 && !g_origNotifRecv; ci++) {
         Class c = objc_getClass(classes[ci]);
@@ -668,10 +669,8 @@ static void sbdInstallNotifHook(void) {
             const char *err = dlerror();
             sbdMark("notif dlopen %d %s %s", h ? 1 : 0, fws[i], h ? "" : (err ? err : "?"));
         }
-        sbdProbeNotifSelectors();
         if (sbdTryHookNotif()) { finished = 1; return; }
-        // 还没成，把真实方法名全打出来 —— 下次直接照日志改，不再试错
-        sbdDumpClassMethods("SBNCNotificationDispatcher");
+        sbdProbeNotifSelectors();
         sbdDumpClassMethods("NCNotificationDispatcher");
     }
 
