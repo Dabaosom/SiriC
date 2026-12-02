@@ -1,9 +1,14 @@
 //
-//  SBTasksListController.m —— 自动化任务列表（纯 UIKit 表格）
+//  SBTasksListController.m —— 自动化任务列表
+//
+//  按视觉稿：运行中 / 已停用 两个分组，每行左侧彩色圆角图标，
+//  右侧状态徽标，副标题写触发方式 + 下次时间。
+//  左滑即删（走 daemon 的 jobdel），详情页里也有删除按钮。
 //
 
 #import "SBTasksListController.h"
 #import "SBPrefStore.h"
+#import "SBPrefStyle.h"
 #import "SBTaskEditorController.h"
 
 static void SBTAlert(NSString *title, NSString *msg, UIViewController *from) {
@@ -70,30 +75,41 @@ static void SBTAlert(NSString *title, NSString *msg, UIViewController *from) {
     return @[];
 }
 
+// 按触发类型给图标配色，跟视觉稿一致：时间=橙、事件=绿、语音/AI=紫
+- (UIImage *)sbIconForJob:(NSDictionary *)job {
+    NSString *type = job[@"trigger"][@"type"];
+    if ([type isEqualToString:@"event"]) return SBTileImage(SBTileGreen, @"wifi");
+    if ([type isEqualToString:@"interval"]) return SBTileImage(SBTileTeal, @"clock.arrow.circlepath");
+    if ([type isEqualToString:@"daily"]) return SBTileImage(SBTileOrange, @"clock");
+    return SBTileImage(SBTilePurple, @"bubble.left");
+}
+
 #pragma mark - 表格
 
 - (NSInteger)numberOfSectionsInTableView:(UITableView *)tv {
-    return self.loaded ? 2 : 1;
+    if (!self.loaded) return 1;
+    if (!self.onJobs.count && !self.offJobs.count) return 1;
+    return 2;
 }
 
 - (NSString *)tableView:(UITableView *)tv titleForHeaderInSection:(NSInteger)section {
     if (!self.loaded) return @"连不上 daemon";
+    if (!self.onJobs.count && !self.offJobs.count) return nil;
     if (section == 0) {
         return self.onJobs.count
-            ? [NSString stringWithFormat:@"运行中（%lu）", (unsigned long)self.onJobs.count] : nil;
+            ? [NSString stringWithFormat:@"运行中 · %lu", (unsigned long)self.onJobs.count] : nil;
     }
     return self.offJobs.count
-        ? [NSString stringWithFormat:@"已停用（%lu）", (unsigned long)self.offJobs.count] : nil;
+        ? [NSString stringWithFormat:@"已停用 · %lu", (unsigned long)self.offJobs.count] : nil;
 }
 
 - (NSString *)tableView:(UITableView *)tv titleForFooterInSection:(NSInteger)section {
     if (!self.loaded) {
-        return [NSString stringWithFormat:@"%@\n任务列表由 sbd 提供。先去主页面确认「守护进程」是运行中；"
-                                          @"sbd 没起时任务不会触发，但已经配好的任务不会丢。",
+        return [NSString stringWithFormat:@"%@\n任务由 sbd 提供。先回主页面确认「守护进程」是运行中。",
                                           self.loadError ?: @"未知错误"];
     }
-    if (section == 1 && !self.onJobs.count && !self.offJobs.count) {
-        return @"还没有任务。点右上角「＋」新建。任务由 sbd 定时触发，不依赖 App 在前台。";
+    if (!self.onJobs.count && !self.offJobs.count) {
+        return @"还没有任务。点右上角「＋」新建；左滑任务可直接删除。";
     }
     return nil;
 }
@@ -104,24 +120,33 @@ static void SBTAlert(NSString *title, NSString *msg, UIViewController *from) {
 }
 
 - (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)ip {
-    static NSString *cid = @"task";
-    UITableViewCell *cell = [tv dequeueReusableCellWithIdentifier:cid];
-    if (!cell) {
-        cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleSubtitle reuseIdentifier:cid];
-    }
+    NSArray *jobs = [self sbSectionJobs:ip.section];
+    if (ip.row >= (NSInteger)jobs.count) return [[UITableViewCell alloc] init];
+    NSDictionary *job = jobs[ip.row];
 
-    NSDictionary *job = [self sbSectionJobs:ip.section][ip.row];
     NSString *name = [job[@"name"] isKindOfClass:[NSString class]] && [job[@"name"] length]
                    ? job[@"name"] : @"（未命名任务）";
-    NSString *status = SBStatusText(job[@"lastStatus"]);
     long long nextAt = [job[@"nextAt"] longLongValue];
-    NSString *next = nextAt > 0 ? [NSString stringWithFormat:@"下次 %@", SBTimeText(nextAt)] : @"未排期";
+    NSString *status = SBStatusText(job[@"lastStatus"]);
 
-    cell.textLabel.text = name;
-    cell.detailTextLabel.text = [NSString stringWithFormat:@"%@  ·  %@  ·  %@",
-                                 SBTriggerSummary(job), next, status ?: @"—"];
-    cell.detailTextLabel.textColor = [UIColor secondaryLabelColor];
-    cell.accessoryType = UITableViewCellAccessoryDisclosureIndicator;
+    NSMutableArray *parts = [NSMutableArray array];
+    [parts addObject:SBTriggerSummary(job)];
+    if (nextAt > 0) [parts addObject:[NSString stringWithFormat:@"下次 %@", SBTimeText(nextAt)]];
+    if (status.length) [parts addObject:status];
+    NSString *sub = [parts componentsJoinedByString:@" · "];
+
+    UITableViewCell *cell = SBCardCell(name, sub, nil, [self sbIconForJob:job], YES);
+
+    BOOL enabled = [job[@"enabled"] boolValue];
+    if (enabled) {
+        cell.accessoryView = SBBadgeLabel(@"运行中",
+                                          [UIColor colorWithRed:0.188 green:0.816 blue:0.345 alpha:0.16],
+                                          [UIColor colorWithRed:0.298 green:0.878 blue:0.478 alpha:1]);
+    } else {
+        cell.accessoryView = SBBadgeLabel(@"已停用",
+                                          [UIColor colorWithWhite:0.92 alpha:0.12],
+                                          [UIColor secondaryLabelColor]);
+    }
     return cell;
 }
 
@@ -131,6 +156,35 @@ static void SBTAlert(NSString *title, NSString *msg, UIViewController *from) {
     if (ip.row >= (NSInteger)jobs.count) return;
     SBTaskEditorController *vc = [[SBTaskEditorController alloc] initWithJob:jobs[ip.row]];
     [self.navigationController pushViewController:vc animated:YES];
+}
+
+// 左滑删除
+- (UISwipeActionsConfiguration *)tableView:(UITableView *)tv
+    trailingSwipeActionsConfigurationForRowAtIndexPath:(NSIndexPath *)ip {
+    NSArray *jobs = [self sbSectionJobs:ip.section];
+    if (ip.row >= (NSInteger)jobs.count) return nil;
+    NSDictionary *job = jobs[ip.row];
+    NSString *jid = job[@"id"];
+    NSString *name = job[@"name"] ?: @"这个任务";
+
+    UIContextualAction *del =
+        [UIContextualAction contextualActionWithStyle:UIContextualActionStyleDestructive
+                                                title:@"删除"
+                                              handler:^(UIContextualAction *a, UIView *v, void (^done)(BOOL)) {
+        NSError *err = nil;
+        BOOL ok = SBJobDel(jid, &err);
+        done(ok);
+        if (ok) {
+            [self sbReload];
+        } else {
+            SBTAlert(@"删除失败", err.localizedDescription ?: @"daemon 没回应", self);
+        }
+    }];
+    del.backgroundColor = [UIColor systemRedColor];
+
+    UISwipeActionsConfiguration *cfg = [UISwipeActionsConfiguration configurationWithActions:@[del]];
+    cfg.performsFirstActionWithFullSwipe = NO;   // 避免误删
+    return cfg;
 }
 
 #pragma mark - 新建
