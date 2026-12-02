@@ -22,6 +22,7 @@
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdlib.h>
+#include <dlfcn.h>
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netinet/in.h>
@@ -531,13 +532,34 @@ static NSString *sbdBundleFromNotifReq(id req) {
 }
 
 static void sbdNotifRecv(id self, SEL _cmd, id req) {
-    if (g_origNotifRecv) ((void (*)(id, SEL, id))g_origNotifRecv)(self, _cmd, req);
+    // 先读 bundle id 再交给原实现：原实现内部可能释放或改写这个请求对象
     @autoreleasepool {
         id bid = sbdBundleFromNotifReq(req);
-        if (!bid) return;
-        const char *cs = ((const char *(*)(id, SEL))objc_msgSend)(bid, sel_registerName("UTF8String"));
-        if (cs && *cs) sbdEnqueue("notif", cs, -1);
+        if (bid) {
+            const char *cs = ((const char *(*)(id, SEL))objc_msgSend)(bid, sel_registerName("UTF8String"));
+            if (cs && *cs) sbdEnqueue("notif", cs, -1);
+        }
     }
+    if (g_origNotifRecv) ((void (*)(id, SEL, id))g_origNotifRecv)(self, _cmd, req);
+}
+
+// 找不到类时把运行时里真实存在的名字打出来，下次就不用再猜
+static void sbdDumpNotifClasses(void) {
+    int n = objc_getClassList(NULL, 0);
+    if (n <= 0) return;
+    Class *list = (Class *)malloc(sizeof(Class) * n);
+    if (!list) return;
+    n = objc_getClassList(list, n);
+    int hit = 0;
+    for (int i = 0; i < n && hit < 8; i++) {
+        const char *nm = class_getName(list[i]);
+        if (nm && strstr(nm, "NotificationDispatcher")) {
+            sbdMark("notif seen %s", nm);
+            hit++;
+        }
+    }
+    if (!hit) sbdMark("notif seen none");
+    free(list);
 }
 
 static int sbdCountChar(const char *s, char c) {
@@ -546,13 +568,13 @@ static int sbdCountChar(const char *s, char c) {
     return n;
 }
 
-static void sbdInstallNotifHook(void) {
-    static int attempts = 0, finished = 0;
-    if (finished || attempts >= 20) return;
-    attempts++;
-
-    const char *classes[] = { "NCNotificationDispatcher", "SBNotificationDispatcher" };
-    const char *sels[] = { "didReceiveNotificationRequest:", "_didReceiveNotificationRequest:" };
+static int sbdTryHookNotif(void) {
+    // 本机实测（iOS 17.0 / 21A327，从 dyld 共享缓存里查出来的）：
+    //   SBNCNotificationDispatcher —— SpringBoard 自己的分发器，通知横幅实际走它
+    //   NCNotificationDispatcher   —— 上面那个的父类
+    //   SBNotificationDispatcher   —— 这个名字根本不存在，旧代码写的就是它
+    const char *classes[] = { "SBNCNotificationDispatcher", "NCNotificationDispatcher" };
+    const char *sels[] = { "postNotificationRequest:", "willPresentNotificationRequest:" };
     for (int ci = 0; ci < 2 && !g_origNotifRecv; ci++) {
         Class c = objc_getClass(classes[ci]);
         if (!c) continue;
@@ -568,12 +590,40 @@ static void sbdInstallNotifHook(void) {
             }
             g_origNotifRecv = method_setImplementation(m, (IMP)sbdNotifRecv);
             sbdMark("notif hook ok %s %s", classes[ci], sels[si]);
-            break;
+            return 1;
         }
     }
-    if (g_origNotifRecv) { finished = 1; return; }
+    return 0;
+}
+
+static void sbdInstallNotifHook(void) {
+    static int attempts = 0, finished = 0, opened = 0;
+    if (finished || attempts >= 20) return;
+    attempts++;
+
+    if (sbdTryHookNotif()) { finished = 1; return; }
+
+    // 正常情况 SpringBoard 自己会加载 UserNotificationsUIKit（它要画横幅）。
+    // 类还没注册时先等着，第 6 轮（约 6 秒）还没等到才自己去 dlopen，
+    // 且只开一次 —— 少一次主动动 UI 框架的机会。
+    if (!opened && attempts >= 6) {
+        opened = 1;
+        const char *fws[] = {
+            "/System/Library/PrivateFrameworks/UserNotificationsUIKit.framework/UserNotificationsUIKit",
+            "/System/Library/PrivateFrameworks/UserNotificationsKit.framework/UserNotificationsKit",
+            NULL
+        };
+        for (int i = 0; fws[i]; i++) {
+            void *h = dlopen(fws[i], RTLD_LAZY);
+            const char *err = dlerror();
+            sbdMark("notif dlopen %d %s %s", h ? 1 : 0, fws[i], h ? "" : (err ? err : "?"));
+        }
+        if (sbdTryHookNotif()) { finished = 1; return; }
+    }
+
     if (attempts >= 20) {
         finished = 1;
+        sbdDumpNotifClasses();
         sbdMark("notif hook: class/method not found (gave up)");
     }
 }
