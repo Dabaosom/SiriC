@@ -2531,6 +2531,9 @@ static void SBBoot(void) {
         // 1.8.166：Phase C —— 只握手不够了，改成常驻 executor：连上 sbd 注册 hello，
         // 之后 daemon 触发任务时反向下发 exec，由 SBUiExec 执行并回传结果。断线自愈。
         SBDServeStart();
+        // 0.5.0：解锁 / 连 Wi-Fi 这类系统事件在 SpringBoard 里才看得见，
+        // daemon 是独立进程，拿不到 Darwin 通知，所以由这边监听后转发。
+        SBDEventsStart();
         if (SBDPing(rb, (int)sizeof rb)) SBLogSync("SBD ping ok %s", rb);
         else SBLogSync("SBD ping fail");
     });
