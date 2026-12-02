@@ -269,9 +269,41 @@ BOOL SBConfSave(NSDictionary *kv, NSError **err) {
 
 // ============ 展示 ============
 
+static NSString *SBEventSummaryText(NSDictionary *trig) {
+    NSString *n = [trig[@"name"] isKindOfClass:[NSString class]] ? trig[@"name"] : @"";
+    NSString *app = [trig[@"app"] isKindOfClass:[NSString class]] ? trig[@"app"] : @"";
+    int level = [trig[@"level"] intValue];
+    if (level <= 0) level = 20;
+
+    static NSDictionary *map = nil;
+    if (!map) map = @{
+        @"unlock": @"解锁", @"lock": @"锁屏",
+        @"screen_on": @"屏幕点亮", @"screen_off": @"屏幕熄灭",
+        @"wifi_on": @"Wi-Fi 打开", @"wifi": @"Wi-Fi 打开", @"wifi_off": @"Wi-Fi 关闭",
+        @"bt_on": @"蓝牙打开", @"bt_off": @"蓝牙关闭",
+        @"charging": @"开始充电", @"unplug": @"断开充电",
+        @"lowpower_on": @"低电量模式开启", @"lowpower_off": @"低电量模式关闭",
+        @"headphone_in": @"耳机插入", @"headphone_out": @"耳机拔出",
+        @"silent_on": @"静音开关打开", @"silent_off": @"静音开关关闭",
+        @"app_enter": @"进入前台", @"app_leave": @"离开前台",
+        @"notif": @"收到通知",
+    };
+    NSString *base = map[n] ?: (n.length ? n : @"事件");
+
+    if ([n isEqualToString:@"battery_low"])
+        return [NSString stringWithFormat:@"电量低于 %d%%", level];
+    if ([n isEqualToString:@"notif"])
+        return app.length ? [NSString stringWithFormat:@"收到 %@ 的通知", app] : @"收到任意通知";
+    if ([n isEqualToString:@"app_enter"] || [n isEqualToString:@"app_leave"])
+        return app.length ? [NSString stringWithFormat:@"%@ %@", app, base] : base;
+    return base;
+}
+
 NSString *SBTriggerSummary(NSDictionary *job) {
     NSDictionary *trig = [job[@"trigger"] isKindOfClass:[NSDictionary class]] ? job[@"trigger"] : @{};
     NSString *type = [trig[@"type"] isKindOfClass:[NSString class]] ? trig[@"type"] : @"daily";
+
+    if ([type isEqualToString:@"event"]) return SBEventSummaryText(trig);
 
     if ([type isEqualToString:@"interval"]) {
         int every = [trig[@"every"] intValue];
