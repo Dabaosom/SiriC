@@ -1,0 +1,19 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>title</key>
+	<string>SiriBridge</string>
+	<key>items</key>
+	<array>
+		<dict>
+			<key>cell</key>
+			<string>PSGroupSpecifier</string>
+			<key>label</key>
+			<string>正在加载任务中心…</string>
+			<key>footerText</key>
+			<string>如果一直停在这一页，说明 bundle 里的控制器没有加载起来。</string>
+		</dict>
+	</array>
+</dict>
+</plist>
