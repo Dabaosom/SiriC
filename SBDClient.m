@@ -12,7 +12,6 @@
 //
 
 #import "SiriBridge.h"
-#import <UIKit/UIKit.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/time.h>
@@ -223,7 +222,7 @@ static void sbdServeLoop(void) {
     static char line[16384];
     static char buf[4096];
 
-    const char *hello = "{\"op\":\"hello\",\"role\":\"sb\",\"ver\":\"1.8.170\"}\n";
+    const char *hello = "{\"op\":\"hello\",\"role\":\"sb\",\"ver\":\"1.8.181\"}\n";
 
     while (g_serveRun) {
         int fd = sbdConnect(2000);
@@ -379,96 +378,46 @@ static int sbdScreenBlank(void) {
     return -1;
 }
 
-// 电池：UIDevice 只能在主线程碰，这里主线程读、缓存给采样线程看
-static volatile int g_batPct = -1;
-static volatile int g_batChg = -1;
+// 前台 App：不再在采样线程里问 SBApplicationController（那是 SpringBoard 的对象，
+// 跨线程访问会挂），改成监听系统广播，回调本来就在主线程，只读 bundleIdentifier。
+static char g_frontBundle[128] = {0};
+static pthread_mutex_t g_frontLock = PTHREAD_MUTEX_INITIALIZER;
 
-static void sbdReadBatteryMain(void) {
-    UIDevice *d = [UIDevice currentDevice];
-    if (!d.batteryMonitoringEnabled) d.batteryMonitoringEnabled = YES;
-    float lv = d.batteryLevel;
-    g_batPct = (lv < 0.0f) ? -1 : (int)(lv * 100.0f + 0.5f);
-    UIDeviceBatteryState s = d.batteryState;
-    g_batChg = (s == UIDeviceBatteryStateCharging || s == UIDeviceBatteryStateFull) ? 1
-             : (s == UIDeviceBatteryStateUnplugged ? 0 : -1);
-}
+static void sbdOnAppActive(NSNotification *n) {
+    @autoreleasepool {
+        id app = n.object;
+        NSString *bid = nil;
+        @try {
+            SEL bs = sel_registerName("bundleIdentifier");
+            if (app && [app respondsToSelector:bs])
+                bid = ((id (*)(id, SEL))objc_msgSend)(app, bs);
+        } @catch (NSException *e) {}
+        if (![bid isKindOfClass:[NSString class]] || !bid.length) return;
 
-// 蓝牙总开关：SpringBoard 里本来就有 BluetoothManager 单例
-static int sbdBtOn(void) {
-    static id mgr = nil;
-    static int tried = 0;
-    if (!tried) {
-        tried = 1;
-        Class c = objc_getClass("BluetoothManager");
-        if (c && [c respondsToSelector:sel_registerName("sharedInstance")])
-            mgr = ((id (*)(id, SEL))objc_msgSend)((id)c, sel_registerName("sharedInstance"));
-    }
-    if (!mgr) return -1;
-    SEL s = sel_registerName("enabled");
-    if (![mgr respondsToSelector:s]) {
-        s = sel_registerName("isEnabled");
-        if (![mgr respondsToSelector:s]) return -1;
-    }
-    @try {
-        return ((BOOL (*)(id, SEL))objc_msgSend)(mgr, s) ? 1 : 0;
-    } @catch (NSException *e) {
-        return -1;
+        char old[128] = {0};
+        char cur[128] = {0};
+        snprintf(cur, sizeof cur, "%s", bid.UTF8String);
+        pthread_mutex_lock(&g_frontLock);
+        snprintf(old, sizeof old, "%s", g_frontBundle);
+        snprintf(g_frontBundle, sizeof g_frontBundle, "%s", cur);
+        pthread_mutex_unlock(&g_frontLock);
+
+        if (old[0] && strcmp(old, cur)) sbdEmit2("app_leave", old, -1);
+        sbdEmit2("app_enter", cur, -1);
     }
 }
 
-// 音频系统控制器：静音拨片与音频路由都从它读，读不到就返回 -1（当作「未知」，不触发）
-static id sbdAVSysCtl(void) {
-    static id inst = nil;
-    static int tried = 0;
-    if (!tried) {
-        tried = 1;
-        Class c = objc_getClass("AVSystemController");
-        if (c && [c respondsToSelector:sel_registerName("sharedAVSystemController")])
-            inst = ((id (*)(id, SEL))objc_msgSend)((id)c, sel_registerName("sharedAVSystemController"));
-    }
-    return inst;
-}
-
-static int sbdSilentOn(void) {
-    id ctl = sbdAVSysCtl();
-    if (!ctl) return -1;
-    @try {
-        id v = [ctl valueForKey:@"silentMode"];
-        if ([v isKindOfClass:[NSNumber class]]) return [v boolValue] ? 1 : 0;
-    } @catch (NSException *e) {}
-    return -1;
-}
-
-static int sbdHeadphoneOn(void) {
-    id ctl = sbdAVSysCtl();
-    if (!ctl) return -1;
-    @try {
-        id v = [ctl valueForKey:@"audioRoute"];
-        if ([v isKindOfClass:[NSString class]])
-            return (([v rangeOfString:@"Headphone"].location != NSNotFound) ||
-                    ([v rangeOfString:@"Headset"].location != NSNotFound)) ? 1 : 0;
-    } @catch (NSException *e) {}
-    return -1;
-}
-
-// 当前前台 App 的 bundle id，取不到就留空
-static void sbdFrontBundle(char *out, size_t sz) {
-    if (sz) out[0] = 0;
-    static Class ctl = NULL;
-    static int looked = 0;
-    if (!looked) { looked = 1; ctl = objc_getClass("SBApplicationController"); }
-    if (!ctl) return;
-    id inst = ((id (*)(id, SEL))objc_msgSend)((id)ctl, sel_registerName("sharedInstance"));
-    if (!inst) return;
-    SEL fm = sel_registerName("frontmostApplication");
-    if (![inst respondsToSelector:fm]) return;
-    id app = ((id (*)(id, SEL))objc_msgSend)(inst, fm);
-    if (!app) return;
-    SEL bs = sel_registerName("bundleIdentifier");
-    if (![app respondsToSelector:bs]) return;
-    id bid = ((id (*)(id, SEL))objc_msgSend)(app, bs);
-    if ([bid isKindOfClass:[NSString class]] && [bid length])
-        snprintf(out, sz, "%s", [bid UTF8String]);
+static void sbdInstallAppObserver(void) {
+    static int done = 0;
+    if (done) return;
+    done = 1;
+    [[NSNotificationCenter defaultCenter] addObserverForName:@"SBApplicationDidBecomeActiveNotification"
+                                                      object:nil
+                                                       queue:[NSOperationQueue mainQueue]
+                                                  usingBlock:^(NSNotification *note) {
+        sbdOnAppActive(note);
+    }];
+    sbdMark("evt: app observer installed");
 }
 
 
@@ -543,11 +492,12 @@ static void sbdInstallNotifHook(void) {
 
 static void *sbdEvtThread(void *p) {
     (void)p;
-    int lockBad = 0, tick = 0;
+    int lockBad = 0;
     int lastLock = -1, lastWifi = -1, lastBlank = -1;
-    int lastChg = -1, lastLpm = -1, lastBt = -1, lastSil = -1, lastHp = -1, lastPct = -1;
-    char lastApp[128] = {0};
-    sbdMark("evt: thread enter (unified sample 500ms / slow 5s)");
+    // 这里只保留 SpringBoard 独有的四项：锁屏、屏幕亮灭、Wi-Fi、前台 App。
+    // 电量 / 充电 / 低电量模式 / 蓝牙 / 静音 / 耳机已经搬到 sbd 的 SBDEnv.m：
+    // 那几项在这里读会碰 battery、AVSystemController 这类单例，实测把主线程卡死（整机黑屏）。
+    sbdMark("evt: thread enter (sb-only: lock/screen/wifi/app)");
 
     while (g_evtRun) {
         sbdInstallNotifHook();   // 通知分发类可能晚于 SpringBoard 加载，前 20 轮反复试
@@ -589,68 +539,7 @@ static void *sbdEvtThread(void *p) {
             }
         }
 
-        // 前台 App 进 / 出
-        char cur[128] = {0};
-        sbdFrontBundle(cur, sizeof cur);
-        if (cur[0]) {
-            if (!lastApp[0]) {
-                snprintf(lastApp, sizeof lastApp, "%s", cur);
-            } else if (strcmp(cur, lastApp)) {
-                char old[128];
-                snprintf(old, sizeof old, "%s", lastApp);
-                snprintf(lastApp, sizeof lastApp, "%s", cur);
-                sbdEmit2("app_leave", old, -1);
-                sbdEmit2("app_enter", cur, -1);
-            }
-        }
-
-        // 变化慢的一组，5 秒一次
-        if ((tick % 10) == 0) {
-            dispatch_async(dispatch_get_main_queue(), ^{ sbdReadBatteryMain(); });
-
-            int chg = g_batChg;
-            if (chg >= 0) {
-                if (lastChg < 0) lastChg = chg;
-                else if (chg != lastChg) {
-                    lastChg = chg;
-                    sbdEmit(chg ? "charging" : "unplug");
-                }
-            }
-
-            int pct = g_batPct;
-            if (pct >= 0 && pct != lastPct) {
-                lastPct = pct;
-                sbdEmit2("battery", NULL, pct);   // 电量只上报，阈值判断在 sbd 那边
-            }
-
-            int lpm = [[NSProcessInfo processInfo] isLowPowerModeEnabled] ? 1 : 0;
-            if (lastLpm < 0) lastLpm = lpm;
-            else if (lpm != lastLpm) {
-                lastLpm = lpm;
-                sbdEmit(lpm ? "lowpower_on" : "lowpower_off");
-            }
-
-            int bt = sbdBtOn();
-            if (bt >= 0) {
-                if (lastBt < 0) lastBt = bt;
-                else if (bt != lastBt) { lastBt = bt; sbdEmit(bt ? "bt_on" : "bt_off"); }
-            }
-
-            int sil = sbdSilentOn();
-            if (sil >= 0) {
-                if (lastSil < 0) lastSil = sil;
-                else if (sil != lastSil) { lastSil = sil; sbdEmit(sil ? "silent_on" : "silent_off"); }
-            }
-
-            int hp = sbdHeadphoneOn();
-            if (hp >= 0) {
-                if (lastHp < 0) lastHp = hp;
-                else if (hp != lastHp) { lastHp = hp; sbdEmit(hp ? "headphone_in" : "headphone_out"); }
-            }
-
-            tick = 0;
-        }
-        tick++;
+        // 前台 App 交给系统广播，采样线程不碰 SpringBoard 对象
         usleep(500000);
     }
     sbdMark("evt: thread exit");
@@ -671,7 +560,9 @@ void SBDEventsStart(void) {
         g_evtRun = 0;
         SBLogSync("SBD events thread fail rc=%d", rc);
     } else {
-        SBLogSync("SBD events up (poll unlock/wifi)");
+        // 前台 App 的监听必须在主线程装，通知也在主线程回调
+        dispatch_async(dispatch_get_main_queue(), ^{ sbdInstallAppObserver(); });
+        SBLogSync("SBD events up (lock/screen/wifi/app)");
     }
 }
 
