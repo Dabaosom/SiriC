@@ -80,7 +80,7 @@ static void SBAlert(NSString *title, NSString *msg) {
     return s;
 }
 
-- (NSArray *)sbBuildSpecifiers {
+- (NSMutableArray *)sbBuildSpecifiers {
     NSMutableArray *out = [NSMutableArray array];
     NSDictionary *conf = SBConfLoad();
 
@@ -264,7 +264,8 @@ static void SBAlert(NSString *title, NSString *msg) {
     [s appendFormat:@"home %@\n", SBPHome()];
     [s appendFormat:@"model %@\n", conf[@"model"] ?: @"-"];
     [s appendFormat:@"url %@\n", conf[@"url"] ?: @"-"];
-    [s appendFormat:@"key %@\n", (conf[@"key"].length ? @"已设置" : @"未设置")];
+    NSString *diagKey = conf[@"key"];
+    [s appendFormat:@"key %@\n", (diagKey.length ? @"已设置" : @"未设置")];
 
     [UIPasteboard generalPasteboard].string = s;
     SBAlert(@"已复制", @"诊断摘要已放进剪贴板，直接粘给我就行。");
