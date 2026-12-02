@@ -1305,6 +1305,23 @@ static void axNoteClear(const char *why) {
     SBLogSync("AXN3 %s -> cleared", why);
 }
 
+static void axObsActive(id self, SEL _cmd, id note) {
+    (void)self; (void)_cmd;
+    axNoteBundle(note, "active");
+}
+static void axObsResign(id self, SEL _cmd, id note) {
+    (void)self; (void)_cmd; (void)note;
+    axNoteClear("resign");
+}
+static void axObsBg(id self, SEL _cmd, id note) {
+    (void)self; (void)_cmd; (void)note;
+    axNoteClear("background");
+}
+
+// 1.8.184：这里原来用三块 ObjC block 交给 addObserverForName:usingBlock:，
+// RootHide + arm64e 下 block 常量的 isa 没有修复，第一跳就是 SIGSEGV
+// （日志：AX boot enter 之后 1 秒 pc=far=x16，AXN3 一行都没打）。
+// 改成运行时建类 + target-action，一个 block 都不出现。
 static void axSetupFrontNotifications(void) {
     static int done = 0;
     if (done) return;
@@ -1315,22 +1332,30 @@ static void axSetupFrontNotifications(void) {
     id center = ((id (*)(id, SEL))objc_msgSend)((id)ncc, sel_registerName("defaultCenter"));
     if (!center) { SBLogSync("AXN3 defaultCenter nil"); return; }
 
-    void (^onActive)(id) = ^(id note) { axNoteBundle(note, "active"); };
-    void (^onResign)(id) = ^(id note) { (void)note; axNoteClear("resign"); };
-    void (^onBg)(id)     = ^(id note) { (void)note; axNoteClear("background"); };
+    Class base = objc_getClass("NSObject");
+    if (!base) { SBLogSync("AXN3 no NSObject"); return; }
+    Class cls = objc_allocateClassPair(base, "SBAXFrontObserver", 0);
+    if (!cls) { SBLogSync("AXN3 alloc fail"); return; }
+    class_addMethod(cls, sel_registerName("sbActive:"), (IMP)axObsActive, "v@:@");
+    class_addMethod(cls, sel_registerName("sbResign:"), (IMP)axObsResign, "v@:@");
+    class_addMethod(cls, sel_registerName("sbBg:"),     (IMP)axObsBg,     "v@:@");
+    objc_registerClassPair(cls);
 
-    struct { const char *name; void (^blk)(id); } regs[3] = {
-        { "SBApplicationDidBecomeActiveNotification", onActive },
-        { "SBApplicationWillResignActiveNotification", onResign },
-        { "SBApplicationDidEnterBackgroundNotification", onBg },
+    id inst = ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("new"));
+    if (!inst) { SBLogSync("AXN3 no instance"); return; }
+
+    struct { const char *name; const char *sel; } regs[3] = {
+        { "SBApplicationDidBecomeActiveNotification",   "sbActive:" },
+        { "SBApplicationWillResignActiveNotification",  "sbResign:" },
+        { "SBApplicationDidEnterBackgroundNotification","sbBg:" },
     };
     for (int i = 0; i < 3; i++) {
         id nm = SBStr(regs[i].name);
         if (!nm) continue;
-        id tok = ((id (*)(id, SEL, id, id, id, id))objc_msgSend)(
-            center, sel_registerName("addObserverForName:object:queue:usingBlock:"),
-            nm, nil, nil, (__bridge id)regs[i].blk);
-        SBLogSync("AXN3 observer %s -> %s", regs[i].name, tok ? "ok" : "nil");
+        ((void (*)(id, SEL, id, SEL, id, id))objc_msgSend)(center,
+            sel_registerName("addObserver:selector:name:object:"),
+            inst, sel_registerName(regs[i].sel), nm, nil);
+        SBLogSync("AXN3 observer %s -> ok", regs[i].name);
     }
 }
 
