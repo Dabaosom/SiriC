@@ -222,7 +222,7 @@ static void sbdServeLoop(void) {
     static char line[16384];
     static char buf[4096];
 
-    const char *hello = "{\"op\":\"hello\",\"role\":\"sb\",\"ver\":\"1.8.183\"}\n";
+    const char *hello = "{\"op\":\"hello\",\"role\":\"sb\",\"ver\":\"1.8.184\"}\n";
 
     while (g_serveRun) {
         int fd = sbdConnect(2000);
@@ -417,7 +417,7 @@ static int sbdDequeue(char *name, size_t nsz, char *app, size_t asz, int *pct) {
 // 前台 App：不再在采样线程里问 SBApplicationController（那是 SpringBoard 的对象，
 // 跨线程访问会挂），改成监听系统广播，回调本来就在主线程，只读 bundleIdentifier。
 //
-// 1.8.183 修正：这里原来用 @"SBApplicationDidBecomeActiveNotification" + block 注册，
+// 1.8.184 修正：这里原来用 @"SBApplicationDidBecomeActiveNotification" + block 注册，
 // RootHide 注入下常量字符串的 isa 没被修复，addObserver 第一跳就 SIGBUS；崩在主线程，
 // 信号处理器返回后又重跑同一条指令，一直循环到 watchdog 杀进程（整机卡死）。
 // 现在全部运行时构造：类用 objc_allocateClassPair 现场建，通知名用 stringWithUTF8String，
