@@ -19,5 +19,8 @@ include $(THEOS_MAKE_PATH)/bundle.mk
 # 1.0.0/1.0.1 就是漏了这个链接，设置里一直空白。
 before-package::
 	@B="$(THEOS_STAGING_DIR)/Library/PreferenceBundles/$(BUNDLE_NAME).bundle"; \
-	if [ -d "$$B" ]; then ln -sfn / "$$B/.jbroot"; echo "roothide: .jbroot -> $$B"; \
+	if [ -d "$$B" ]; then \
+	  ln -sfn / "$$B/.jbroot"; \
+	  ln -sfn /usr/lib/DynamicPatches/AutoPatches.dylib "$$B/$(BUNDLE_NAME).roothidepatch"; \
+	  echo "roothide: links ok in $$B"; \
 	else echo "roothide: WARN bundle dir missing $$B"; fi
