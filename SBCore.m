@@ -14,6 +14,7 @@
 #include <time.h>
 #include <unistd.h>
 #include <fcntl.h>
+#include <dirent.h>
 
 // ============ 日志（纯 C） ============
 // 通道：32 槽 notify，com.doubao.nd2test 还原后写 /var/mobile/Documents/aiassist/text.log
@@ -2457,21 +2458,32 @@ static void SBBoot(void) {
             // dlopen + NSBundle load，把原始错误写进 sb.log，然后照旧立刻返回 ——
             // 不跑任何 hook、不起 serve/events，避免两个进程抢同一个 socket 与 agent.cmd。
             if (pn && !strcmp(pn, "Preferences")) {
-                // 1.8.177：只读探测，不加载我们自己的 bundle（1.8.174/175 的 dlopen 会把设置带崩）。
-                // 延迟 6 秒等设置窗口起来，只列目录 + 试着加载 Crane 的 prefs 做对照。
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(6 * NSEC_PER_SEC)),
-                               dispatch_get_main_queue(), ^{
-                    NSFileManager *fm = [NSFileManager defaultManager];
-                    NSArray *b1 = [fm contentsOfDirectoryAtPath:@"/Library/PreferenceBundles" error:NULL];
-                    NSArray *b2 = [fm contentsOfDirectoryAtPath:@"/Library/PreferenceLoader/Preferences" error:NULL];
-                    SBLogSync("PREFVIEW2 bundles=<%s>",
-                              b1 ? [[b1 componentsJoinedByString:@","] UTF8String] : "nil");
-                    SBLogSync("PREFVIEW2 loader=<%s>",
-                              b2 ? [[b2 componentsJoinedByString:@","] UTF8String] : "nil");
-                    void *hc = dlopen("/Library/PreferenceBundles/CranePrefs.bundle", RTLD_LAZY);
-                    const char *ec = hc ? NULL : dlerror();
-                    SBLogSync("PREFVIEW2 crane_dlopen=%d err=%s", hc ? 1 : 0, ec ? ec : "-");
-                });
+                // 1.8.178：纯 C 同步探测。1.8.174 的延迟块能跑、1.8.177 的跑不到，
+                // 说明这里的 dispatch 行为不可依赖；而 constructor 里同步写文件是稳的
+                // （AD_INJECTED 每次都落盘）。所以这里只用 opendir/access，不碰 ObjC、不 dlopen。
+                {
+                    DIR *d = opendir("/Library/PreferenceBundles");
+                    char lb[520];
+                    int n = 0;
+                    lb[0] = 0;
+                    if (d) {
+                        struct dirent *e = NULL;
+                        while ((e = readdir(d)) != NULL) {
+                            if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+                            n += snprintf(lb + n, sizeof lb - (size_t)n, "%s,", e->d_name);
+                            if (n > 430) break;
+                        }
+                        closedir(d);
+                    } else {
+                        snprintf(lb, sizeof lb, "OPENDIR_FAIL");
+                    }
+                    SBLogSync("PREFVIEW3 dir=<%s>", lb);
+                    SBLogSync("PREFVIEW3 exe=%d plist=%d jb=%d loader=%d",
+                              access("/Library/PreferenceBundles/SiriBridgePrefs.bundle/SiriBridgePrefs", R_OK),
+                              access("/Library/PreferenceLoader/Preferences/SiriBridge.plist", R_OK),
+                              access("/Library/PreferenceBundles/SiriBridgePrefs.bundle/.jbroot", F_OK),
+                              access("/Library/PreferenceLoader/Preferences/CranePrefs.plist", R_OK));
+                }
             }
             char b[192];
             struct timeval tv;
