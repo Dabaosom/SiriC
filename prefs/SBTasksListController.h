@@ -2,7 +2,7 @@
 //  SBTasksListController.h
 //
 
-#import "SBPrefKit.h"
+#import <UIKit/UIKit.h>
 
-@interface SBTasksListController : PSListController
+@interface SBTasksListController : UITableViewController
 @end
