@@ -1,6 +1,6 @@
 Package: com.doubao.siribridge.prefs
 Name: SiriBridge Prefs
-Version: 1.0.1
+Version: 1.0.2
 Architecture: iphoneos-arm64e
 Description: SiriBridge settings and automation task center UI
 Maintainer: doubao
