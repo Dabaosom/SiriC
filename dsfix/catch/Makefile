@@ -1,0 +1,11 @@
+TARGET := iphone:clang:latest:14.0
+ARCHS = arm64e
+
+include $(THEOS)/makefiles/common.mk
+
+TWEAK_NAME = DSCatch
+DSCatch_FILES = DSCatch.m
+DSCatch_FRAMEWORKS = Foundation
+DSCatch_CFLAGS = -fobjc-arc
+
+include $(THEOS)/makefiles/tweak.mk

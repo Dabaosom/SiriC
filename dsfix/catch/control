@@ -1,0 +1,9 @@
+Package: com.doubao.dscatch
+Name: DSCatch
+Version: 1.0.0
+Architecture: iphoneos-arm64e
+Description: In-process crash catcher for Dynamic Stage on iOS 17 (diagnostic only)
+Maintainer: doubao
+Author: doubao
+Section: Tweaks
+Depends: mobilesubstrate
