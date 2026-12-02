@@ -83,24 +83,6 @@ static int rtJsonInt(const char *json, const char *key, int defv) {
     return atoi(p);
 }
 
-// 拼 JSON 时的字符串转义（中文按 UTF-8 原样保留）
-static void rtEsc(const char *in, char *out, int sz) {
-    if (!out || sz <= 0) return;
-    out[0] = 0;
-    if (!in) return;
-    int n = 0;
-    for (const char *p = in; *p && n < sz - 8; p++) {
-        unsigned char c = (unsigned char)*p;
-        if (c == '"' || c == '\\') { out[n++] = '\\'; out[n++] = (char)c; }
-        else if (c == '\n') { out[n++] = '\\'; out[n++] = 'n'; }
-        else if (c == '\r') { out[n++] = '\\'; out[n++] = 'r'; }
-        else if (c == '\t') { out[n++] = '\\'; out[n++] = 't'; }
-        else if (c < 0x20) { out[n++] = ' '; }
-        else out[n++] = (char)c;
-    }
-    out[n] = 0;
-}
-
 // FNV-1a 32：任务名 -> 稳定 id，同名任务总是覆盖同一条
 static unsigned rtHash(const char *s) {
     unsigned h = 2166136261u;
