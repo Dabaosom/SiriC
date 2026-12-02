@@ -100,6 +100,8 @@ static time_t nextDaily(NSDictionary *trig, time_t from) {
 static time_t computeNext(NSDictionary *job, time_t from, time_t prev) {
     NSDictionary *trig = [job[@"trigger"] isKindOfClass:[NSDictionary class]] ? job[@"trigger"] : nil;
     NSString *type = trig[@"type"];
+    // 0.5.0：事件型任务没有「下一次」，0 表示不参与定时
+    if ([type isEqualToString:@"event"]) return 0;
     if ([type isEqualToString:@"interval"]) {
         int every = [trig[@"every"] intValue];
         if (every < 30) every = 30;
@@ -116,6 +118,12 @@ static time_t computeNext(NSDictionary *job, time_t from, time_t prev) {
 }
 
 // ---------- 状态 ----------
+
+// 0.5.0：事件型任务的判定，tick 与 fire 都要用
+static int isEventJob(NSDictionary *job) {
+    NSDictionary *trig = [job[@"trigger"] isKindOfClass:[NSDictionary class]] ? job[@"trigger"] : nil;
+    return [trig[@"type"] isEqualToString:@"event"];
+}
 
 static NSMutableDictionary *stateFor(NSString *jid) {
     NSMutableDictionary *st = gState[jid];
@@ -260,7 +268,8 @@ static void fireJob(NSMutableDictionary *job, NSString *why) {
 
     // 有 action 就直接做；没配 action 的留给 Phase C 的 Agent 执行 prompt
     int act = runAction(job);
-    if (act == 2 && [st[@"retry"] intValue] < 6) {
+    // 0.5.0：事件型任务不走 tick，置 nextAt=now+15 只会永远等不到，直接如实记 no-executor
+    if (act == 2 && !isEventJob(job) && [st[@"retry"] intValue] < 6) {
         // executor 还没连上：本次不算真跑，15 秒后再来，最多 6 次（约 90 秒）
         int rt = [st[@"retry"] intValue] + 1;
         st[@"retry"] = @(rt);
@@ -298,6 +307,7 @@ static void tick(time_t now) {
 
     for (NSMutableDictionary *job in gDefs) {
         if (![job[@"enabled"] boolValue]) continue;
+        if (isEventJob(job)) continue;      // 0.5.0：事件型任务只由 SBDJobsEvent 触发
         NSString *jid = job[@"id"];
         if (![jid isKindOfClass:[NSString class]] || jid.length == 0) continue;
 
@@ -558,4 +568,47 @@ NSString *SBDJobsRaw(int maxLen) {
     if (!s) return @"";
     if (maxLen > 0 && (int)s.length > maxLen) return [s substringToIndex:(NSUInteger)maxLen];
     return s;
+}
+
+// ---------- 系统事件触发（0.5.0）----------
+//
+//  SpringBoard 侧 SBDEventsStart 监听解锁与网络变化，认出来就发 {"op":"event","name":"..."}。
+//  这里只做匹配：trigger.type=event 且 trigger.name 与事件同名、已启用、没跑够次数，就当作
+//  一次正常触发（和手动 jobfire 同一条 fireJob 路径，状态、流水、重试口径完全一致）。
+int SBDJobsEvent(const char *name) {
+    if (!name || !*name) return 0;
+    jobsInit();
+    NSString *ev = [NSString stringWithUTF8String:name];
+    if (!ev) return 0;
+
+    int fired = 0;
+    [gLock lock];
+    // 用副本遍历：fireJob 里会改 gState，任务本身不会增删，但拿副本更稳
+    NSArray *snapshot = [gDefs copy];
+    for (NSMutableDictionary *job in snapshot) {
+        if (![job isKindOfClass:[NSDictionary class]]) continue;
+        if (![job[@"enabled"] boolValue]) continue;
+        if (!isEventJob(job)) continue;
+
+        NSDictionary *trig = job[@"trigger"];
+        NSString *want = trig[@"name"];
+        if (![want isKindOfClass:[NSString class]] || ![want isEqualToString:ev]) continue;
+
+        NSString *jid = job[@"id"];
+        if (![jid isKindOfClass:[NSString class]] || jid.length == 0) continue;
+
+        // 事件任务也要认 maxRuns，否则「跑三次就停」对它失效
+        NSMutableDictionary *st = stateFor(jid);
+        int maxRuns = [job[@"maxRuns"] intValue];
+        if (maxRuns > 0 && [st[@"runs"] intValue] >= maxRuns) {
+            SBDJobsLog("EVT skip id=%s (maxRuns)", jid.UTF8String);
+            continue;
+        }
+        fireJob(job, ev);
+        fired++;
+    }
+    [gLock unlock];
+
+    SBDJobsLog("EVT %s fired=%d", name, fired);
+    return fired;
 }
