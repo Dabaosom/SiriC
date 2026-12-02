@@ -1,6 +1,9 @@
 name: dscatch
 
 on:
+  push:
+    branches:
+      - diag/dscatch
   workflow_dispatch:
 
 jobs:
