@@ -9,6 +9,7 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # 主包 / app / probe / daemon 照旧在 Linux 上出，它们不需要真 arm64e
   build:
     runs-on: ubuntu-latest
 
@@ -44,12 +45,6 @@ jobs:
           make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide DEBUG=0
           ls -la packages/
 
-      - name: Build settings bundle package
-        working-directory: prefs
-        run: |
-          make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide DEBUG=0
-          ls -la packages/
-
       - uses: actions/upload-artifact@v4
         with:
           name: deb
@@ -58,4 +53,30 @@ jobs:
             sbapp/packages/*.deb
             sbprobe/packages/*.deb
             sbd/packages/*.deb
-            prefs/packages/*.deb
+
+  # 设置 bundle 单独在 macOS 上构建。
+  # 原因：Preferences 进程只认真 arm64e（cpusubtype 0x80000002），
+  # Linux 的 cctools 只能产出 cpusubtype=2 的假 arm64e，dyld 装载即崩。
+  # macOS 上 Xcode 自带的 clang/ld 会正确产出 ptrauth ABI 的 arm64e。
+  prefs:
+    runs-on: macos-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Theos (roothide fork) and toolchain
+        uses: Randomblock1/theos-action@main
+        with:
+          theos-src: https://github.com/roothide/theos
+          theos-sdks: https://github.com/theos/sdks
+
+      - name: Build settings bundle package
+        working-directory: prefs
+        run: |
+          make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide DEBUG=0
+          ls -la packages/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: deb-prefs
+          path: prefs/packages/*.deb
