@@ -244,7 +244,8 @@ static void *agThread(void *p) {
     char *rounds[SB_AG_WIN] = { 0 };
     int rPos = 0, rN = 0;
 
-    char tools[8192];
+    // 0.5.0：13 个工具、描述全是中文（UTF-8 三字节），8192 已经贴边
+    char tools[16384];
     SBRegToolsJSON(tools, (int)sizeof tools);
 
     char finalText[1024];
@@ -344,11 +345,12 @@ static void *agThread(void *p) {
         // 逐个执行，真实结果回灌
         for (int i = 0; i < nc; i++) {
             SBAgTaskSet(taskId, SB_AG_EXECUTING, names[i]);
-            char result[2048];
+            // 0.5.0：任务列表类工具（job_list）返回的是数组，2048 装不下会被截成坏 JSON
+            char result[3072];
             SBRunTool(names[i], args[i], taskId, result, (int)sizeof result);
             SBLogSync("AGENT tool %s -> %s", names[i], result);
 
-            char resc[2200], tmp[2600];
+            char resc[4096], tmp[4800];
             agEscape(result, resc, (int)sizeof resc);
             snprintf(tmp, sizeof tmp, ",{\"role\":\"tool\",\"tool_call_id\":\"%s\",\"content\":\"%s\"}", ids[i], resc);
             agAppend(elems, (int)sizeof elems, tmp);
