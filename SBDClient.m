@@ -25,7 +25,7 @@
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netinet/in.h>
-#include <CoreFoundation/CoreFoundation.h>
+#include <notify.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
 
@@ -222,7 +222,7 @@ static void sbdServeLoop(void) {
     static char line[16384];
     static char buf[4096];
 
-    const char *hello = "{\"op\":\"hello\",\"role\":\"sb\",\"ver\":\"1.8.168\"}\n";
+    const char *hello = "{\"op\":\"hello\",\"role\":\"sb\",\"ver\":\"1.8.170\"}\n";
 
     while (g_serveRun) {
         int fd = sbdConnect(2000);
@@ -299,27 +299,39 @@ void SBDServeStop(void) {
     if (g_serveFd >= 0) shutdown(g_serveFd, SHUT_RDWR);
 }
 
-// ---------------- 0.5.0：系统事件监听（解锁 / Wi-Fi）----------------
+// ---------------- 0.5.1：系统事件监听（解锁 / Wi-Fi，纯轮询）----------------
 //
-// 只做「状态变化才上报」：连上事件只发一次，不会每 300ms 刷屏。
-// Darwin 通知回调里绝不做重活（它在系统的 notify 线程上），只置位；
-// 真正的判断放在自己的线程里，读状态 -> 比较 -> 发一行给 daemon。
+// 0.5.0 的教训：这里原来在主线程调 CFNotificationCenterAddObserver 注册 Darwin 通知，
+// 直接把 SpringBoard 主线程卡死 —— 桌面画得出来、触摸不响应，sb.log 停在
+// "SBD executor thread up"，后面一行都没有，只能重装回 1.8.168 才恢复。
+// 现在：主线程只起一条线程，别的什么都不做；注册/读取/上报全在线程内，且不再用
+// CFNotificationCenter。
+//
+// 解锁判定优先读 notifyd 的状态槽（SpringBoard 自己 notify_set_state 过的
+// com.apple.springboard.lockstate），纯 C、不碰私有类；读不到才回退 SBLockScreenManager，
+// 回退也在后台线程里，最坏只卡这一条线程，不影响界面。
+// Wi-Fi 用 getifaddrs 看 en0 有没有 IPv4，零系统依赖。
 
 static volatile int g_evtRun = 0;
-static volatile int g_evtLockDirty = 0;
-static volatile int g_evtNetDirty = 0;
+static int g_lockToken = -1;
+static int g_lockTokenTried = 0;
 
-static void sbdNotifyCB(CFNotificationCenterRef c, void *obs, CFStringRef name,
-                        const void *obj, CFDictionaryRef info) {
-    (void)c; (void)obs; (void)obj; (void)info;
-    if (!name) return;
-    if (CFStringFind(name, CFSTR("lockstate"), 0).location != kCFNotFound) g_evtLockDirty = 1;
-    else g_evtNetDirty = 1;
-}
-
-// SpringBoard 内部的锁屏判定：SBLockScreenManager 的 isUILocked。
-// 取不到（未来系统改名）就返回 -1，调用方据此关掉解锁事件，绝不靠猜。
 static int sbdLockedNow(void) {
+    if (!g_lockTokenTried) {
+        g_lockTokenTried = 1;
+        int t = 0;
+        if (notify_register_check("com.apple.springboard.lockstate", &t) == NOTIFY_STATUS_OK) {
+            g_lockToken = t;
+            sbdMark("evt: notify token ok");
+        } else {
+            sbdMark("evt: notify token fail, fallback to class");
+        }
+    }
+    if (g_lockToken >= 0) {
+        uint64_t st = 0;
+        if (notify_get_state(g_lockToken, &st) == NOTIFY_STATUS_OK) return st ? 1 : 0;
+    }
+
     static Class mgrCls = NULL;
     static int looked = 0;
     if (!looked) { looked = 1; mgrCls = objc_getClass("SBLockScreenManager"); }
@@ -355,15 +367,14 @@ static void sbdEmit(const char *name) {
 
 static void *sbdEvtThread(void *p) {
     (void)p;
-    int lastLock = -1, lastWifi = -1;
-    sbdMark("evt: thread enter");
+    int lastLock = -1, lastWifi = -1, lockBad = 0;
+    sbdMark("evt: thread enter (poll 500ms)");
     while (g_evtRun) {
-        if (g_evtLockDirty) {
-            g_evtLockDirty = 0;
+        if (!lockBad) {
             int lk = sbdLockedNow();
             if (lk < 0) {
-                sbdMark("evt: lock state unavailable, disable");
-                g_evtLockDirty = 0;
+                lockBad = 1;
+                sbdMark("evt: lock state unavailable, disabled");
             } else if (lastLock < 0) {
                 lastLock = lk;                       // 首次只记基线，不补发
                 sbdMark("evt: lock baseline=%d", lk);
@@ -372,12 +383,9 @@ static void *sbdEvtThread(void *p) {
                 sbdEmit(lk ? "lock" : "unlock");
             }
         }
-        if (g_evtNetDirty) {
-            g_evtNetDirty = 0;
-            int wf = sbdWiFiUp();
-            if (wf < 0) {
-                sbdMark("evt: wifi probe fail");
-            } else if (lastWifi < 0) {
+        int wf = sbdWiFiUp();
+        if (wf >= 0) {
+            if (lastWifi < 0) {
                 lastWifi = wf;
                 sbdMark("evt: wifi baseline=%d", wf);
             } else if (wf != lastWifi) {
@@ -385,7 +393,7 @@ static void *sbdEvtThread(void *p) {
                 sbdEmit(wf ? "wifi_on" : "wifi_off");
             }
         }
-        usleep(300000);
+        usleep(500000);
     }
     sbdMark("evt: thread exit");
     return NULL;
@@ -394,31 +402,19 @@ static void *sbdEvtThread(void *p) {
 void SBDEventsStart(void) {
     if (__sync_lock_test_and_set(&g_evtRun, 1)) return;
 
-    CFNotificationCenterRef dc = CFNotificationCenterGetDarwinNotifyCenter();
-    if (dc) {
-        CFNotificationCenterAddObserver(dc, NULL, sbdNotifyCB,
-            CFSTR("com.apple.springboard.lockstate"), NULL,
-            CFNotificationSuspensionBehaviorDeliverImmediately);
-        CFNotificationCenterAddObserver(dc, NULL, sbdNotifyCB,
-            CFSTR("com.apple.system.config.network_change"), NULL,
-            CFNotificationSuspensionBehaviorDeliverImmediately);
-    } else {
-        sbdMark("evt: no darwin center");
-    }
-
+    // 主线程只做这一件事：起线程。任何系统注册都不要往前挪，0.5.0 就是死在这里。
     pthread_t th;
     pthread_attr_t at;
     pthread_attr_init(&at);
     pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
-    if (pthread_create(&th, &at, sbdEvtThread, NULL) != 0) {
-        g_evtRun = 0;
-        sbdMark("evt: pthread fail");
-        SBLogSync("SBD events thread fail");
-    } else {
-        sbdMark("evt: started");
-        SBLogSync("SBD events up (unlock / wifi)");
-    }
+    int rc = pthread_create(&th, &at, sbdEvtThread, NULL);
     pthread_attr_destroy(&at);
+    if (rc != 0) {
+        g_evtRun = 0;
+        SBLogSync("SBD events thread fail rc=%d", rc);
+    } else {
+        SBLogSync("SBD events up (poll unlock/wifi)");
+    }
 }
 
 void SBDEventsStop(void) {
