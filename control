@@ -1,6 +1,6 @@
 Package: com.doubao.siribridge
 Name: SiriBridge
-Version: 1.8.178
+Version: 1.8.179
 Architecture: iphoneos-arm64e
 Description: Siri AI bridge - automation task center (poll events, no darwin reg)
 Maintainer: doubao
