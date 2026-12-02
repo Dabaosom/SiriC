@@ -391,7 +391,8 @@ static NSDictionary *SBSection(NSString *title, NSString *footer, NSArray *rows)
     [s appendFormat:@"home %@\n", SBPHome()];
     [s appendFormat:@"model %@\n", conf[@"model"] ?: @"-"];
     [s appendFormat:@"url %@\n", conf[@"url"] ?: @"-"];
-    [s appendFormat:@"key %@\n", (conf[@"key"].length ? @"已设置" : @"未设置")];
+    NSString *keyState = [(conf[@"key"] ?: @"") length] ? @"已设置" : @"未设置";
+    [s appendFormat:@"key %@\n", keyState];
 
     [UIPasteboard generalPasteboard].string = s;
     SBPrefAlert(@"已复制", @"诊断摘要已放进剪贴板，直接粘给我就行。", self);
