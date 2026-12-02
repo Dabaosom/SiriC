@@ -2452,6 +2452,26 @@ static void SBBoot(void) {
     {
         const char *pn = getprogname();
         if (!pn || strcmp(pn, "SpringBoard") != 0) {
+            // 1.8.174：设置进程自检。PreferenceBundle 是「设置」加载的，不是 SpringBoard，
+            // 所以「点不进去」的真实原因只能在 Preferences 进程里问。这里只做一次只读的
+            // dlopen + NSBundle load，把原始错误写进 sb.log，然后照旧立刻返回 ——
+            // 不跑任何 hook、不起 serve/events，避免两个进程抢同一个 socket 与 agent.cmd。
+            if (pn && !strcmp(pn, "Preferences")) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
+                    const char *bp = "/Library/PreferenceBundles/SiriBridgePrefs.bundle";
+                    void *h = dlopen(bp, RTLD_LAZY);
+                    const char *e1 = h ? NULL : dlerror();
+                    NSError *berr = nil;
+                    NSBundle *bn = [NSBundle bundleWithPath:[NSString stringWithUTF8String:bp]];
+                    BOOL bl = bn ? [bn loadAndReturnError:&berr] : NO;
+                    Class c = objc_getClass("SBPrefRootListController");
+                    SBLogSync("PREFSELF dlopen=%d cls=%d bload=%d err=%s | %s",
+                              h ? 1 : 0, c ? 1 : 0, bl ? 1 : 0,
+                              e1 ? e1 : "-",
+                              berr ? [[berr localizedDescription] UTF8String] : "-");
+                });
+            }
             char b[192];
             struct timeval tv;
             gettimeofday(&tv, NULL);
