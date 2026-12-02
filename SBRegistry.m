@@ -136,4 +136,10 @@ void SBRegBoot(void) {
         "\"id\":{\"type\":\"string\",\"description\":\"任务 id；已经知道 id 时才给\"},"
         "\"on\":{\"type\":\"integer\",\"description\":\"1 启用，0 停用\"}"
         "},\"required\":[\"on\"]}");
+
+    // 诊断工具：只读，不产生任何副作用。注册在册是为了过 SBRunTool 的白名单检查。
+    SBRegAdd("bundle_probe", "诊断用：尝试加载指定的 dylib 或设置包，返回 dlopen 与 NSBundle 的真实错误字符串",
+        "{\"type\":\"object\",\"properties\":{"
+        "\"path\":{\"type\":\"string\",\"description\":\"bundle 或 dylib 的绝对路径\"}"
+        "},\"required\":[\"path\"]}");
 }
