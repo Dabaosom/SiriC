@@ -124,9 +124,16 @@ void SBRegBoot(void) {
     SBRegAdd("job_list", "列出所有自动化任务及其运行状态（下次执行时间、上次结果）。改或删任务前先用它查 id",
         "{\"type\":\"object\",\"properties\":{}}");
 
-    SBRegAdd("job_delete", "删除一个自动化任务",
-        "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"description\":\"任务 id，形如 siri_1a2b3c4d，先用 job_list 查到\"}},\"required\":[\"id\"]}");
+    SBRegAdd("job_delete", "删除一个自动化任务。用户说任务名就能删，例如 把起床看天气删了、删掉那个看天气的任务",
+        "{\"type\":\"object\",\"properties\":{"
+        "\"name\":{\"type\":\"string\",\"description\":\"任务名，用户怎么说就怎么填，例如 起床看天气。不用先查 id\"},"
+        "\"id\":{\"type\":\"string\",\"description\":\"任务 id，形如 siri_1a2b3c4d；已经知道 id 时才给\"}"
+        "}}");
 
-    SBRegAdd("job_toggle", "启用或停用一个自动化任务，不删除",
-        "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"description\":\"任务 id，先用 job_list 查到\"},\"on\":{\"type\":\"integer\",\"description\":\"1 启用，0 停用\"}},\"required\":[\"id\",\"on\"]}");
+    SBRegAdd("job_toggle", "启用或停用一个自动化任务，不删除。用户说名字就能开关，例如 先别跑起床看天气、把那个任务打开",
+        "{\"type\":\"object\",\"properties\":{"
+        "\"name\":{\"type\":\"string\",\"description\":\"任务名，用户怎么说就怎么填，例如 起床看天气\"},"
+        "\"id\":{\"type\":\"string\",\"description\":\"任务 id；已经知道 id 时才给\"},"
+        "\"on\":{\"type\":\"integer\",\"description\":\"1 启用，0 停用\"}"
+        "},\"required\":[\"on\"]}");
 }
