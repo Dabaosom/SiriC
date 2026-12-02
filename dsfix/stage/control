@@ -1,6 +1,6 @@
 Package: com.doubao.dsstage
 Name: Dynamic Stage iOS 17 Fix
-Version: 1.0.1
+Version: 1.0.2
 Architecture: iphoneos-arm64e
 Description: Dynamic Stage single-tweak loader for iOS 17.0 (RootHide). One injected dylib: version gate, scene-settings setters, per-app table sanitising, then loads the untouched plugin.
 Maintainer: doubao

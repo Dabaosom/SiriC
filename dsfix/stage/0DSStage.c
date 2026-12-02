@@ -69,6 +69,17 @@ static usize g_ds_size;
 static IMP g_orig_sysversion;
 static id g_fake_version;
 
+/* 诊断用：注入/清洗是否真的执行，只能靠文件自己说。
+ * 1.0.1 装上去后 other.plist 没被清洗、也没有 .bak，需要区分是 dylib 没加载
+ * 还是 CF 解析失败。日志写 /tmp 是因为它对所有进程可写。 */
+static void dslog(const char *msg) {
+    int fd = open("/tmp/dsstage.log", O_WRONLY | O_CREAT | O_APPEND, 0644);
+    if (fd < 0) return;
+    write(fd, msg, strlen(msg));
+    write(fd, "\n", 1);
+    close(fd);
+}
+
 static int strhas(const char *s, const char *needle) {
     if (!s || !needle) return 0;
     while (*s) {
@@ -125,6 +136,19 @@ static void patch_scene_settings(void) {
     add_if_absent(cls, "setInterruptionPolicy:", (IMP)shim_void_int, "v@:i");
 }
 
+/* 保险层：万一还有别处把布尔当字典取下标，至少不抛异常进安全模式。
+ * 主修在 sanitise_stage_config()；这一层只在漏网时兜住。 */
+static id shim_nil_obj(id self, SEL _cmd, id key) { return (id)0; }
+
+static void patch_number_subscript(void) {
+    const char *names[] = { "NSNumber", "__NSCFBoolean", "__NSCFNumber", 0 };
+    for (int i = 0; names[i]; i++) {
+        id cls = objc_getClass(names[i]);
+        if (!cls) continue;
+        add_if_absent(cls, "objectForKeyedSubscript:", (IMP)shim_nil_obj, "@@:@");
+    }
+}
+
 /* 1.0.1 —— 「切 iPad 模式」和「点禁用」都会进安全模式的真因。
  *
  * 真机栈（DSCatch 抓到的，两次操作完全一致）：
@@ -165,31 +189,32 @@ static int copy_file(const char *src, const char *dst) {
 
 static void sanitise_stage_config(void) {
     struct stat st;
-    if (stat(OTHER_PLIST, &st) != 0) return;
-    if (st.st_size <= 0 || st.st_size > 1048576) return;
+    if (stat(OTHER_PLIST, &st) != 0) { dslog("san: stat fail"); return; }
+    if (st.st_size <= 0 || st.st_size > 1048576) { dslog("san: bad size"); return; }
 
     int fd = open(OTHER_PLIST, O_RDONLY);
-    if (fd < 0) return;
+    if (fd < 0) { dslog("san: open fail"); return; }
     long len = (long)st.st_size;
     unsigned char *buf = malloc(len);
-    if (!buf) { close(fd); return; }
+    if (!buf) { close(fd); dslog("san: malloc fail"); return; }
     long got = read(fd, buf, len);
     close(fd);
-    if (got != len) { free(buf); return; }
+    if (got != len) { free(buf); dslog("san: read fail"); return; }
 
     CFTypeRef data = CFDataCreate(0, buf, len);
     free(buf);
-    if (!data) return;
+    if (!data) { dslog("san: CFData fail"); return; }
 
     CFTypeRef pl = CFPropertyListCreateWithData(0, data, PLIST_MUTABLE, 0, 0);
     CFRelease(data);
-    if (!pl) return;
+    if (!pl) { dslog("san: parse fail"); return; }
 
     CFTypeID dict_t = CFDictionaryGetTypeID();
-    if (CFGetTypeID(pl) != dict_t) { CFRelease(pl); return; }
+    if (CFGetTypeID(pl) != dict_t) { CFRelease(pl); dslog("san: not a dict"); return; }
 
     long cnt = CFDictionaryGetCount(pl);
-    if (cnt <= 0 || cnt > 4096) { CFRelease(pl); return; }
+    dslog("san: dict ok");
+    if (cnt <= 0 || cnt > 4096) { CFRelease(pl); dslog("san: bad count"); return; }
 
     const void **keys = malloc(sizeof(void *) * (usize)cnt);
     const void **vals = malloc(sizeof(void *) * (usize)cnt);
@@ -206,11 +231,12 @@ static void sanitise_stage_config(void) {
     free(keys);
     free(vals);
 
-    if (!dirty) { CFRelease(pl); return; }
+    if (!dirty) { CFRelease(pl); dslog("san: clean, nothing to do"); return; }
+    dslog("san: dirty, rewriting");
 
     CFTypeRef out = CFPropertyListCreateData(0, pl, PLIST_BINARY, 0, 0);
     CFRelease(pl);
-    if (!out) return;
+    if (!out) { dslog("san: encode fail"); return; }
 
     const unsigned char *bytes = CFDataGetBytePtr(out);
     long olen = CFDataGetLength(out);
@@ -231,11 +257,16 @@ static void sanitise_stage_config(void) {
             off += w;
         }
         close(wfd);
+        dslog(off == olen ? "san: written" : "san: short write");
+    } else {
+        dslog("san: write open fail");
     }
     CFRelease(out);
 }
 
 __attribute__((constructor)) static void dsstage_init(void) {
+    dslog("=== 0DSStage ctor ===");
+
     /* 1. version gate first: the plugin's constructor reads systemVersion */
     id nsstring = objc_getClass("NSString");
     g_fake_version = ((id (*)(id, SEL, const char *))objc_msgSend)(
@@ -253,11 +284,23 @@ __attribute__((constructor)) static void dsstage_init(void) {
     /* 2. missing scene-settings setters (second stage window) */
     patch_scene_settings();
 
+    /* 2b. 保险层：布尔被当字典取下标时返回 nil，不再抛 NSInvalidArgumentException */
+    patch_number_subscript();
+    dslog("stage2b subscript shim");
+
     /* 3. drop non-dictionary entries before the plugin ever reads the table */
+    dslog("stage3 sanitise");
     sanitise_stage_config();
+    dslog("stage3 done");
 
     /* 4. load the untouched plugin (try the jb-root path, then the real path) */
-    if (!dlopen(PLUGIN_PATH, RTLD_LAZY | RTLD_GLOBAL))
-        dlopen("/var/jb" PLUGIN_PATH, RTLD_LAZY | RTLD_GLOBAL);
+    void *h = dlopen(PLUGIN_PATH, RTLD_LAZY | RTLD_GLOBAL);
+    if (!h) {
+        dslog("plugin: first dlopen failed");
+        h = dlopen("/var/jb" PLUGIN_PATH, RTLD_LAZY | RTLD_GLOBAL);
+        dslog(h ? "plugin: loaded via jb path" : "plugin: both paths failed");
+    } else {
+        dslog("plugin: loaded");
+    }
     locate_ds();
 }

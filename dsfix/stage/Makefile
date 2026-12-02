@@ -19,4 +19,5 @@ after-stage::
 		mv -f "$(THEOS_STAGING_DIR)/Library/MobileSubstrate/DynamicLibraries/DSStage17.dylib" \
 		      "$(THEOS_STAGING_DIR)/usr/lib/TweakInject/0DSStage.dylib"; \
 	fi
+	@cp -f "$(THEOS_PROJECT_DIR)/DSStage17.plist" "$(THEOS_STAGING_DIR)/usr/lib/TweakInject/0DSStage.plist"
 	@rm -f "$(THEOS_STAGING_DIR)/Library/MobileSubstrate/DynamicLibraries/DSStage17.plist"
