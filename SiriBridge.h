@@ -129,6 +129,11 @@ int SBDPing(char *out, int sz);
 // 这里转给 SBUiExec 执行并回传结果；断线 3 秒自动重连。
 void SBDServeStart(void);
 void SBDServeStop(void);
+// 0.5.0：通用短连接请求（任务增删改、系统事件上报都走这里）；返回 1 = 有回包
+int  SBDReq(const char *json, char *out, int sz, int timeoutMs);
+// 0.5.0：系统事件监听 —— 解锁/上锁、连上/断开 Wi-Fi，变化时经 sbd 触发对应任务
+void SBDEventsStart(void);
+void SBDEventsStop(void);
 // 1.6.25：冷却窗 —— AI 答案已提交，但系统自己的回答可能晚几百毫秒才下发，
 // 这段时间仍要吞，否则原生那句会叠在 AI 答案上；冷却期吞完立刻回执（不按住）。
 void SBCoolStart(double secs);
