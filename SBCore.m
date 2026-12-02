@@ -2525,7 +2525,13 @@ static void SBBoot(void) {
         if (pthread_create(&eth, NULL, sbEntryScanThread, NULL) == 0) pthread_detach(eth);
     }
 
+    // 1.8.184：默认不再接管 SIGBUS/SIGSEGV。原来这个处理器打完日志就 signal(SIG_DFL)
+    // 然后 return，出错指令会原地重跑，一秒一次地崩，把 SpringBoard 主线程钉死 60 秒，
+    // 最后被 watchdog 杀掉 —— 表现就是整机卡死。让它不装之后，真崩了就是系统直接重启
+    // SpringBoard，几秒恢复。要现场取证时用 SB_SELFTEST 编译开关再打开。
+#if SB_SELFTEST
     SBSignalGuard();
+#endif
     SBObserveInstall();
     // 1.7.0：系统级触摸（默认开启；就绪前 SBTouchReady()=0，发包自动跳过，不影响原有链路）
 #if SB_ENABLE_TOUCHCTL
