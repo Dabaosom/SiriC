@@ -24,6 +24,11 @@
 #define SB_AG_RESP_CAP  65536
 #define SB_AG_CALL_MAX  4
 
+// 2026-12-02：工具线程栈。默认 512KB 在 OCR 首次加载 CoreML 模型时会溢出
+// （SIGBUS / KERN_PROTECTION_FAILURE 撞栈保护页）。这里只是虚拟地址预留，
+// 物理页按需提交，对内存和耗电没有实际影响。
+#define SB_AG_THREAD_STACK (8 * 1024 * 1024)
+
 typedef struct { char *text; id conn; } SBAgJob;
 
 static void agAppend(char *dst, int cap, const char *piece) {
@@ -479,7 +484,14 @@ static void *agCmdThread(void *p) {
 
 void SBAgentCmdBoot(void) {
     pthread_t th;
-    if (pthread_create(&th, NULL, agCmdThread, NULL) == 0) pthread_detach(th);
+    // 命令通道同样会跑 SBRunTool，其中 OCR 首次加载 CoreML 模型要吃深栈，
+    // 默认 512KB 会在 dispatch_mach_send_and_wait_for_reply 处撞栈保护页（SIGBUS）。
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, SB_AG_THREAD_STACK);
+    int rc = pthread_create(&th, &attr, agCmdThread, NULL);
+    pthread_attr_destroy(&attr);
+    if (rc == 0) pthread_detach(th);
     SBLogSync("AGENT cmd channel up");
 }
 
@@ -497,7 +509,14 @@ int SBAgentStart(const char *userText, id conn) {
     j->conn = conn ? SBMsgC(conn, "retain") : nil;
     if (!j->text) { free(j); return 0; }
     pthread_t th;
-    if (pthread_create(&th, NULL, agThread, j) != 0) {
+    // agThread 里是工具循环，OCR 会走 Vision → CoreML → ANE。
+    // 默认 512KB 栈在首次编译模型时不够用，必须显式给大栈。
+    pthread_attr_t attr;
+    pthread_attr_init(&attr);
+    pthread_attr_setstacksize(&attr, SB_AG_THREAD_STACK);
+    int rc = pthread_create(&th, &attr, agThread, j);
+    pthread_attr_destroy(&attr);
+    if (rc != 0) {
         if (j->conn) SBMsgC(j->conn, "release");
         free(j->text); free(j); return 0;
     }
