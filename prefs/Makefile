@@ -1,4 +1,10 @@
-ARCHS = arm64e arm64
+# 只出 arm64 单切片。
+# 之前是 "arm64e arm64"，但当前 theos/clang 那条链打出来的 arm64e 切片
+# cpusubtype=2，缺 0x80000002 的 ptrauth ABI 位，属"假 arm64e"。
+# iOS 15+ 的 dyld 会优先挑这个切片按 arm64e ABI 装载，然后直接失败 ——
+# 表现就是设置里点进去闪退，且 bundle 里的代码一行都不会执行。
+# arm64e 进程加载 arm64 库是官方支持的回退，去掉假切片即可。
+ARCHS = arm64
 TARGET = iphone:clang:latest:15.0
 
 include $(THEOS)/makefiles/common.mk
