@@ -16,6 +16,7 @@
 //
 
 #import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
 #import <notify.h>
 #import <execinfo.h>
 #import <signal.h>
@@ -156,4 +157,18 @@ __attribute__((constructor)) static void dscatch_init(void) {
     // 即使五个路径全部写不了，也要证明"这个 dylib 被注入了"：
     // 主机侧 `notifyutil -g com.doubao.dscatch.boot` 能读到即说明加载成功。
     notify_post("com.doubao.dscatch.boot");
+
+    // 观测手段：注入成功就直接在屏幕上弹一张，弹窗里带上日志 fd 状态，
+    // 这样一次就能区分"没注入"和"注入了但写不了盘"。确认注入链路正常后可删。
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        UIViewController *root = [[[UIApplication sharedApplication] keyWindow] rootViewController];
+        if (!root) return;
+        NSString *msg = [NSString stringWithFormat:@"log fd=%d\npid=%d", g_fd, getpid()];
+        UIAlertController *alert = [UIAlertController alertControllerWithTitle:@"DSCatch"
+                                                                      message:msg
+                                                               preferredStyle:UIAlertControllerStyleAlert];
+        [alert addAction:[UIAlertAction actionWithTitle:@"OK" style:UIAlertActionStyleDefault handler:nil]];
+        [root presentViewController:alert animated:YES completion:nil];
+    });
 }
