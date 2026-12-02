@@ -13,3 +13,11 @@ SiriBridgePrefs_PRIVATE_FRAMEWORKS = Preferences
 SiriBridgePrefs_INSTALL_PATH = /Library/PreferenceBundles
 
 include $(THEOS_MAKE_PATH)/bundle.mk
+
+# RootHide 硬性要求：PreferenceBundle 目录里必须有 .jbroot -> / 软链，
+# 否则 Preferences 进程加载 bundle 失败，设置里那一行直接不出现、也不报错。
+# 1.0.0/1.0.1 就是漏了这个链接，设置里一直空白。
+before-package::
+	@B="$(THEOS_STAGING_DIR)/Library/PreferenceBundles/$(BUNDLE_NAME).bundle"; \
+	if [ -d "$$B" ]; then ln -sfn / "$$B/.jbroot"; echo "roothide: .jbroot -> $$B"; \
+	else echo "roothide: WARN bundle dir missing $$B"; fi
