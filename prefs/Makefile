@@ -15,8 +15,9 @@ SiriBridgePrefs_FILES = SBPrefRootListController.m SBTasksListController.m \
                         SBPrefTrace.m
 SiriBridgePrefs_CFLAGS = -fobjc-arc -Wno-deprecated-declarations -Wno-unused-variable
 SiriBridgePrefs_FRAMEWORKS = UIKit Foundation
-# 只用 PSListController / PSSpecifier，链接期需要 Preferences
-SiriBridgePrefs_PRIVATE_FRAMEWORKS = Preferences
+# 1.0.6 起界面改成 UIKit 自绘，代码里不再引用 PSListController / PSSpecifier，
+# 因此不再链接私有的 Preferences.framework。macOS 构建机上没有这个私有 tbd，
+# 继续链会直接报 "ld: framework 'Preferences' not found"。
 SiriBridgePrefs_INSTALL_PATH = /Library/PreferenceBundles
 
 include $(THEOS_MAKE_PATH)/bundle.mk
