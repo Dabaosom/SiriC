@@ -36,8 +36,7 @@ static int rtShotAndOCR(char *ocrJson, int ocrSz, int maxItems) {
 }
 
 // 极简 JSON 取值：只处理一层的 "key" : "value"
-static const char *rtJsonStr(const char *json, const char *key, char *buf, int sz) {
-    if (buf && sz > 0) buf[0] = 0;
+static const char *rtJsonStr(const char *json, const char *key, char *buf, int sz) {    if (buf && sz > 0) buf[0] = 0;
     if (!json || !key) return NULL;
     char pat[64];
     snprintf(pat, sizeof pat, "\"%s\"", key);
@@ -63,6 +62,51 @@ static const char *rtJsonStr(const char *json, const char *key, char *buf, int s
     }
     buf[used] = 0;
     return buf;
+}
+
+// 极简 JSON 取整数：只处理一层的 "key" : 123
+static int rtJsonInt(const char *json, const char *key, int defv) {
+    if (!json || !key) return defv;
+    char pat[64];
+    snprintf(pat, sizeof pat, "\"%s\"", key);
+    const char *p = strstr(json, pat);
+    if (!p) return defv;
+    p += strlen(pat);
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p != ':') return defv;
+    p++;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p < '0' || *p > '9') {
+        if (*p == '-') return atoi(p);
+        return defv;
+    }
+    return atoi(p);
+}
+
+// 拼 JSON 时的字符串转义（中文按 UTF-8 原样保留）
+static void rtEsc(const char *in, char *out, int sz) {
+    if (!out || sz <= 0) return;
+    out[0] = 0;
+    if (!in) return;
+    int n = 0;
+    for (const char *p = in; *p && n < sz - 8; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '"' || c == '\\') { out[n++] = '\\'; out[n++] = (char)c; }
+        else if (c == '\n') { out[n++] = '\\'; out[n++] = 'n'; }
+        else if (c == '\r') { out[n++] = '\\'; out[n++] = 'r'; }
+        else if (c == '\t') { out[n++] = '\\'; out[n++] = 't'; }
+        else if (c < 0x20) { out[n++] = ' '; }
+        else out[n++] = (char)c;
+    }
+    out[n] = 0;
+}
+
+// FNV-1a 32：任务名 -> 稳定 id，同名任务总是覆盖同一条
+static unsigned rtHash(const char *s) {
+    unsigned h = 2166136261u;
+    if (!s) return h;
+    while (*s) { h ^= (unsigned char)*s++; h *= 16777619u; }
+    return h;
 }
 
 // 从 p 指向的引号开始读一个 JSON 字符串，返回其后位置
@@ -675,6 +719,154 @@ int SBRunTool(const char *name, const char *argsJson, int taskId, char *out, int
             rtOut(out, sz, taskId, "failed", NULL, "SEARCH_FAILED", res[0] ? res : "deep link open failed");
         }
         return 0;
+    }
+
+    // ================= 0.5.0：任务中心（语音创建 / 查询 / 删除 / 开关）=================
+    //
+    // 数据源只有一个：daemon 的 jobs.json。这里绝不直接写文件 ——
+    // daemon 每 0.5 秒读一遍内存里的任务定义，外部改文件会读到半截，运行态也清不掉。
+    // 所有写操作都走 socket 的 jobput / jobdel / jobon / joboff，由 daemon 一把锁改完。
+    if (!strcmp(name, "job_create")) {
+        char nm[128] = { 0 }, when[24] = { 0 }, at[24] = { 0 }, ev[24] = { 0 };
+        char doText[600] = { 0 }, bundle[160] = { 0 };
+        char nesc[300] = { 0 }, desc2[1400] = { 0 }, jesc[1400] = { 0 };
+        char req[2600], resp[6144], res[512];
+
+        rtJsonStr(argsJson, "name", nm, (int)sizeof nm);
+        rtJsonStr(argsJson, "when", when, (int)sizeof when);
+        rtJsonStr(argsJson, "at", at, (int)sizeof at);
+        rtJsonStr(argsJson, "event", ev, (int)sizeof ev);
+        rtJsonStr(argsJson, "do", doText, (int)sizeof doText);
+        rtJsonStr(argsJson, "open", bundle, (int)sizeof bundle);
+        int every = rtJsonInt(argsJson, "every", 0);
+        int maxRuns = rtJsonInt(argsJson, "maxRuns", 0);
+
+        if (!nm[0]) snprintf(nm, sizeof nm, "语音任务");
+        if (!doText[0] && !bundle[0]) {
+            rtOut(out, sz, taskId, "failed", NULL, "BAD_ARGS",
+                  "do 和 open 至少要给一个：do 交给 AI 执行，open 直接打开 App");
+            return 0;
+        }
+
+        // 触发条件：三条路择一，都不给就当作每天 08:00（语音里最常见的说法）
+        if (!strcmp(when, "event") || ev[0]) {
+            if (!ev[0]) snprintf(ev, sizeof ev, "unlock");
+            snprintf(desc2, sizeof desc2, "{\"type\":\"event\",\"name\":\"%s\"}", ev);
+        } else if (!strcmp(when, "interval") || every > 0) {
+            if (every < 30) every = 30;
+            snprintf(desc2, sizeof desc2, "{\"type\":\"interval\",\"every\":%d}", every);
+        } else {
+            if (!at[0]) snprintf(at, sizeof at, "08:00");
+            snprintf(desc2, sizeof desc2, "{\"type\":\"daily\",\"at\":\"%s\"}", at);
+        }
+
+        // 动作：open 优先（不花钱、不依赖网络），否则交给 Agent 的 do
+        if (bundle[0]) {
+            char besc[400];
+            rtEsc(bundle, besc, (int)sizeof besc);
+            snprintf(jesc, sizeof jesc, "{\"type\":\"open_app\",\"bundle\":\"%s\"}", besc);
+        } else {
+            char desc[800];
+            rtEsc(doText, desc, (int)sizeof desc);
+            snprintf(jesc, sizeof jesc, "{\"type\":\"prompt\",\"text\":\"%s\"}", desc);
+        }
+
+        // id 由任务名推出来：同名任务覆盖更新，而不是越说越多
+        unsigned h = rtHash(nm);
+        rtEsc(nm, nesc, (int)sizeof nesc);
+
+        snprintf(req, sizeof req,
+            "{\"op\":\"jobput\",\"job\":{\"id\":\"siri_%08x\",\"name\":\"%s\","
+            "\"enabled\":true,\"trigger\":%s,\"action\":%s,\"maxRuns\":%d}}",
+            h, nesc, desc2, jesc, maxRuns > 0 ? maxRuns : 0);
+
+        SBLogSync("RT job_create <%s> trig=%s", nm, desc2);
+        if (!SBDReq(req, resp, (int)sizeof resp, 5000)) {
+            rtOut(out, sz, taskId, "failed", NULL, "SBD_UNREACHABLE",
+                  "任务守护进程没有响应，任务没建成");
+            return 0;
+        }
+        if (!strstr(resp, "\"rc\":1") && !strstr(resp, "\"rc\":2")) {
+            SBLogSync("RT job_create daemon resp %.300s", resp);
+            rtOut(out, sz, taskId, "failed", NULL, "JOB_REJECTED",
+                  "守护进程拒绝了这条任务定义，检查时间和动作参数");
+            return 0;
+        }
+        snprintf(res, sizeof res,
+                 "{\"created\":true,\"id\":\"siri_%08x\",\"name\":\"%s\",\"trigger\":%s}",
+                 h, nesc, desc2);
+        rtOut(out, sz, taskId, "success", res, NULL, NULL);
+        return 1;
+    }
+
+    if (!strcmp(name, "job_list")) {
+        static char resp[8192];
+        if (!SBDReq("{\"op\":\"jobs\"}", resp, (int)sizeof resp, 5000)) {
+            rtOut(out, sz, taskId, "failed", NULL, "SBD_UNREACHABLE",
+                  "任务守护进程没有响应");
+            return 0;
+        }
+        // daemon 在 jobs 回包里带了一份 brief 精简数组，直接内联给模型，
+        // 不把整个定义搬过去（那会把 2048 字节的 result 撑爆）
+        const char *bp = strstr(resp, "\"brief\":");
+        if (bp) {
+            static char breif[2600];
+            int n = 0;
+            const char *p = bp + 8;
+            while (*p == ' ') p++;
+            if (*p == '[') {
+                int depth = 0;
+                do {
+                    char c = *p;
+                    if (c == '[' || c == '{') depth++;
+                    else if (c == ']' || c == '}') depth--;
+                    if (n < (int)sizeof breif - 1) breif[n++] = c;
+                    p++;
+                    if (!*p) break;
+                } while (depth > 0);
+                breif[n] = 0;
+                rtOut(out, sz, taskId, "success", breif, NULL, NULL);
+                return 1;
+            }
+        }
+        rtOut(out, sz, taskId, "failed", NULL, "BAD_RESP", "守护进程回包缺任务列表");
+        return 0;
+    }
+
+    if (!strcmp(name, "job_delete") || !strcmp(name, "job_toggle")) {
+        char jid[64] = { 0 };
+        char req[256], resp[6144];
+        rtJsonStr(argsJson, "id", jid, (int)sizeof jid);
+        if (!jid[0]) {
+            rtOut(out, sz, taskId, "failed", NULL, "BAD_ARGS",
+                  "需要 id，先用 job_list 查到要操作的那条任务的 id");
+            return 0;
+        }
+        if (!strcmp(name, "job_delete")) {
+            snprintf(req, sizeof req, "{\"op\":\"jobdel\",\"id\":\"%s\"}", jid);
+        } else {
+            int on = rtJsonInt(argsJson, "on", -1);
+            if (on < 0) {
+                rtOut(out, sz, taskId, "failed", NULL, "BAD_ARGS", "on 必须是 1 或 0");
+                return 0;
+            }
+            snprintf(req, sizeof req, "{\"op\":\"job%s\",\"id\":\"%s\"}", on ? "on" : "off", jid);
+        }
+        SBLogSync("RT %s id=%s", name, jid);
+        if (!SBDReq(req, resp, (int)sizeof resp, 5000)) {
+            rtOut(out, sz, taskId, "failed", NULL, "SBD_UNREACHABLE",
+                  "任务守护进程没有响应");
+            return 0;
+        }
+        if (!strstr(resp, "\"rc\":1")) {
+            rtOut(out, sz, taskId, "failed", NULL, "JOB_NOT_FOUND",
+                  "没有这个 id 的任务");
+            return 0;
+        }
+        char res[160];
+        snprintf(res, sizeof res, "{\"id\":\"%s\",\"ok\":true}", jid);
+        rtOut(out, sz, taskId, "success", res, NULL, NULL);
+        return 1;
     }
 
     // 已注册但还没实现执行体的工具，必须如实报「未实现」，不能假装成功
