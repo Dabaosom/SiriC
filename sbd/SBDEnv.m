@@ -213,6 +213,14 @@ static void *envThread(void *p) {
             }
         }
 
+        static int firstRound = 1;
+        if (firstRound) {
+            firstRound = 0;
+            // 六项都在这一行里，读不到的就是 -1，日志里一眼能看出哪项在这个进程里不可用
+            envLog("ENV baseline pct=%d chg=%d lpm=%d bt=%d sil=%d hp=%d",
+                   pct, chg, lpm, bt, sil, hp);
+        }
+
         usleep(5 * 1000 * 1000);
     }
     envLog("ENV thread exit");
