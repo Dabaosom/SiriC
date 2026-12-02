@@ -363,14 +363,17 @@ static void sbdHandle(int fd, NSDictionary *req) {
                             @"raw": SBDJobsRaw(20000) ?: @"" });
         return;
     }
-    // ---- 0.5.0：系统事件（SpringBoard 认出解锁 / 连上 Wi-Fi 后送进来）----
+    // ---- 0.5.0：系统事件（SpringBoard 统一采样后送进来）----
+    // 1.8.180：除了 name，还可能带 app（bundle）与 pct（电量）。
     if ([op isEqualToString:@"event"]) {
         NSString *ename = req[@"name"];
         if (![ename isKindOfClass:[NSString class]] || ename.length == 0) {
             sbdWriteLine(fd, @{ @"op": @"event", @"rc": @0, @"msg": @"no name" });
             return;
         }
-        int n = SBDJobsEvent(ename.UTF8String);
+        NSString *eapp = [req[@"app"] isKindOfClass:[NSString class]] ? req[@"app"] : nil;
+        int epct = [req[@"pct"] isKindOfClass:[NSNumber class]] ? [req[@"pct"] intValue] : -1;
+        int n = SBDJobsEvent2(ename.UTF8String, eapp.UTF8String, epct);
         sbdWriteLine(fd, @{ @"op": @"event", @"rc": @(n),
                             @"name": ename, @"fired": @(n),
                             @"jobs": SBDJobsList() ?: @[] });
