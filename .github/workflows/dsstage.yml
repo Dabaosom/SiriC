@@ -1,0 +1,33 @@
+name: dsstage
+
+on:
+  push:
+    branches:
+      - diag/stage
+  workflow_dispatch:
+
+jobs:
+  build:
+    # macOS runner：Linux 的 cctools 只能产出假 arm64e（cpusubtype=2），
+    # SpringBoard 只认真 arm64e，装上去会被 dyld 拒。
+    runs-on: macos-latest
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Theos (roothide fork) and toolchain
+        uses: Randomblock1/theos-action@main
+        with:
+          theos-src: https://github.com/roothide/theos
+          theos-sdks: https://github.com/theos/sdks
+
+      - name: Build 0DSStage
+        working-directory: dsfix/stage
+        run: |
+          make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide DEBUG=0
+          ls -la packages/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dsstage-deb
+          path: dsfix/stage/packages/*.deb
