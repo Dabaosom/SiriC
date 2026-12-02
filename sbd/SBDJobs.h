@@ -9,6 +9,9 @@
 //  触发类型：
 //    daily     {"type":"daily","at":"08:30"}            每天该时刻；可选 "days":[1..7]（1=周一，7=周日）
 //    interval  {"type":"interval","every":600}           每 N 秒（下限 30）
+//    event     {"type":"event","name":"unlock"}          系统事件；由 SpringBoard 侧监听后经
+//                                                        {"op":"event"} 送进来（0.5.0 新增）
+//                                                        可用：unlock / lock / wifi_on / wifi_off
 //
 //  Phase B 只负责「到点触发 + 落记录」。真正把 prompt 交给 Agent 跑，
 //  在 Phase C 把 Agent 循环迁进 daemon 后接在 SBDJobsFire 的落点上。
@@ -45,3 +48,7 @@ int SBDJobsPut(NSDictionary *job);
 int SBDJobsDel(NSString *jobId);            // 1=删掉 0=没这个 id
 int SBDJobsSetEnabled(NSString *jobId, int on);  // 1=改到 0=没这个 id
 NSString *SBDJobsRaw(int maxLen);           // jobs.json 原文（界面展示用）
+
+// 系统事件（0.5.0）：SpringBoard 认出解锁 / 连上 Wi-Fi 后调用，
+// 把 trigger.type=event 且 trigger.name 匹配的任务立即跑一遍。返回触发条数。
+int SBDJobsEvent(const char *name);
