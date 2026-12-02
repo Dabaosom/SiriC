@@ -1,6 +1,6 @@
 Package: com.doubao.siribridge.sbd
 Name: SiriBridge Automation Daemon
-Version: 0.5.1
+Version: 0.5.2
 Architecture: iphoneos-arm64e
 Description: SiriBridge automation task center daemon (event triggers)
 Maintainer: doubao
