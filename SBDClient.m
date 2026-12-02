@@ -22,6 +22,12 @@
 #include <stdio.h>
 #include <stdarg.h>
 #include <stdlib.h>
+#include <ifaddrs.h>
+#include <net/if.h>
+#include <netinet/in.h>
+#include <CoreFoundation/CoreFoundation.h>
+#import <objc/runtime.h>
+#import <objc/message.h>
 
 #define SBD_SOCK_PATH "/var/mobile/Library/SiriBridge/sbd.sock"
 #define SBD_EXECLOG  "/var/mobile/Library/SiriBridge/sbd_exec.log"
@@ -87,6 +93,21 @@ int SBDPing(char *out, int sz) {
     int fd = sbdConnect(1500);
     if (fd < 0) return 0;
     int ok = sbdCall(fd, "{\"op\":\"ping\"}", out, sz);
+    close(fd);
+    return ok;
+}
+
+// ---------------- 0.5.0：通用短连接请求 ----------------
+//
+// 任务增删改走这里：新开一条连接、发一行、读一行、关掉。
+// 不复用常驻 executor 连接 —— 那条是从 daemon 往下推 exec 的单向通道，
+// 混着发业务请求会让 execres 和请求回包抢同一个读端。
+int SBDReq(const char *json, char *out, int sz, int timeoutMs) {
+    if (!json || !out || sz <= 1) return 0;
+    out[0] = 0;
+    int fd = sbdConnect(timeoutMs > 0 ? timeoutMs : 3000);
+    if (fd < 0) { sbdMark("req: connect fail errno=%d", errno); return 0; }
+    int ok = sbdCall(fd, json, out, sz);
     close(fd);
     return ok;
 }
@@ -276,4 +297,130 @@ void SBDServeStart(void) {
 void SBDServeStop(void) {
     g_serveRun = 0;
     if (g_serveFd >= 0) shutdown(g_serveFd, SHUT_RDWR);
+}
+
+// ---------------- 0.5.0：系统事件监听（解锁 / Wi-Fi）----------------
+//
+// 只做「状态变化才上报」：连上事件只发一次，不会每 300ms 刷屏。
+// Darwin 通知回调里绝不做重活（它在系统的 notify 线程上），只置位；
+// 真正的判断放在自己的线程里，读状态 -> 比较 -> 发一行给 daemon。
+
+static volatile int g_evtRun = 0;
+static volatile int g_evtLockDirty = 0;
+static volatile int g_evtNetDirty = 0;
+
+static void sbdNotifyCB(CFNotificationCenterRef c, void *obs, CFStringRef name,
+                        const void *obj, CFDictionaryRef info) {
+    (void)c; (void)obs; (void)obj; (void)info;
+    if (!name) return;
+    if (CFStringFind(name, CFSTR("lockstate"), 0).location != kCFNotFound) g_evtLockDirty = 1;
+    else g_evtNetDirty = 1;
+}
+
+// SpringBoard 内部的锁屏判定：SBLockScreenManager 的 isUILocked。
+// 取不到（未来系统改名）就返回 -1，调用方据此关掉解锁事件，绝不靠猜。
+static int sbdLockedNow(void) {
+    static Class mgrCls = NULL;
+    static int looked = 0;
+    if (!looked) { looked = 1; mgrCls = objc_getClass("SBLockScreenManager"); }
+    if (!mgrCls) return -1;
+    id inst = ((id (*)(id, SEL))objc_msgSend)((id)mgrCls, sel_registerName("sharedInstance"));
+    if (!inst) return -1;
+    SEL s = sel_registerName("isUILocked");
+    if (![inst respondsToSelector:s]) return -1;
+    return ((BOOL (*)(id, SEL))objc_msgSend)(inst, s) ? 1 : 0;
+}
+
+// en0 上是 IPv4 地址且接口 UP = 已连上 Wi-Fi。用 getifaddrs，不碰私有 API。
+static int sbdWiFiUp(void) {
+    struct ifaddrs *ifa = NULL;
+    int up = 0;
+    if (getifaddrs(&ifa) != 0) return -1;
+    for (struct ifaddrs *p = ifa; p; p = p->ifa_next) {
+        if (!p->ifa_name || strcmp(p->ifa_name, "en0")) continue;
+        if (!(p->ifa_flags & IFF_UP)) continue;
+        if (p->ifa_addr && p->ifa_addr->sa_family == AF_INET) { up = 1; break; }
+    }
+    freeifaddrs(ifa);
+    return up;
+}
+
+static void sbdEmit(const char *name) {
+    char req[160], out[1024];
+    snprintf(req, sizeof req, "{\"op\":\"event\",\"name\":\"%s\"}", name);
+    int ok = SBDReq(req, out, (int)sizeof out, 4000);
+    sbdMark("evt emit %s ok=%d out=%.200s", name, ok, out);
+    if (!ok) SBLogSync("SBD event %s fail", name);
+}
+
+static void *sbdEvtThread(void *p) {
+    (void)p;
+    int lastLock = -1, lastWifi = -1;
+    sbdMark("evt: thread enter");
+    while (g_evtRun) {
+        if (g_evtLockDirty) {
+            g_evtLockDirty = 0;
+            int lk = sbdLockedNow();
+            if (lk < 0) {
+                sbdMark("evt: lock state unavailable, disable");
+                g_evtLockDirty = 0;
+            } else if (lastLock < 0) {
+                lastLock = lk;                       // 首次只记基线，不补发
+                sbdMark("evt: lock baseline=%d", lk);
+            } else if (lk != lastLock) {
+                lastLock = lk;
+                sbdEmit(lk ? "lock" : "unlock");
+            }
+        }
+        if (g_evtNetDirty) {
+            g_evtNetDirty = 0;
+            int wf = sbdWiFiUp();
+            if (wf < 0) {
+                sbdMark("evt: wifi probe fail");
+            } else if (lastWifi < 0) {
+                lastWifi = wf;
+                sbdMark("evt: wifi baseline=%d", wf);
+            } else if (wf != lastWifi) {
+                lastWifi = wf;
+                sbdEmit(wf ? "wifi_on" : "wifi_off");
+            }
+        }
+        usleep(300000);
+    }
+    sbdMark("evt: thread exit");
+    return NULL;
+}
+
+void SBDEventsStart(void) {
+    if (__sync_lock_test_and_set(&g_evtRun, 1)) return;
+
+    CFNotificationCenterRef dc = CFNotificationCenterGetDarwinNotifyCenter();
+    if (dc) {
+        CFNotificationCenterAddObserver(dc, NULL, sbdNotifyCB,
+            CFSTR("com.apple.springboard.lockstate"), NULL,
+            CFNotificationSuspensionBehaviorDeliverImmediately);
+        CFNotificationCenterAddObserver(dc, NULL, sbdNotifyCB,
+            CFSTR("com.apple.system.config.network_change"), NULL,
+            CFNotificationSuspensionBehaviorDeliverImmediately);
+    } else {
+        sbdMark("evt: no darwin center");
+    }
+
+    pthread_t th;
+    pthread_attr_t at;
+    pthread_attr_init(&at);
+    pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+    if (pthread_create(&th, &at, sbdEvtThread, NULL) != 0) {
+        g_evtRun = 0;
+        sbdMark("evt: pthread fail");
+        SBLogSync("SBD events thread fail");
+    } else {
+        sbdMark("evt: started");
+        SBLogSync("SBD events up (unlock / wifi)");
+    }
+    pthread_attr_destroy(&at);
+}
+
+void SBDEventsStop(void) {
+    g_evtRun = 0;
 }
