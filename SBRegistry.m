@@ -12,7 +12,8 @@
 typedef struct {
     char name[40];
     char desc[512];
-    char schema[1024];
+    // 0.5.0：1024 装不下 job_create 的多字段 schema，截断后模型会收到坏 JSON
+    char schema[2048];
 } SBToolEnt;
 
 static SBToolEnt g_tools[SB_TOOL_MAX];
@@ -105,4 +106,27 @@ void SBRegBoot(void) {
     // 只覆盖表里这些 App；其余会返回 NO_DEEPLINK，改用剪贴板路线由 AI 自己决定。
     SBRegAdd("search_in_app", "在某个 App 里搜索关键词，直接跳到它的搜索结果页，一个字都不用打。支持：淘宝、天猫、拼多多、美团、大众点评、饿了么、抖音、小红书、知乎、微博、哔哩哔哩、唯品会、高德；不在列表里的 App 会返回 NO_DEEPLINK",
         "{\"type\":\"object\",\"properties\":{\"app\":{\"type\":\"string\",\"description\":\"App 名，例如 美团、淘宝。省略则用当前 App\"},\"text\":{\"type\":\"string\",\"description\":\"要搜索的关键词，例如 奶茶\"}},\"required\":[\"text\"]}");
+
+    // 0.5.0：任务中心。语音里说「每天八点打开微信」「连上 Wi-Fi 就播报天气」走这里。
+    // 执行体在 SBRuntime，落盘由 daemon 负责；这里只描述参数。
+    SBRegAdd("job_create", "创建一个自动化任务，到点或系统事件发生时自动执行。例：每天 7:30 播报天气、每隔 10 分钟检查一次、解锁后打开微信",
+        "{\"type\":\"object\",\"properties\":{"
+        "\"name\":{\"type\":\"string\",\"description\":\"任务名，例如 起床看天气。同名任务会覆盖更新\"},"
+        "\"when\":{\"type\":\"string\",\"description\":\"daily 每天定时 / interval 每隔多少秒 / event 系统事件，默认 daily\"},"
+        "\"at\":{\"type\":\"string\",\"description\":\"daily 的时间，24 小时制 HH:MM，例如 07:30\"},"
+        "\"every\":{\"type\":\"integer\",\"description\":\"interval 的间隔秒数，最小 30\"},"
+        "\"event\":{\"type\":\"string\",\"description\":\"event 用：unlock 解锁 / lock 上锁 / wifi_on 连上 Wi-Fi / wifi_off 断开 Wi-Fi\"},"
+        "\"do\":{\"type\":\"string\",\"description\":\"到点要做什么，一句话交给 AI 执行，例如 播报今天天气\"},"
+        "\"open\":{\"type\":\"string\",\"description\":\"改成直接打开某个 App 的 bundle id，例如 com.tencent.xin。给了它就不用 do\"},"
+        "\"maxRuns\":{\"type\":\"integer\",\"description\":\"最多跑几次，0 或不填表示不限\"}"
+        "},\"required\":[\"name\"]}");
+
+    SBRegAdd("job_list", "列出所有自动化任务及其运行状态（下次执行时间、上次结果）。改或删任务前先用它查 id",
+        "{\"type\":\"object\",\"properties\":{}}");
+
+    SBRegAdd("job_delete", "删除一个自动化任务",
+        "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"description\":\"任务 id，形如 siri_1a2b3c4d，先用 job_list 查到\"}},\"required\":[\"id\"]}");
+
+    SBRegAdd("job_toggle", "启用或停用一个自动化任务，不删除",
+        "{\"type\":\"object\",\"properties\":{\"id\":{\"type\":\"string\",\"description\":\"任务 id，先用 job_list 查到\"},\"on\":{\"type\":\"integer\",\"description\":\"1 启用，0 停用\"}},\"required\":[\"id\",\"on\"]}");
 }
