@@ -11,6 +11,98 @@
 #import "SBPrefStore.h"
 #import "SBPrefStyle.h"
 
+#pragma mark - 事件与动作目录
+
+// 事件名 -> 中文。和 SpringBoard 侧采样发出来的名字一一对应，改一侧就得改另一侧。
+static NSString *SBEventTitle(NSString *n) {
+    static NSDictionary *m = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        m = @{
+            @"unlock": @"解锁设备",       @"lock": @"锁定设备",
+            @"screen_on": @"屏幕点亮",    @"screen_off": @"屏幕熄灭",
+            @"wifi_on": @"连上 Wi-Fi",    @"wifi_off": @"断开 Wi-Fi",
+            @"bt_on": @"打开蓝牙",        @"bt_off": @"关闭蓝牙",
+            @"charging": @"开始充电",     @"unplug": @"拔掉电源",
+            @"battery_low": @"电量低于阈值",
+            @"lowpower_on": @"开启低电量模式", @"lowpower_off": @"关闭低电量模式",
+            @"headphone_in": @"插入耳机", @"headphone_out": @"拔出耳机",
+            @"silent_on": @"静音开关打开", @"silent_off": @"静音开关关闭",
+            @"app_enter": @"进入指定 App", @"app_leave": @"离开指定 App",
+            @"notif": @"收到 App 通知",
+            @"wifi": @"连上 Wi-Fi",       // 旧值兼容
+        };
+    });
+    return m[n] ?: (n.length ? n : @"未选择");
+}
+
+// 事件分四组，界面里先选组再选事件，免得一个弹窗二十行
+static NSArray *SBEventCatalog(void) {
+    return @[
+        @{ @"t": @"设备与电源", @"items": @[
+            @{ @"n": @"charging", @"t": @"开始充电" },
+            @{ @"n": @"unplug", @"t": @"拔掉电源" },
+            @{ @"n": @"battery_low", @"t": @"电量低于…" },
+            @{ @"n": @"lowpower_on", @"t": @"开启低电量模式" },
+            @{ @"n": @"lowpower_off", @"t": @"关闭低电量模式" } ] },
+        @{ @"t": @"屏幕与解锁", @"items": @[
+            @{ @"n": @"unlock", @"t": @"解锁设备" },
+            @{ @"n": @"lock", @"t": @"锁定设备" },
+            @{ @"n": @"screen_on", @"t": @"屏幕点亮" },
+            @{ @"n": @"screen_off", @"t": @"屏幕熄灭" } ] },
+        @{ @"t": @"网络与声音", @"items": @[
+            @{ @"n": @"wifi_on", @"t": @"连上 Wi-Fi" },
+            @{ @"n": @"wifi_off", @"t": @"断开 Wi-Fi" },
+            @{ @"n": @"bt_on", @"t": @"打开蓝牙" },
+            @{ @"n": @"bt_off", @"t": @"关闭蓝牙" },
+            @{ @"n": @"headphone_in", @"t": @"插入耳机" },
+            @{ @"n": @"headphone_out", @"t": @"拔出耳机" },
+            @{ @"n": @"silent_on", @"t": @"静音开关打开" },
+            @{ @"n": @"silent_off", @"t": @"静音开关关闭" } ] },
+        @{ @"t": @"App", @"items": @[
+            @{ @"n": @"app_enter", @"t": @"进入指定 App" },
+            @{ @"n": @"app_leave", @"t": @"离开指定 App" },
+            @{ @"n": @"notif", @"t": @"收到 App 通知" } ] },
+    ];
+}
+
+// 哪些事件需要 bundle、哪个需要阈值
+static BOOL SBEventNeedsApp(NSString *n) {
+    return [n isEqualToString:@"app_enter"] || [n isEqualToString:@"app_leave"] || [n isEqualToString:@"notif"];
+}
+static BOOL SBEventNeedsLevel(NSString *n) { return [n isEqualToString:@"battery_low"]; }
+
+// 动作类型 -> 中文（界面动作已按 SBUiExec 的动词细分）
+static NSDictionary *SBActionTitles(void) {
+    static NSDictionary *m = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        m = @{
+            @"prompt": @"AI 指令",
+            @"open_app": @"打开 App",
+            @"url": @"打开链接",
+            @"shortcut": @"运行快捷指令",
+            @"ui_do": @"界面 · 一句话",
+            @"ui_tap": @"界面 · 点击文字",
+            @"ui_tapxy": @"界面 · 点击坐标",
+            @"ui_swipe": @"界面 · 滑动手势",
+            @"ui_back": @"界面 · 返回",
+            @"ui_home": @"界面 · 回主屏",
+            @"ui_act": @"界面 · App 内点选",
+            @"ui_search": @"界面 · 搜索",
+            @"ui_flow": @"界面 · 多步流程",
+            @"ui_run": @"界面 · 运行例程",
+            @"ui_shot": @"界面 · 截图",
+        };
+    });
+    return m;
+}
+
+static NSString *SBActionTitle(NSString *key) {
+    return SBActionTitles()[key] ?: @"AI 指令";
+}
+
+
 #pragma mark - 星期多选页
 
 @interface SBDaysPickController : UITableViewController
@@ -71,9 +163,12 @@
 @property (nonatomic, strong) NSMutableArray *days;    // 1=周一 … 7=周日，空=每天
 @property (nonatomic, assign) NSInteger everyMinutes;
 @property (nonatomic, strong) NSString *eventName;
+@property (nonatomic, assign) NSInteger eventLevel;    // battery_low 的阈值，默认 20
+@property (nonatomic, strong) NSString *eventApp;      // app_enter/leave/notif 的 bundle，空=任意
 
-@property (nonatomic, strong) NSString *actionType;    // prompt / open_app / url / shortcut / ui
+@property (nonatomic, strong) NSString *actionType;    // prompt / open_app / url / shortcut / ui_xxx
 @property (nonatomic, strong) NSString *actionParam;
+@property (nonatomic, strong) NSString *actionApp;     // 界面动作里可选的限定 App
 
 @property (nonatomic, strong) UITextField *nameField;
 @property (nonatomic, strong) UIDatePicker *timePicker;
@@ -120,6 +215,8 @@
 
     self.everyMinutes = t[@"every"] ? MAX(1, [t[@"every"] integerValue] / 60) : 10;
     self.eventName = [t[@"name"] isKindOfClass:[NSString class]] ? t[@"name"] : @"unlock";
+    self.eventLevel = t[@"level"] ? MAX(1, [t[@"level"] integerValue]) : 20;
+    self.eventApp = [t[@"app"] isKindOfClass:[NSString class]] ? t[@"app"] : @"";
 
     // 动作
     NSDictionary *a = [self.job[@"action"] isKindOfClass:[NSDictionary class]] ? self.job[@"action"] : nil;
@@ -127,8 +224,38 @@
     if ([at2 isEqualToString:@"open_app"])      { self.actionType = @"open_app"; self.actionParam = a[@"bundle"] ?: @""; }
     else if ([at2 isEqualToString:@"url"])      { self.actionType = @"url"; self.actionParam = a[@"url"] ?: @""; }
     else if ([at2 isEqualToString:@"shortcut"]) { self.actionType = @"shortcut"; self.actionParam = a[@"name"] ?: @""; }
-    else if ([at2 isEqualToString:@"ui"] || [at2 isEqualToString:@"act"])
-                                                { self.actionType = @"ui"; self.actionParam = a[@"do"] ?: @""; }
+    else if ([at2 isEqualToString:@"ui"] || [at2 isEqualToString:@"act"]) {
+        NSString *v = [a[@"verb"] isKindOfClass:[NSString class]] ? a[@"verb"] : @"";
+        if (!v.length) {
+            self.actionType = @"ui_do";
+            self.actionParam = a[@"do"] ?: @"";
+        } else if ([v isEqualToString:@"tap"]) {
+            self.actionType = @"ui_tap";
+            self.actionParam = a[@"text"] ?: @"";
+            self.actionApp = a[@"app"] ?: @"";
+        } else if ([v isEqualToString:@"tapxy"]) {
+            self.actionType = @"ui_tapxy";
+            self.actionParam = [NSString stringWithFormat:@"%@,%@", a[@"x"] ?: @0, a[@"y"] ?: @0];
+        } else if ([v isEqualToString:@"swipe"]) {
+            self.actionType = @"ui_swipe";
+            self.actionParam = [NSString stringWithFormat:@"%@,%@,%@,%@",
+                                a[@"x"] ?: @0, a[@"y"] ?: @0, a[@"x2"] ?: @0, a[@"y2"] ?: @0];
+        } else if ([v isEqualToString:@"act"] || [v isEqualToString:@"search"]) {
+            self.actionType = [@"ui_" stringByAppendingString:v];
+            self.actionApp = a[@"app"] ?: @"";
+            self.actionParam = a[@"text"] ?: @"";
+        } else if ([v isEqualToString:@"flow"]) {
+            self.actionType = @"ui_flow";
+            NSArray *st = [a[@"steps"] isKindOfClass:[NSArray class]] ? a[@"steps"] : @[];
+            self.actionParam = [st componentsJoinedByString:@"\n"];
+        } else if ([v isEqualToString:@"run"]) {
+            self.actionType = @"ui_run";
+            self.actionParam = a[@"name"] ?: @"";
+        } else {
+            self.actionType = [@"ui_" stringByAppendingString:v];   // back / home / shot
+            self.actionParam = @"";
+        }
+    }
     else                                        { self.actionType = @"prompt"; self.actionParam = a[@"text"] ?: (self.job[@"prompt"] ?: @""); }
 }
 
@@ -156,7 +283,10 @@
         if (self.triggerMode == 1) return 3 + 1;      // + 间隔
         return 3 + 1;                                 // + 事件
     }
-    if (section == 3) return 2;                       // 动作分类 + 参数
+    if (section == 3) {                               // 动作分类 + 参数 (+ 限定 App)
+        if (![self sbActionNeedsParam]) return 1;
+        return [self sbActionNeedsApp] ? 3 : 2;
+    }
     return self.job[@"id"] ? 2 : 0;                   // 立即运行 / 删除
 }
 
@@ -171,7 +301,8 @@
 
 - (NSString *)tableView:(UITableView *)tv titleForFooterInSection:(NSInteger)section {
     if (section == 2) {
-        return @"时间与重复跟系统闹钟一致：滚轮选时刻，「重复」里选周几，不选就是每天。";
+        return @"时间与重复跟系统闹钟一致：滚轮选时刻，「重复」里选周几，不选就是每天。"
+               @"事件由 SpringBoard 统一采样；「收到 App 通知」不填 bundle 就是任意 App。";
     }
     if (section == 3) {
         return @"动作由 sbd 下发给 SpringBoard 执行；快捷指令走系统的 shortcuts:// 协议，"
@@ -261,20 +392,37 @@
         }
 
         // 系统事件
-        NSString *val = [self.eventName isEqualToString:@"wifi"] ? @"连接 Wi-Fi" : @"解锁设备";
-        return SBCardCell(@"事件", nil, val, SBTileImage(SBTileGreen, @"wifi"), YES);
+        NSString *val = SBEventTitle(self.eventName);
+        NSString *sym = @"bolt.fill";
+        if ([self.eventName hasPrefix:@"wifi"]) sym = @"wifi";
+        else if ([self.eventName hasPrefix:@"bt"]) sym = @"dot.radiowaves.left.and.right";
+        else if ([self.eventName hasPrefix:@"lock"] || [self.eventName isEqualToString:@"unlock"]) sym = @"lock.open";
+        else if ([self.eventName hasPrefix:@"screen"]) sym = @"display";
+        else if ([self.eventName hasPrefix:@"charging"] || [self.eventName isEqualToString:@"unplug"]) sym = @"bolt.fill";
+        else if ([self.eventName hasPrefix:@"battery"] || [self.eventName hasPrefix:@"lowpower"]) sym = @"battery.25";
+        else if ([self.eventName hasPrefix:@"headphone"]) sym = @"headphones";
+        else if ([self.eventName hasPrefix:@"silent"]) sym = @"bell.slash";
+        else if ([self.eventName hasPrefix:@"app"]) sym = @"app.badge";
+        else if ([self.eventName isEqualToString:@"notif"]) sym = @"bell.badge";
+        NSString *sub = nil;
+        if (SBEventNeedsLevel(self.eventName))
+            sub = [NSString stringWithFormat:@"低于 %ld%%", (long)self.eventLevel];
+        else if (SBEventNeedsApp(self.eventName))
+            sub = self.eventApp.length ? self.eventApp : @"任意 App";
+        return SBCardCell(@"事件", sub, val, SBTileImage(SBTileGreen, sym), YES);
     }
 
     if (sec == 3) {
         if (row == 0) {
-            NSArray *names = @[@"AI 指令", @"打开 App", @"打开链接", @"运行快捷指令", @"界面动作"];
-            NSArray *keys = @[@"prompt", @"open_app", @"url", @"shortcut", @"ui"];
-            NSUInteger idx = [keys indexOfObject:self.actionType];
-            NSString *shown = idx == NSNotFound ? @"AI 指令" : names[idx];
-            return SBCardCell(@"动作类型", nil, shown, SBTileImage(SBTilePurple, @"square.stack"), YES);
+            return SBCardCell(@"动作类型", nil, SBActionTitle(self.actionType),
+                              SBTileImage(SBTilePurple, @"square.stack"), YES);
         }
-        NSString *val = self.actionParam.length ? self.actionParam : @"未填写";
-        return SBCardCell([self sbParamTitle], nil, val, SBTileImage(SBTileGray, @"text.cursor"), YES);
+        if (row == 1) {
+            NSString *val = self.actionParam.length ? self.actionParam : @"未填写";
+            return SBCardCell([self sbParamTitle], nil, val, SBTileImage(SBTileGray, @"text.cursor"), YES);
+        }
+        NSString *appVal = self.actionApp.length ? self.actionApp : @"不限";
+        return SBCardCell(@"限定 App", nil, appVal, SBTileImage(SBTileBlue, @"app"), YES);
     }
 
     if (sec == 4) {
@@ -320,7 +468,8 @@
 
     if (sec == 3) {
         if (row == 0) { [self sbPickActionType]; return; }
-        [self sbAskParam];
+        if (row == 1) { [self sbAskParam]; return; }
+        [self sbAskActionApp];
         return;
     }
 
@@ -393,42 +542,16 @@
 }
 
 - (void)sbPickEvent {
+    __weak typeof(self) weakSelf = self;
     UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"系统事件"
-                                                               message:nil
+                                                               message:@"先选分类"
                                                         preferredStyle:UIAlertControllerStyleActionSheet];
-    __weak typeof(self) weakSelf = self;
-    [ac addAction:[UIAlertAction actionWithTitle:@"解锁设备" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        weakSelf.eventName = @"unlock";
-        [weakSelf.tableView reloadSections:[NSIndexSet indexSetWithIndex:2]
-                         withRowAnimation:UITableViewRowAnimationNone];
-    }]];
-    [ac addAction:[UIAlertAction actionWithTitle:@"连接 Wi-Fi" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-        weakSelf.eventName = @"wifi";
-        [weakSelf.tableView reloadSections:[NSIndexSet indexSetWithIndex:2]
-                         withRowAnimation:UITableViewRowAnimationNone];
-    }]];
-    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
-    ac.popoverPresentationController.sourceView = self.view;
-    ac.popoverPresentationController.sourceRect = CGRectMake(self.view.bounds.size.width / 2,
-                                                             self.view.bounds.size.height / 2, 1, 1);
-    [self presentViewController:ac animated:YES completion:nil];
-}
-
-- (void)sbPickActionType {
-    NSArray *names = @[@"AI 指令", @"打开 App", @"打开链接", @"运行快捷指令", @"界面动作"];
-    NSArray *keys = @[@"prompt", @"open_app", @"url", @"shortcut", @"ui"];
-
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"执行动作"
-                                                               message:nil
-                                                        preferredStyle:UIAlertControllerStyleActionSheet];
-    __weak typeof(self) weakSelf = self;
-    for (NSUInteger i = 0; i < names.count; i++) {
-        NSString *key = keys[i];
-        [ac addAction:[UIAlertAction actionWithTitle:names[i] style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
-            weakSelf.actionType = key;
-            if (!weakSelf.actionParam.length) weakSelf.actionParam = @"";
-            [weakSelf.tableView reloadSections:[NSIndexSet indexSetWithIndex:3]
-                             withRowAnimation:UITableViewRowAnimationNone];
+    for (NSDictionary *g in SBEventCatalog()) {
+        NSDictionary *group = g;
+        [ac addAction:[UIAlertAction actionWithTitle:group[@"t"]
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *a) {
+            [weakSelf sbPickEventInGroup:group];
         }]];
     }
     [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
@@ -438,11 +561,169 @@
     [self presentViewController:ac animated:YES completion:nil];
 }
 
+- (void)sbPickEventInGroup:(NSDictionary *)g {
+    __weak typeof(self) weakSelf = self;
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:g[@"t"]
+                                                               message:nil
+                                                        preferredStyle:UIAlertControllerStyleActionSheet];
+    for (NSDictionary *it in g[@"items"]) {
+        NSString *n = it[@"n"];
+        [ac addAction:[UIAlertAction actionWithTitle:it[@"t"]
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *a) {
+            weakSelf.eventName = n;
+            if (SBEventNeedsLevel(n))      [weakSelf sbAskEventLevel];
+            else if (SBEventNeedsApp(n))   [weakSelf sbAskEventApp];
+            else                           [weakSelf sbReloadTriggerSection];
+        }]];
+    }
+    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    ac.popoverPresentationController.sourceView = self.view;
+    ac.popoverPresentationController.sourceRect = CGRectMake(self.view.bounds.size.width / 2,
+                                                             self.view.bounds.size.height / 2, 1, 1);
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)sbReloadTriggerSection {
+    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:2]
+                 withRowAnimation:UITableViewRowAnimationNone];
+}
+
+- (void)sbAskEventLevel {
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"电量阈值"
+                                                               message:@"电量跌到该值以下时触发（1–100）"
+                                                        preferredStyle:UIAlertControllerStyleAlert];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.keyboardType = UIKeyboardTypeNumberPad;
+        tf.text = [NSString stringWithFormat:@"%ld", (long)self.eventLevel];
+    }];
+    __weak typeof(self) weakSelf = self;
+    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"确定" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        NSInteger v = [ac.textFields.firstObject.text integerValue];
+        weakSelf.eventLevel = MIN(100, MAX(1, v));
+        [weakSelf sbReloadTriggerSection];
+    }]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)sbAskEventApp {
+    BOOL isNotif = [self.eventName isEqualToString:@"notif"];
+    UIAlertController *ac = [UIAlertController
+                            alertControllerWithTitle:isNotif ? @"哪一个 App 的通知" : @"哪一个 App"
+                                             message:isNotif ? @"填 bundle id；留空表示任意 App"
+                                                             : @"填 bundle id，例如 com.tencent.xin"
+                                      preferredStyle:UIAlertControllerStyleAlert];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.text = self.eventApp;
+        tf.placeholder = @"com.tencent.xin";
+        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        tf.autocorrectionType = UITextAutocorrectionTypeNo;
+    }];
+    __weak typeof(self) weakSelf = self;
+    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"确定" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        NSString *t = ac.textFields.firstObject.text ?: @"";
+        weakSelf.eventApp = [t stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        [weakSelf sbReloadTriggerSection];
+    }]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)sbPickActionType {
+    __weak typeof(self) weakSelf = self;
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"执行动作"
+                                                               message:@"先选大类"
+                                                        preferredStyle:UIAlertControllerStyleActionSheet];
+    for (NSString *k in @[@"prompt", @"open_app", @"url", @"shortcut"]) {
+        NSString *key = k;
+        [ac addAction:[UIAlertAction actionWithTitle:SBActionTitle(key)
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *a) { [weakSelf sbSetActionType:key]; }]];
+    }
+    [ac addAction:[UIAlertAction actionWithTitle:@"界面动作…"
+                                          style:UIAlertActionStyleDefault
+                                        handler:^(UIAlertAction *a) { [weakSelf sbPickUIAction]; }]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    ac.popoverPresentationController.sourceView = self.view;
+    ac.popoverPresentationController.sourceRect = CGRectMake(self.view.bounds.size.width / 2,
+                                                             self.view.bounds.size.height / 2, 1, 1);
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)sbPickUIAction {
+    __weak typeof(self) weakSelf = self;
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"界面动作"
+                                                               message:@"具体做什么"
+                                                        preferredStyle:UIAlertControllerStyleActionSheet];
+    NSArray *ui = @[@"ui_tap", @"ui_tapxy", @"ui_swipe", @"ui_act", @"ui_search",
+                    @"ui_back", @"ui_home", @"ui_flow", @"ui_run", @"ui_shot", @"ui_do"];
+    for (NSString *k in ui) {
+        NSString *key = k;
+        [ac addAction:[UIAlertAction actionWithTitle:SBActionTitle(key)
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *a) { [weakSelf sbSetActionType:key]; }]];
+    }
+    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    ac.popoverPresentationController.sourceView = self.view;
+    ac.popoverPresentationController.sourceRect = CGRectMake(self.view.bounds.size.width / 2,
+                                                             self.view.bounds.size.height / 2, 1, 1);
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)sbSetActionType:(NSString *)key {
+    self.actionType = key;
+    if (![self sbActionNeedsParam]) self.actionParam = @"";
+    if (![self sbActionNeedsApp]) self.actionApp = @"";
+    [self.tableView reloadSections:[NSIndexSet indexSetWithIndex:3]
+                 withRowAnimation:UITableViewRowAnimationNone];
+}
+
+- (BOOL)sbActionNeedsParam {
+    return !([self.actionType isEqualToString:@"ui_back"] ||
+             [self.actionType isEqualToString:@"ui_home"] ||
+             [self.actionType isEqualToString:@"ui_shot"]);
+}
+
+- (BOOL)sbActionNeedsApp {
+    return ([self.actionType isEqualToString:@"ui_tap"] ||
+            [self.actionType isEqualToString:@"ui_act"] ||
+            [self.actionType isEqualToString:@"ui_search"]);
+}
+
+- (void)sbAskActionApp {
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"限定 App"
+                                                               message:@"只在某个 App 里做，留空表示不限"
+                                                        preferredStyle:UIAlertControllerStyleAlert];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.text = self.actionApp;
+        tf.placeholder = @"com.apple.Preferences";
+        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        tf.autocorrectionType = UITextAutocorrectionTypeNo;
+    }];
+    __weak typeof(self) weakSelf = self;
+    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"确定" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        NSString *t = ac.textFields.firstObject.text ?: @"";
+        weakSelf.actionApp = [t stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        [weakSelf.tableView reloadSections:[NSIndexSet indexSetWithIndex:3]
+                         withRowAnimation:UITableViewRowAnimationNone];
+    }]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
 - (NSString *)sbParamTitle {
     if ([self.actionType isEqualToString:@"open_app"]) return @"Bundle ID";
     if ([self.actionType isEqualToString:@"url"]) return @"链接";
     if ([self.actionType isEqualToString:@"shortcut"]) return @"快捷指令名称";
-    if ([self.actionType isEqualToString:@"ui"]) return @"操作描述";
+    if ([self.actionType isEqualToString:@"ui_do"]) return @"操作描述";
+    if ([self.actionType isEqualToString:@"ui_tap"]) return @"要点击的文字";
+    if ([self.actionType isEqualToString:@"ui_tapxy"]) return @"坐标";
+    if ([self.actionType isEqualToString:@"ui_swipe"]) return @"起终点";
+    if ([self.actionType isEqualToString:@"ui_act"]) return @"要找的文字";
+    if ([self.actionType isEqualToString:@"ui_search"]) return @"搜索词";
+    if ([self.actionType isEqualToString:@"ui_flow"]) return @"步骤";
+    if ([self.actionType isEqualToString:@"ui_run"]) return @"例程名";
     return @"指令内容";
 }
 
@@ -450,7 +731,14 @@
     if ([self.actionType isEqualToString:@"open_app"]) return @"例如 com.tencent.xin";
     if ([self.actionType isEqualToString:@"url"]) return @"例如 shortcuts:// 或 https://…";
     if ([self.actionType isEqualToString:@"shortcut"]) return @"要和「快捷指令」里的名字完全一致";
-    if ([self.actionType isEqualToString:@"ui"]) return @"例如：打开设置，点蓝牙";
+    if ([self.actionType isEqualToString:@"ui_do"]) return @"例如：打开设置，点蓝牙";
+    if ([self.actionType isEqualToString:@"ui_tap"]) return @"屏幕上出现这个词就点它";
+    if ([self.actionType isEqualToString:@"ui_tapxy"]) return @"x,y，例如 215,466";
+    if ([self.actionType isEqualToString:@"ui_swipe"]) return @"x1,y1,x2,y2，例如 215,700,215,300";
+    if ([self.actionType isEqualToString:@"ui_act"]) return @"配合「限定 App」定位到具体入口";
+    if ([self.actionType isEqualToString:@"ui_search"]) return @"在 App 的搜索框里输入";
+    if ([self.actionType isEqualToString:@"ui_flow"]) return @"每行一步，例如：open 设置 / act 设置 无线局域网";
+    if ([self.actionType isEqualToString:@"ui_run"]) return @"已经保存过的例程名";
     return @"例如：把今天的天气播报一遍";
 }
 
@@ -480,7 +768,10 @@
     if (!name.length) { if (errText) *errText = @"名称不能为空。"; return nil; }
 
     NSString *param = [self.actionParam stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    if (!param.length) { if (errText) *errText = @"动作参数不能为空。"; return nil; }
+    if ([self sbActionNeedsParam] && !param.length) {
+        if (errText) *errText = @"动作参数不能为空。";
+        return nil;
+    }
 
     NSMutableDictionary *trigger = [NSMutableDictionary dictionary];
     if (self.triggerMode == 0) {
@@ -497,6 +788,8 @@
     } else {
         trigger[@"type"] = @"event";
         trigger[@"name"] = self.eventName ?: @"unlock";
+        if (SBEventNeedsLevel(self.eventName)) trigger[@"level"] = @(MAX(1, self.eventLevel));
+        if (SBEventNeedsApp(self.eventName) && self.eventApp.length) trigger[@"app"] = self.eventApp;
     }
 
     NSMutableDictionary *action = [NSMutableDictionary dictionary];
@@ -509,9 +802,44 @@
     } else if ([self.actionType isEqualToString:@"shortcut"]) {
         action[@"type"] = @"shortcut";
         action[@"name"] = param;
-    } else if ([self.actionType isEqualToString:@"ui"]) {
+    } else if ([self.actionType hasPrefix:@"ui_"]) {
+        NSString *verb = [self.actionType substringFromIndex:3];
         action[@"type"] = @"ui";
-        action[@"do"] = param;
+        if ([verb isEqualToString:@"do"]) {
+            action[@"do"] = param;
+        } else if ([verb isEqualToString:@"tapxy"]) {
+            NSArray *p = [param componentsSeparatedByString:@","];
+            if (p.count < 2) { if (errText) *errText = @"坐标要写成 x,y。"; return nil; }
+            action[@"verb"] = @"tapxy";
+            action[@"x"] = @([p[0] doubleValue]);
+            action[@"y"] = @([p[1] doubleValue]);
+        } else if ([verb isEqualToString:@"swipe"]) {
+            NSArray *p = [param componentsSeparatedByString:@","];
+            if (p.count < 4) { if (errText) *errText = @"起终点要写成 x1,y1,x2,y2。"; return nil; }
+            action[@"verb"] = @"swipe";
+            action[@"x"] = @([p[0] doubleValue]);
+            action[@"y"] = @([p[1] doubleValue]);
+            action[@"x2"] = @([p[2] doubleValue]);
+            action[@"y2"] = @([p[3] doubleValue]);
+        } else if ([verb isEqualToString:@"flow"]) {
+            NSMutableArray *steps = [NSMutableArray array];
+            for (NSString *line in [param componentsSeparatedByString:@"\n"]) {
+                NSString *s = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                if (s.length) [steps addObject:s];
+            }
+            if (!steps.count) { if (errText) *errText = @"多步流程至少要写一行。"; return nil; }
+            action[@"verb"] = @"flow";
+            action[@"steps"] = steps;
+        } else if ([verb isEqualToString:@"run"]) {
+            action[@"verb"] = @"run";
+            action[@"name"] = param;
+        } else {
+            action[@"verb"] = verb;
+            if ([verb isEqualToString:@"tap"] || [verb isEqualToString:@"act"] || [verb isEqualToString:@"search"]) {
+                if (param.length) action[@"text"] = param;
+                if (self.actionApp.length) action[@"app"] = self.actionApp;
+            }
+        }
     } else {
         action[@"type"] = @"prompt";
         action[@"text"] = param;
