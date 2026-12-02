@@ -2457,8 +2457,10 @@ static void SBBoot(void) {
             // dlopen + NSBundle load，把原始错误写进 sb.log，然后照旧立刻返回 ——
             // 不跑任何 hook、不起 serve/events，避免两个进程抢同一个 socket 与 agent.cmd。
             if (pn && !strcmp(pn, "Preferences")) {
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3 * NSEC_PER_SEC)),
-                               dispatch_get_main_queue(), ^{
+                // 1.8.176：同步执行，不排到主队列。实测锁屏下设置进程一起来就被挂起，
+                // dispatch_after 3 秒永远等不到，自检一行都出不来。constructor 里直接
+                // dlopen 是常见做法，只读、不改状态，最坏也就是这次探测失败。
+                {
                     const char *bp = "/Library/PreferenceBundles/SiriBridgePrefs.bundle";
                     void *h = dlopen(bp, RTLD_LAZY);
                     const char *e1 = h ? NULL : dlerror();
@@ -2480,7 +2482,7 @@ static void SBBoot(void) {
                     SBLogSync("PREFVIEW bundles=<%s> loader=<%s>",
                               bun ? [[bun componentsJoinedByString:@","] UTF8String] : "nil",
                               lod ? [[lod componentsJoinedByString:@","] UTF8String] : "nil");
-                });
+                }
             }
             char b[192];
             struct timeval tv;
