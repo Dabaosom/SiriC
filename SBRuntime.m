@@ -10,6 +10,7 @@
 #include <stdlib.h>
 #include <unistd.h>
 #include <sys/stat.h>
+#include <dlfcn.h>
 
 // 1.8.130：给 input_text 用的「截图 + OCR」原子操作。
 // 输入框的编辑菜单是浮层，必须现拍一张才能看清「粘贴」在哪。
@@ -921,6 +922,34 @@ int SBRunTool(const char *name, const char *argsJson, int taskId, char *out, int
         else
             snprintf(res, sizeof res, "{\"id\":\"%s\",\"ok\":true}", jid);
         rtOut(out, sz, taskId, "success", res, NULL, NULL);
+        return 1;
+    }
+
+    // 诊断：为什么某个 bundle 加载不了。只读，不改任何状态。
+    // 用 dlopen + NSBundle 两条路各试一次，把真实错误字符串带回给调用方。
+    if (!strcmp(name, "bundle_probe")) {
+        char path[256] = { 0 };
+        rtJsonStr(argsJson, "path", path, (int)sizeof path);
+        if (!path[0]) {
+            rtOut(out, sz, taskId, "failed", NULL, "BAD_ARGS", "需要 path");
+            return 0;
+        }
+        void *h = dlopen(path, RTLD_LAZY);
+        const char *e1 = h ? NULL : dlerror();
+        NSError *berr = nil;
+        NSBundle *b = [NSBundle bundleWithPath:[NSString stringWithUTF8String:path]];
+        BOOL bl = b ? [b loadAndReturnError:&berr] : NO;
+        Class cls = objc_getClass("SBPrefRootListController");
+        char e1s[400] = { 0 }, e2s[400] = { 0 };
+        rtEsc(e1 ? e1 : "", e1s, (int)sizeof e1s);
+        rtEsc(berr ? [[berr localizedDescription] UTF8String] : "", e2s, (int)sizeof e2s);
+        char info[1400] = { 0 };
+        snprintf(info, sizeof info,
+                 "{\"dlopen\":%d,\"dlerr\":\"%s\",\"bundle\":%d,\"bload\":%d,\"berr\":\"%s\",\"cls\":%d}",
+                 h ? 1 : 0, e1s, b ? 1 : 0, bl ? 1 : 0, e2s, cls ? 1 : 0);
+        SBLogSync("RT bundle_probe %s -> dlopen=%d bload=%d cls=%d err=%s | %s",
+                  path, h ? 1 : 0, bl ? 1 : 0, cls ? 1 : 0, e1s, e2s);
+        rtOut(out, sz, taskId, "success", info, NULL, NULL);
         return 1;
     }
 
