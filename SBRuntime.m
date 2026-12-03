@@ -762,8 +762,9 @@ int SBRunTool(const char *name, const char *argsJson, int taskId, char *out, int
     if (!strcmp(name, "job_create")) {
         char nm[128] = { 0 }, when[24] = { 0 }, at[24] = { 0 }, ev[24] = { 0 };
         char doText[600] = { 0 }, bundle[160] = { 0 };
-        char nesc[300] = { 0 }, desc2[1400] = { 0 }, jesc[1400] = { 0 };
-        char req[2600], resp[6144], res[512];
+        char nesc[300] = { 0 }, desc2[1400] = { 0 }, jesc[1700] = { 0 };
+        char stepsRaw[1200] = { 0 };
+        char req[4096], resp[6144], res[512];
 
         rtJsonStr(argsJson, "name", nm, (int)sizeof nm);
         rtJsonStr(argsJson, "when", when, (int)sizeof when);
@@ -774,10 +775,38 @@ int SBRunTool(const char *name, const char *argsJson, int taskId, char *out, int
         int every = rtJsonInt(argsJson, "every", 0);
         int maxRuns = rtJsonInt(argsJson, "maxRuns", 0);
 
+        // 1.8.188：多步。steps 是字符串数组 ["open 微信","wait 2","act 微信 搜索"]，
+        // 这里只做原文搬运，不改写——改写成对象反而会把 daemon 那层搞复杂。
+        // 生成的 action 是 {"type":"ui","verb":"flow","steps":[...]}，
+        // daemon 原样透传给 SpringBoard 的 SBUiExec，daemon 侧零改动。
+        {
+            const char *sp = strstr(argsJson, "\"steps\"");
+            if (sp) {
+                const char *p = strchr(sp, ':');
+                if (p && (p = strchr(p, '[')) != NULL) {
+                    int depth = 0, inStr = 0;
+                    const char *q = p, *end = NULL;
+                    for (; *q; q++) {
+                        if (*q == '"' && (q == p || q[-1] != '\\')) inStr = !inStr;
+                        if (inStr) continue;
+                        if (*q == '[') depth++;
+                        else if (*q == ']') { depth--; if (depth == 0) { end = q; break; } }
+                    }
+                    if (end) {
+                        int len = (int)(end - p + 1);
+                        if (len > 0 && len < (int)sizeof stepsRaw) {
+                            memcpy(stepsRaw, p, (size_t)len);
+                            stepsRaw[len] = 0;
+                        }
+                    }
+                }
+            }
+        }
+
         if (!nm[0]) snprintf(nm, sizeof nm, "语音任务");
-        if (!doText[0] && !bundle[0]) {
+        if (!doText[0] && !bundle[0] && !stepsRaw[0]) {
             rtOut(out, sz, taskId, "failed", NULL, "BAD_ARGS",
-                  "do 和 open 至少要给一个：do 交给 AI 执行，open 直接打开 App");
+                  "do、open、steps 至少要给一个：open 直接开 App，steps 按顺序走多步，do 交给 AI");
             return 0;
         }
 
@@ -793,8 +822,11 @@ int SBRunTool(const char *name, const char *argsJson, int taskId, char *out, int
             snprintf(desc2, sizeof desc2, "{\"type\":\"daily\",\"at\":\"%s\"}", at);
         }
 
-        // 动作：open 优先（不花钱、不依赖网络），否则交给 Agent 的 do
-        if (bundle[0]) {
+        // 动作优先级：steps（多步）> open（单步开 App）> do（交给 Agent）
+        if (stepsRaw[0]) {
+            snprintf(jesc, sizeof jesc,
+                     "{\"type\":\"ui\",\"verb\":\"flow\",\"steps\":%s}", stepsRaw);
+        } else if (bundle[0]) {
             char besc[400];
             rtEsc(bundle, besc, (int)sizeof besc);
             snprintf(jesc, sizeof jesc, "{\"type\":\"open_app\",\"bundle\":\"%s\"}", besc);

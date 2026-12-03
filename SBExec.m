@@ -28,6 +28,28 @@ static void exSleepMs(int ms) {
     nanosleep(&ts, NULL);
 }
 
+// 1.8.188：把文本塞进 out 的 JSON 字符串前先转义。
+// 之前所有 "app":"%s" 都是裸拼，遇到用户的引号/反斜杠/换行会把 JSON 打断，
+// 上游（daemon 手写括号配对）就会读错一层。新增的 say/input 回显走这里。
+static void exEscJson(const char *in, char *out, int sz) {
+    int n = 0;
+    out[0] = 0;
+    if (!in) return;
+    for (const unsigned char *p = (const unsigned char *)in; *p && n < sz - 8; p++) {
+        switch (*p) {
+            case '"':  out[n++] = '\\'; out[n++] = '"';  break;
+            case '\\': out[n++] = '\\'; out[n++] = '\\'; break;
+            case '\n': out[n++] = '\\'; out[n++] = 'n';  break;
+            case '\r': out[n++] = '\\'; out[n++] = 'r';  break;
+            case '\t': out[n++] = '\\'; out[n++] = 't';  break;
+            default:
+                if (*p < 0x20) { n += snprintf(out + n, (size_t)(sz - n), "\\u%04x", *p); }
+                else out[n++] = (char)*p;
+        }
+    }
+    out[n] = 0;
+}
+
 static int exReadFile(const char *path, char *buf, int sz) {
     buf[0] = 0;
     FILE *f = fopen(path, "r");
@@ -740,6 +762,11 @@ static void exNormVerb(const char *v, char *out, int sz) {
         {"重放", "run"}, {"执行步骤", "run"}, {"跑一遍", "run"},
         {"我会哪些", "routines"}, {"会哪些", "routines"},
         {"等一下", "sleep"}, {"等待", "sleep"},
+        // 1.8.188：多步自动化里「不碰触摸」的几类步骤也得能被中文说出来
+        {"播报", "say"}, {"念", "say"}, {"说出来", "say"},
+        {"打开链接", "url"}, {"访问", "url"}, {"跳转", "url"},
+        {"输入", "input"}, {"填写", "input"},
+        {"交给ai", "do"}, {"问ai", "do"},
     };
     out[0] = 0;
     if (!v) return;
@@ -776,7 +803,7 @@ static int exRunFlow(const char *stepsCsv, char *out, int sz) {
 }
 
 static int exRunStep(const char *step, char *out, int sz) {
-    char work[256], verb[40], rest[200];
+    char work[640], verb[40], rest[560];
     snprintf(work, sizeof work, "%s", step ? step : "");
     char *p = work;
     while (*p == ' ') p++;
@@ -808,6 +835,52 @@ static int exRunStep(const char *step, char *out, int sz) {
     if (!strcmp(verb, "sleep")) {
         exSleepMs(atoi(rest));
         snprintf(out, (size_t)sz, "{\"ok\":1,\"slept\":%d}", atoi(rest));
+        return 0;
+    }
+    // 1.8.188：多步自动化的四类「非触摸」步骤。
+    // 以前 flow 只能 open / tap / act / 手势，配出来的多步有一半跑不了；
+    // 这四个补齐后，daemon 侧不需要任何改动，界面把步骤拼成字符串就够。
+    if (!strcmp(verb, "wait")) {
+        double s = atof(rest);
+        if (s < 0) s = 0;
+        if (s > 120) s = 120;                  // 单步上限 2 分钟，别把连接占死
+        exSleepMs((int)(s * 1000.0));
+        snprintf(out, (size_t)sz, "{\"ok\":1,\"waited\":%.1f}", s);
+        return 0;
+    }
+    if (!strcmp(verb, "url")) {
+        if (!rest[0]) { exSet(out, sz, "{\"ok\":0,\"err\":\"need-url\"}"); return 0; }
+        int rc = SBOpenURLString(rest);
+        char esc[600];
+        exEscJson(rest, esc, (int)sizeof esc);
+        snprintf(out, (size_t)sz, "{\"ok\":%d,\"url\":\"%s\"}", rc ? 1 : 0, esc);
+        return 0;
+    }
+    if (!strcmp(verb, "say")) {
+        if (!rest[0]) { exSet(out, sz, "{\"ok\":0,\"err\":\"need-text\"}"); return 0; }
+        SBTTSSpeak(rest);
+        char esc[600];
+        exEscJson(rest, esc, (int)sizeof esc);
+        snprintf(out, (size_t)sz, "{\"ok\":1,\"say\":\"%s\"}", esc);
+        return 0;
+    }
+    if (!strcmp(verb, "do")) {
+        if (!rest[0]) { exSet(out, sz, "{\"ok\":0,\"err\":\"need-text\"}"); return 0; }
+        return exRunDo(rest, out, sz);
+    }
+    if (!strcmp(verb, "input")) {
+        char iapp[96], itxt[200];
+        iapp[0] = itxt[0] = 0;
+        sscanf(rest, "%95s %199[^\n]", iapp, itxt);
+        char *t = itxt;
+        while (*t == ' ') t++;
+        if (!iapp[0] || !t[0]) { exSet(out, sz, "{\"ok\":0,\"err\":\"need-app-and-text\"}"); return 0; }
+        char cmd[400];
+        snprintf(cmd, sizeof cmd, "settext %s %s", iapp, t);
+        SBAxisExec(cmd);
+        char esc[600];
+        exEscJson(t, esc, (int)sizeof esc);
+        snprintf(out, (size_t)sz, "{\"ok\":1,\"input\":\"%s\",\"app\":\"%s\"}", esc, iapp);
         return 0;
     }
     // 1.8.44：flow / run 里同样支持语义手势
@@ -1254,6 +1327,42 @@ int SBUiExec(const char *json, char *out, int outSz) {
             return 0;
         }
         exRunFlow(steps, out, outSz);
+        return 0;
+    }
+
+    // 1.8.188：顶层也支持「不碰触摸」的四类动作。单步任务和界面里的手动测试都走这里。
+    if (!strcmp(verb, "wait")) {
+        if (ms < 0) ms = 0;
+        if (ms > 120000) ms = 120000;
+        exSleepMs((int)ms);
+        snprintf(out, (size_t)outSz, "{\"ok\":1,\"waited_ms\":%d}", (int)ms);
+        return 0;
+    }
+    if (!strcmp(verb, "url")) {
+        char u[512];
+        u[0] = 0;
+        if (!exJsonStr(json, "url", u, sizeof u) || !u[0]) snprintf(u, sizeof u, "%s", text);
+        if (!u[0]) { exSet(out, outSz, "{\"ok\":0,\"err\":\"need-url\"}"); return 0; }
+        int rc = SBOpenURLString(u);
+        char esc[600];
+        exEscJson(u, esc, (int)sizeof esc);
+        snprintf(out, (size_t)outSz, "{\"ok\":%d,\"url\":\"%s\"}", rc ? 1 : 0, esc);
+        return 0;
+    }
+    if (!strcmp(verb, "say")) {
+        if (!text[0]) { exSet(out, outSz, "{\"ok\":0,\"err\":\"need-text\"}"); return 0; }
+        SBTTSSpeak(text);
+        snprintf(out, (size_t)outSz, "{\"ok\":1,\"said\":1}");
+        return 0;
+    }
+    if (!strcmp(verb, "input")) {
+        if (!text[0]) { exSet(out, outSz, "{\"ok\":0,\"err\":\"need-text\"}"); return 0; }
+        char cmd[400];
+        snprintf(cmd, sizeof cmd, "settext %s %s", app, text);
+        SBAxisExec(cmd);
+        char esc[600];
+        exEscJson(text, esc, (int)sizeof esc);
+        snprintf(out, (size_t)outSz, "{\"ok\":1,\"input\":\"%s\"}", esc);
         return 0;
     }
 
