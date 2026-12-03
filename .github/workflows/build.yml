@@ -39,6 +39,12 @@ jobs:
           make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide DEBUG=0
           ls -la packages/
 
+      - name: Build AODCompat package
+        working-directory: aodcompat
+        run: |
+          make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide DEBUG=0
+          ls -la packages/
+
       - name: Build automation daemon package
         working-directory: sbd
         run: |
@@ -53,6 +59,7 @@ jobs:
             sbapp/packages/*.deb
             sbprobe/packages/*.deb
             sbd/packages/*.deb
+            aodcompat/packages/*.deb
 
   # 设置 bundle 单独在 macOS 上构建。
   # 原因：Preferences 进程只认真 arm64e（cpusubtype 0x80000002），

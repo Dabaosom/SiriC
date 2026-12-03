@@ -1,0 +1,9 @@
+Package: com.doubao.aodcompat
+Name: AODCompat
+Version: 1.0.0
+Architecture: iphoneos-arm64e
+Description: Restore -[BBBulletin sectionInfo] for AODShortLook on iOS 17
+Maintainer: doubao
+Author: doubao
+Section: Tweaks
+Depends: mobilesubstrate
