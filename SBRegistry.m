@@ -88,8 +88,12 @@ void SBRegBoot(void) {
     // 文档 Phase 5 的「视觉定位」。findq 只能按 label 匹配，第三方 App 里大量元素没 label，
     // 所以补一条看画面认字的路径：截图 → 识别文字 → 给坐标，之后接 tap_screen 点下去。
     // 纯本地，零网络，返回的 x/y 与 find_element 同一套点坐标口径。
+    // 1.8.190 诊断：SpringBoard 在 tap_screen 之后不再写日志，这里打点确认
+    // 到底是卡在 ocr_screen 的注册里，还是日志本身停了。
+    SBLogSync("REG probe A");
     SBRegAdd("ocr_screen", "截取屏幕并识别上面的文字，返回每段文字的内容、置信度和屏幕坐标（点）。当 find_element 在某个 App 里找不到元素时，用它看界面上到底有什么",
         "{\"type\":\"object\",\"properties\":{\"max\":{\"type\":\"integer\",\"description\":\"最多返回多少条文字，默认14\"},\"reuse\":{\"type\":\"boolean\",\"description\":\"true 表示复用刚刚截图的结果，不再重新截屏，可省约300毫秒\"}}}");
+    SBLogSync("REG probe B");
     // 第五个能力：写剪贴板。
     // 只提供原子能力，不替 AI 决定怎么粘贴。1.8.130 把整套粘帖塞进一个工具失败过，
     // 原因是输入框聚焦后位置会变，工具内部猜位置必错，而 AI 看不到中间过程无法纠正。
