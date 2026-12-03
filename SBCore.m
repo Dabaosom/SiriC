@@ -2444,7 +2444,6 @@ static int sbProbeRequested(void) {
     return access(SB_HOME_DIR "/dumpcls", F_OK) == 0;
 }
 
-__attribute__((constructor))
 // 1.8.191：崩溃取证。
 // SpringBoard 主队列里的 block 抛出未捕获的 ObjC 异常时，系统只会
 // __objc_terminate → abort，ips 里那 20 帧在 unwind 阶段就被清干净了，
@@ -2490,6 +2489,7 @@ static void sbUncaughtHandler(NSException *e) {
     }
 }
 
+__attribute__((constructor))
 static void SBBoot(void) {
     // 1.8.90：注入探针。SiriBridge.plist 现在多了 assistantd 这条 filter，
     // 用来验证 RootHide 能不能把 dylib 注进 Siri 的 daemon。
