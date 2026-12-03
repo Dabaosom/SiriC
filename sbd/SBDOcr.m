@@ -145,7 +145,7 @@ static int ocrRun(const char *jpgPath, int ptW, int ptH, int maxItems, char *jso
                 SBDOcrLog("OCR raw %zux%zu", iw, ih);
                 size_t side = iw > ih ? iw : ih;
                 double sc = 1.0;
-                if (side > (size_t)1864) sc = 1864.0 / (double)side;
+                if (side > (size_t)1200) sc = 1200.0 / (double)side;
                 size_t tw = (size_t)((double)iw * sc), th = (size_t)((double)ih * sc);
                 if (tw < 1) tw = 1;
                 if (th < 1) th = 1;
@@ -187,6 +187,7 @@ static int ocrRun(const char *jpgPath, int ptW, int ptH, int maxItems, char *jso
             snprintf(json, jsonSz, "{\"count\":0,\"items\":[],\"error\":\"HANDLER_INIT_FAILED\"}");
             return 0;
         }
+        SBDOcrLog("OCR handler=%p", (void *)handler);
 
         id req = ((id (*)(id, SEL))objc_msgSend)(
                     ((id (*)(id, SEL))objc_msgSend)((id)RC, sel_registerName("alloc")),
@@ -199,8 +200,11 @@ static int ocrRun(const char *jpgPath, int ptW, int ptH, int maxItems, char *jso
             return 0;
         }
 
-        // 0 = accurate，1 = fast。accurate 慢一些但中文准得多。
-        ((void (*)(id, SEL, long))objc_msgSend)(req, sel_registerName("setRecognitionLevel:"), 0);
+        // 0 = accurate，1 = fast。
+        // daemon 是 user/501 的 LaunchDaemon，per-process 内存限额比 App 紧得多：
+        // accurate 的中文模型一加载就 JETSAM_REASON_MEMORY_PERPROCESSLIMIT，
+        // 整个 sbd 被 -9 掉。fast 模型小一个量级，先保证不杀进程。
+        ((void (*)(id, SEL, long))objc_msgSend)(req, sel_registerName("setRecognitionLevel:"), 1);
         ((void (*)(id, SEL, signed char))objc_msgSend)(req, sel_registerName("setUsesLanguageCorrection:"), 1);
 
         // 设置识别语言。
@@ -251,6 +255,7 @@ static int ocrRun(const char *jpgPath, int ptW, int ptH, int maxItems, char *jso
         }
 
         // ---- 4. 同步执行（performRequests:error: 是同步的）----
+        SBDOcrLog("OCR perform begin");
         id nserr = nil;
         @try {
             ((void (*)(id, SEL, id, id *))objc_msgSend)(handler,
