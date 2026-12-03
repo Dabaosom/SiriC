@@ -12,6 +12,41 @@
 #include <sys/stat.h>
 #include <dlfcn.h>
 
+// 1.8.190：OCR 已搬到 daemon（sbd）里执行，这里只负责发请求和降级。
+// 契约与原来的 SBAVisionOCR 完全一致：传 JPEG 路径，回一段 JSON，返回 1/0。
+// 为什么搬：Vision 调用链极深（SpringBoard 崩过一次 ___chkstk_darwin 栈溢出），
+// 模型首次加载的内存峰值也顶 jetsam 线。搬到 daemon 后崩也只崩自己。
+// daemon 没起来 / 超时一律返回空结果 + error，绝不让调用方卡住 ——
+// 这是方案里明确的降级承诺：OCR 可以暂时没有，但不能把桌面拖死。
+static int sbdOcrCall(const char *jpgPath, int ptW, int ptH, int maxItems, char *json, int jsonSz) {
+    if (!json || jsonSz < 128) return 0;
+    json[0] = 0;
+    if (!jpgPath || !jpgPath[0]) {
+        snprintf(json, jsonSz, "{\"count\":0,\"items\":[],\"error\":\"NO_IMAGE\"}");
+        return 0;
+    }
+    if (maxItems <= 0) maxItems = 40;
+
+    char req[1024];
+    snprintf(req, sizeof req,
+             "{\"op\":\"ocr\",\"path\":\"%s\",\"w\":%d,\"h\":%d,\"max\":%d}",
+             jpgPath, ptW, ptH, maxItems);
+
+    // 12 秒：首次 OCR 要加载模型，冷启动 1~3 秒，给足余量但仍会超时返回。
+    int ok = SBDReq(req, json, jsonSz, 12000);
+    if (!ok || !json[0]) {
+        snprintf(json, jsonSz,
+                 "{\"count\":0,\"items\":[],\"error\":\"OCR_DAEMON_UNAVAILABLE\"}");
+        SBLogSync("RT ocr: daemon unavailable");
+        return 0;
+    }
+    if (strstr(json, "\"error\"")) {
+        SBLogSync("RT ocr: daemon returned error");
+        return 0;
+    }
+    return 1;
+}
+
 // 1.8.130：给 input_text 用的「截图 + OCR」原子操作。
 // 输入框的编辑菜单是浮层，必须现拍一张才能看清「粘贴」在哪。
 static int rtShotAndOCR(char *ocrJson, int ocrSz, int maxItems) {
@@ -33,7 +68,7 @@ static int rtShotAndOCR(char *ocrJson, int ocrSz, int maxItems) {
         SBLogSync("RT rtShotAndOCR: shot timeout");
         return 0;
     }
-    return SBAVisionOCR(jpgPath, 430, 932, maxItems, ocrJson, ocrSz);
+    return sbdOcrCall(jpgPath, 430, 932, maxItems, ocrJson, ocrSz);
 }
 
 // 极简 JSON 取值：只处理一层的 "key" : "value"
@@ -607,7 +642,7 @@ int SBRunTool(const char *name, const char *argsJson, int taskId, char *out, int
         }
 
         char buf[8192];
-        int ok = SBAVisionOCR(jpgPath, 430, 932, maxItems, buf, (int)sizeof buf);
+        int ok = sbdOcrCall(jpgPath, 430, 932, maxItems, buf, (int)sizeof buf);
         // 完整结果落一份 ocr.json：日志行有长度上限，长 JSON 会被截断，
         // 而这份结果既要给 Agent，也要能事后审计，所以单独落盘。
         FILE *of = fopen(SB_HOME_DIR "/ocr.json", "w");

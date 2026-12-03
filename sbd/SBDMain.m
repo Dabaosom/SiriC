@@ -29,11 +29,16 @@
 #define SBD_HOME        "/var/mobile/Library/SiriBridge"
 #define SBD_SOCK_PATH   SBD_HOME "/sbd.sock"
 #define SBD_LOG_PATH    SBD_HOME "/sbd.log"
-#define SBD_VER         "0.5.4"
+#define SBD_VER         "0.5.5"
 
 // SBDEnv.m：sbd 侧的系统状态采样（电量/充电/低电量/蓝牙/静音/耳机）
 void SBDEnvStart(void);
 void SBDEnvStop(void);
+
+// SBDOcr.m：本地 Vision OCR 搬出 SpringBoard 后在这里执行（0.5.5）
+// 契约与原来的 SBAVisionOCR 一致：传 JPEG 路径 + 屏幕点尺寸，回一段 JSON。
+int  SBDOcrRun(const char *jpgPath, int ptW, int ptH, int maxItems, char *json, int jsonSz);
+int  SBDOcrState(void);
 
 // 0.3.0（Phase C）：反向指令通道 —— SpringBoard 连上来发 hello 注册成 executor，
 // daemon 需要执行 UI 动作时写 {"op":"exec","id":N,"json":...} 过去，等它回 execres。
@@ -112,6 +117,16 @@ void SBDJobsLog(const char *fmt, ...) {
     sbdLog("%s", b);
 }
 
+// SBDOcr.m 同理。
+void SBDOcrLog(const char *fmt, ...) {
+    char b[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(b, sizeof b, fmt, ap);
+    va_end(ap);
+    sbdLog("%s", b);
+}
+
 // 0.1.3：直接问内核「这条路径的 file-write-create 是否被沙箱拒」。
 // 返回 0 = 允许，非 0 = 拒绝，-999 = 拿不到 sandbox_check。
 static int sbdSbx(const char *op, const char *path) {
@@ -169,6 +184,25 @@ static void sbdWriteLine(int fd, id obj) {
         p += n;
         left -= (size_t)n;
     }
+}
+
+// 0.5.5：原样写一行字符串。OCR 的回包本身就是一段完整的 JSON，
+// 再套一层字典序列化只会多一次解析和转义，没必要。
+static void sbdWriteRaw(int fd, const char *s) {
+    if (!s) s = "";
+    const char *p = s;
+    size_t left = strlen(s);
+    while (left > 0) {
+        ssize_t n = write(fd, p, left);
+        if (n <= 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        p += n;
+        left -= (size_t)n;
+    }
+    const char nl = '\n';
+    write(fd, &nl, 1);
 }
 
 // ---- Phase C：反向指令（daemon → SpringBoard 执行 UI 动作）----
@@ -381,6 +415,34 @@ static void sbdHandle(int fd, NSDictionary *req) {
         sbdWriteLine(fd, @{ @"op": @"event", @"rc": @(n),
                             @"name": ename, @"fired": @(n),
                             @"jobs": SBDJobsList() ?: @[] });
+        return;
+    }
+
+    // ---- 0.5.5：本地 Vision OCR（从 SpringBoard 搬过来）----
+    // 为什么搬：Vision → Espresso → ANE 调用链极深（SpringBoard 崩过 ___chkstk_darwin），
+    // 模型首次加载的内存峰值也顶到 SpringBoard 的 jetsam 线。
+    // 回包就是 SBAVisionOCR 那套 JSON 本体，不套壳，SpringBoard 侧解析逻辑零改动。
+    if ([op isEqualToString:@"ocr"]) {
+        NSString *path = [req[@"path"] isKindOfClass:[NSString class]] ? req[@"path"] : nil;
+        if (!path.length) {
+            sbdWriteRaw(fd, "{\"count\":0,\"items\":[],\"error\":\"NO_PATH\"}");
+            return;
+        }
+        int w  = [req[@"w"]   isKindOfClass:[NSNumber class]] ? [req[@"w"]   intValue] : 430;
+        int h  = [req[@"h"]   isKindOfClass:[NSNumber class]] ? [req[@"h"]   intValue] : 932;
+        int mx = [req[@"max"] isKindOfClass:[NSNumber class]] ? [req[@"max"] intValue] : 40;
+        // 上限压到 8000：回包是一整行 JSON，SpringBoard 侧的读缓冲是 8192，
+        // 超过就会被截断成坏 JSON。40 条 item 实测在 4KB 上下，够用。
+        char *buf = (char *)malloc(8000);
+        if (!buf) {
+            sbdWriteRaw(fd, "{\"count\":0,\"items\":[],\"error\":\"OCR_NO_MEM\"}");
+            return;
+        }
+        buf[0] = 0;
+        int ok = SBDOcrRun(path.UTF8String, w, h, mx, buf, 8000);
+        sbdLog("SBD ocr ok=%d len=%lu", ok, (unsigned long)strlen(buf));
+        sbdWriteRaw(fd, buf);
+        free(buf);
         return;
     }
 
