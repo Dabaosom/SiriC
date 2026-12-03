@@ -131,6 +131,14 @@ static void SBTAlert(NSString *title, NSString *msg, UIViewController *from) {
 
     NSMutableArray *parts = [NSMutableArray array];
     [parts addObject:SBTriggerSummary(job)];
+
+    // 多步任务在列表里直接标出步数，一眼能区分
+    NSDictionary *act = [job[@"action"] isKindOfClass:[NSDictionary class]] ? job[@"action"] : nil;
+    if ([act[@"verb"] isEqualToString:@"flow"] && [act[@"steps"] isKindOfClass:[NSArray class]]) {
+        NSUInteger n = [act[@"steps"] count];
+        [parts addObject:n ? [NSString stringWithFormat:@"多步 %lu", (unsigned long)n] : @"多步未配置"];
+    }
+
     if (nextAt > 0) [parts addObject:[NSString stringWithFormat:@"下次 %@", SBTimeText(nextAt)]];
     if (status.length) [parts addObject:status];
     NSString *sub = [parts componentsJoinedByString:@" · "];

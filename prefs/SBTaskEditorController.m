@@ -150,6 +150,248 @@ static NSString *SBActionTitle(NSString *key) {
 
 @end
 
+#pragma mark - 步骤列表编辑页
+
+// 每行一步，原文形如 "open 设置" / "act 设置 无线局域网"
+@interface SBStepsEditorController : UITableViewController
+@property (nonatomic, strong) NSMutableArray *steps;
+@property (nonatomic, strong) UIBarButtonItem *sortItem;
+@property (nonatomic, copy) void (^onDone)(NSArray *steps);
+@end
+
+@implementation SBStepsEditorController
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.title = @"步骤";
+    if (!self.steps) self.steps = [NSMutableArray array];
+
+    UIBarButtonItem *done = [[UIBarButtonItem alloc] initWithBarButtonSystemItem:UIBarButtonSystemItemDone
+                                                                         target:self
+                                                                         action:@selector(sbDone)];
+    self.sortItem = [[UIBarButtonItem alloc] initWithTitle:@"排序"
+                                                    style:UIBarButtonItemStylePlain
+                                                   target:self
+                                                   action:@selector(sbToggleSort)];
+    self.navigationItem.rightBarButtonItems = @[done, self.sortItem];
+}
+
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    // 点完成和侧滑返回都走这里，统一把最新步骤带回去
+    if (self.isMovingFromParentViewController && self.onDone) {
+        self.onDone([self.steps copy]);
+    }
+}
+
+- (void)sbDone {
+    [self.navigationController popViewControllerAnimated:YES];
+}
+
+- (void)sbToggleSort {
+    BOOL on = !self.tableView.editing;
+    [self.tableView setEditing:on animated:YES];
+    self.sortItem.title = on ? @"完成" : @"排序";
+}
+
+#pragma mark 表格
+
+- (NSInteger)numberOfSectionsInTableView:(UITableView *)tv { return 2; }
+
+- (NSInteger)tableView:(UITableView *)tv numberOfRowsInSection:(NSInteger)section {
+    return section == 0 ? (NSInteger)self.steps.count : 1;
+}
+
+- (NSString *)tableView:(UITableView *)tv titleForHeaderInSection:(NSInteger)section {
+    if (section == 0 && self.steps.count) return @"从上到下依次执行";
+    return nil;
+}
+
+- (NSString *)tableView:(UITableView *)tv titleForFooterInSection:(NSInteger)section {
+    if (section == 1) {
+        return @"某一步失败就停，后面的不再执行。点某一行可以改原文，左滑删除，右上「排序」可以拖动调整顺序。";
+    }
+    return nil;
+}
+
+- (UITableViewCell *)tableView:(UITableView *)tv cellForRowAtIndexPath:(NSIndexPath *)ip {
+    if (ip.section == 1) {
+        UITableViewCell *cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:nil];
+        cell.textLabel.text = @"添加一步";
+        cell.textLabel.textColor = [UIColor systemBlueColor];
+        cell.imageView.image = [UIImage systemImageNamed:@"plus.circle.fill"];
+        cell.imageView.tintColor = [UIColor systemBlueColor];
+        return cell;
+    }
+
+    static NSString *cid = @"step";
+    UITableViewCell *cell = [tv dequeueReusableCellWithIdentifier:cid];
+    if (!cell) cell = [[UITableViewCell alloc] initWithStyle:UITableViewCellStyleDefault reuseIdentifier:cid];
+    NSString *s = self.steps[ip.row];
+    cell.textLabel.text = [NSString stringWithFormat:@"%ld. %@", (long)(ip.row + 1), s];
+    cell.textLabel.font = [UIFont systemFontOfSize:15];
+    cell.textLabel.numberOfLines = 2;
+    cell.textLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+    cell.showsReorderControl = YES;
+    return cell;
+}
+
+- (void)tableView:(UITableView *)tv didSelectRowAtIndexPath:(NSIndexPath *)ip {
+    [tv deselectRowAtIndexPath:ip animated:YES];
+    if (ip.section == 1) { [self sbAddPick]; return; }
+    [self sbEditStepAt:ip.row];
+}
+
+- (UITableViewCellEditingStyle)tableView:(UITableView *)tv editingStyleForRowAtIndexPath:(NSIndexPath *)ip {
+    if (ip.section == 1) return UITableViewCellEditingStyleNone;
+    return UITableViewCellEditingStyleDelete;
+}
+
+- (void)tableView:(UITableView *)tv commitEditingStyle:(UITableViewCellEditingStyle)style
+                                            forRowAtIndexPath:(NSIndexPath *)ip {
+    if (style != UITableViewCellEditingStyleDelete) return;
+    [self.steps removeObjectAtIndex:ip.row];
+    [tv deleteRowsAtIndexPaths:@[ip] withRowAnimation:UITableViewRowAnimationAutomatic];
+}
+
+- (BOOL)tableView:(UITableView *)tv canMoveRowAtIndexPath:(NSIndexPath *)ip {
+    return ip.section == 0;
+}
+
+- (void)tableView:(UITableView *)tv moveRowAtIndexPath:(NSIndexPath *)from toIndexPath:(NSIndexPath *)to {
+    NSString *s = self.steps[from.row];
+    [self.steps removeObjectAtIndex:from.row];
+    [self.steps insertObject:s atIndex:to.row];
+    [tv reloadSections:[NSIndexSet indexSetWithIndex:0] withRowAnimation:UITableViewRowAnimationNone];
+}
+
+#pragma mark 增改
+
+- (void)sbAddPick {
+    __weak typeof(self) weakSelf = self;
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:@"添加一步"
+                                                               message:@"选一个动作"
+                                                        preferredStyle:UIAlertControllerStyleActionSheet];
+    NSArray *items = @[
+        @[@"open",  @"打开 App"],
+        @[@"url",   @"打开链接"],
+        @[@"tap",   @"点击屏幕上的文字"],
+        @[@"act",   @"在某个 App 里点选"],
+        @[@"input", @"在某个 App 里输入"],
+        @[@"wait",  @"等待若干秒"],
+        @[@"say",   @"播报一段话"],
+        @[@"do",    @"交给 AI 执行"],
+        @[@"raw",   @"手写一步"],
+    ];
+    for (NSArray *it in items) {
+        NSString *kind = it[0];
+        [ac addAction:[UIAlertAction actionWithTitle:it[1]
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(UIAlertAction *a) { [weakSelf sbAskStep:kind]; }]];
+    }
+    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    ac.popoverPresentationController.sourceView = self.view;
+    ac.popoverPresentationController.sourceRect = CGRectMake(self.view.bounds.size.width / 2,
+                                                             self.view.bounds.size.height / 2, 1, 1);
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)sbAskStep:(NSString *)kind {
+    NSString *title = nil, *hint = nil;
+    NSInteger fields = 1;
+
+    if ([kind isEqualToString:@"open"])       { title = @"打开哪个 App";     hint = @"bundle id，例如 com.tencent.xin"; }
+    else if ([kind isEqualToString:@"url"])   { title = @"打开哪个链接";     hint = @"https://… 或 prefs:root=WIFI"; }
+    else if ([kind isEqualToString:@"tap"])   { title = @"点击哪段文字";     hint = @"屏幕上出现这个词就点它"; }
+    else if ([kind isEqualToString:@"act"])   { title = @"在哪个 App 点选";   hint = @"先填 bundle id，再填要找的文字"; fields = 2; }
+    else if ([kind isEqualToString:@"input"]) { title = @"在哪输入什么";     hint = @"先填 bundle id，再填要输入的文字"; fields = 2; }
+    else if ([kind isEqualToString:@"wait"])  { title = @"等多少秒";         hint = @"0–120，可以写小数"; }
+    else if ([kind isEqualToString:@"say"])   { title = @"播报什么";         hint = @"会直接用系统语音念出来"; }
+    else if ([kind isEqualToString:@"do"])    { title = @"让 AI 做什么";      hint = @"例如：打开设置点蓝牙"; }
+    else                                      { title = @"手写一步";          hint = @"例如 open 设置 或 act 设置 无线局域网"; }
+
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:title
+                                                               message:hint
+                                                        preferredStyle:UIAlertControllerStyleAlert];
+    for (NSInteger i = 0; i < fields; i++) {
+        NSInteger idx = i;
+        [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+            tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+            tf.autocorrectionType = UITextAutocorrectionTypeNo;
+            if (fields == 2) tf.placeholder = (idx == 0) ? @"com.tencent.xin" : @"要找的文字";
+        }];
+    }
+
+    __weak typeof(self) weakSelf = self;
+    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"添加" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        NSCharacterSet *ws = [NSCharacterSet whitespaceAndNewlineCharacterSet];
+        NSString *v1 = [ac.textFields[0].text stringByTrimmingCharactersInSet:ws] ?: @"";
+        NSString *v2 = fields == 2 ? ([ac.textFields[1].text stringByTrimmingCharactersInSet:ws] ?: @"") : @"";
+        NSString *line = [weakSelf sbComposeStep:kind arg1:v1 arg2:v2];
+        if (!line.length) {
+            [weakSelf sbWarn:@"这一步还不完整"];
+            return;
+        }
+        [weakSelf.steps addObject:line];
+        [weakSelf.tableView reloadSections:[NSIndexSet indexSetWithIndex:0]
+                          withRowAnimation:UITableViewRowAnimationAutomatic];
+    }]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (NSString *)sbComposeStep:(NSString *)kind arg1:(NSString *)a1 arg2:(NSString *)a2 {
+    if ([kind isEqualToString:@"open"])   return a1.length ? [@"open " stringByAppendingString:a1] : nil;
+    if ([kind isEqualToString:@"url"])    return a1.length ? [@"url " stringByAppendingString:a1] : nil;
+    if ([kind isEqualToString:@"tap"])    return a1.length ? [@"tap " stringByAppendingString:a1] : nil;
+    if ([kind isEqualToString:@"act"])    return (a1.length && a2.length) ? [NSString stringWithFormat:@"act %@ %@", a1, a2] : nil;
+    if ([kind isEqualToString:@"input"])  return (a1.length && a2.length) ? [NSString stringWithFormat:@"input %@ %@", a1, a2] : nil;
+    if ([kind isEqualToString:@"wait"])   return a1.length ? [@"wait " stringByAppendingString:a1] : nil;
+    if ([kind isEqualToString:@"say"])    return a1.length ? [@"say " stringByAppendingString:a1] : nil;
+    if ([kind isEqualToString:@"do"])     return a1.length ? [@"do " stringByAppendingString:a1] : nil;
+    if ([kind isEqualToString:@"raw"])    return a1.length ? a1 : nil;
+    return nil;
+}
+
+- (void)sbEditStepAt:(NSInteger)row {
+    if (row < 0 || row >= (NSInteger)self.steps.count) return;
+    UIAlertController *ac = [UIAlertController
+                            alertControllerWithTitle:[NSString stringWithFormat:@"第 %ld 步", (long)(row + 1)]
+                                             message:@"直接改这一步的原文，清空就是删掉它"
+                                      preferredStyle:UIAlertControllerStyleAlert];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.text = self.steps[row];
+        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        tf.autocorrectionType = UITextAutocorrectionTypeNo;
+    }];
+    __weak typeof(self) weakSelf = self;
+    [ac addAction:[UIAlertAction actionWithTitle:@"取消" style:UIAlertActionStyleCancel handler:nil]];
+    [ac addAction:[UIAlertAction actionWithTitle:@"保存" style:UIAlertActionStyleDefault handler:^(UIAlertAction *a) {
+        NSString *t = [ac.textFields.firstObject.text
+                       stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (t.length) {
+            weakSelf.steps[row] = t;
+            [weakSelf.tableView reloadSections:[NSIndexSet indexSetWithIndex:0]
+                              withRowAnimation:UITableViewRowAnimationNone];
+        } else {
+            [weakSelf.steps removeObjectAtIndex:row];
+            [weakSelf.tableView reloadSections:[NSIndexSet indexSetWithIndex:0]
+                              withRowAnimation:UITableViewRowAnimationAutomatic];
+        }
+    }]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)sbWarn:(NSString *)msg {
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:msg
+                                                               message:@"内容没填全。"
+                                                        preferredStyle:UIAlertControllerStyleAlert];
+    [ac addAction:[UIAlertAction actionWithTitle:@"好" style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+@end
+
 #pragma mark - 任务编辑
 
 @interface SBTaskEditorController () <UITextFieldDelegate>
@@ -169,6 +411,7 @@ static NSString *SBActionTitle(NSString *key) {
 @property (nonatomic, strong) NSString *actionType;    // prompt / open_app / url / shortcut / ui_xxx
 @property (nonatomic, strong) NSString *actionParam;
 @property (nonatomic, strong) NSString *actionApp;     // 界面动作里可选的限定 App
+@property (nonatomic, strong) NSMutableArray *flowSteps;   // ui_flow 的步骤原文
 
 @property (nonatomic, strong) UITextField *nameField;
 @property (nonatomic, strong) UIDatePicker *timePicker;
@@ -247,6 +490,7 @@ static NSString *SBActionTitle(NSString *key) {
         } else if ([v isEqualToString:@"flow"]) {
             self.actionType = @"ui_flow";
             NSArray *st = [a[@"steps"] isKindOfClass:[NSArray class]] ? a[@"steps"] : @[];
+            self.flowSteps = [st mutableCopy] ?: [NSMutableArray array];
             self.actionParam = [st componentsJoinedByString:@"\n"];
         } else if ([v isEqualToString:@"run"]) {
             self.actionType = @"ui_run";
@@ -257,6 +501,9 @@ static NSString *SBActionTitle(NSString *key) {
         }
     }
     else                                        { self.actionType = @"prompt"; self.actionParam = a[@"text"] ?: (self.job[@"prompt"] ?: @""); }
+
+    if (!self.actionType) { self.actionType = @"open_app"; self.actionParam = @""; }
+    if ([self.actionType isEqualToString:@"ui_flow"] && !self.flowSteps) self.flowSteps = [NSMutableArray array];
 }
 
 #pragma mark - 生命周期
@@ -305,6 +552,9 @@ static NSString *SBActionTitle(NSString *key) {
                @"事件由 SpringBoard 统一采样；「收到 App 通知」不填 bundle 就是任意 App。";
     }
     if (section == 3) {
+        if ([self.actionType isEqualToString:@"ui_flow"]) {
+            return @"多步流程从上到下依次执行，某一步失败就停。点「步骤」进去可以添加、删除和拖动排序。";
+        }
         return @"动作由 sbd 下发给 SpringBoard 执行；快捷指令走系统的 shortcuts:// 协议，"
                @"名称要和「快捷指令」App 里的完全一致。";
     }
@@ -418,6 +668,13 @@ static NSString *SBActionTitle(NSString *key) {
                               SBTileImage(SBTilePurple, @"square.stack"), YES);
         }
         if (row == 1) {
+            if ([self.actionType isEqualToString:@"ui_flow"]) {
+                NSString *val = self.flowSteps.count
+                    ? [NSString stringWithFormat:@"%ld 步", (long)self.flowSteps.count]
+                    : @"未添加";
+                return SBCardCell(@"步骤", @"点进去逐条编辑", val,
+                                  SBTileImage(SBTileGray, @"list.number"), YES);
+            }
             NSString *val = self.actionParam.length ? self.actionParam : @"未填写";
             return SBCardCell([self sbParamTitle], nil, val, SBTileImage(SBTileGray, @"text.cursor"), YES);
         }
@@ -468,7 +725,11 @@ static NSString *SBActionTitle(NSString *key) {
 
     if (sec == 3) {
         if (row == 0) { [self sbPickActionType]; return; }
-        if (row == 1) { [self sbAskParam]; return; }
+        if (row == 1) {
+            if ([self.actionType isEqualToString:@"ui_flow"]) { [self sbEditSteps]; return; }
+            [self sbAskParam];
+            return;
+        }
         [self sbAskActionApp];
         return;
     }
@@ -761,6 +1022,19 @@ static NSString *SBActionTitle(NSString *key) {
     [self presentViewController:ac animated:YES completion:nil];
 }
 
+- (void)sbEditSteps {
+    SBStepsEditorController *vc = [[SBStepsEditorController alloc] initWithStyle:UITableViewStyleGrouped];
+    vc.steps = [self.flowSteps mutableCopy] ?: [NSMutableArray array];
+    __weak typeof(self) weakSelf = self;
+    vc.onDone = ^(NSArray *steps) {
+        weakSelf.flowSteps = [steps mutableCopy] ?: [NSMutableArray array];
+        weakSelf.actionParam = [steps componentsJoinedByString:@"\n"];
+        [weakSelf.tableView reloadSections:[NSIndexSet indexSetWithIndex:3]
+                          withRowAnimation:UITableViewRowAnimationNone];
+    };
+    [self.navigationController pushViewController:vc animated:YES];
+}
+
 #pragma mark - 组装与保存
 
 - (NSDictionary *)sbBuildJob:(NSString **)errText {
@@ -768,7 +1042,12 @@ static NSString *SBActionTitle(NSString *key) {
     if (!name.length) { if (errText) *errText = @"名称不能为空。"; return nil; }
 
     NSString *param = [self.actionParam stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    if ([self sbActionNeedsParam] && !param.length) {
+    if ([self.actionType isEqualToString:@"ui_flow"]) {
+        if (!self.flowSteps.count) {
+            if (errText) *errText = @"多步流程至少要有一步。";
+            return nil;
+        }
+    } else if ([self sbActionNeedsParam] && !param.length) {
         if (errText) *errText = @"动作参数不能为空。";
         return nil;
     }
@@ -823,11 +1102,11 @@ static NSString *SBActionTitle(NSString *key) {
             action[@"y2"] = @([p[3] doubleValue]);
         } else if ([verb isEqualToString:@"flow"]) {
             NSMutableArray *steps = [NSMutableArray array];
-            for (NSString *line in [param componentsSeparatedByString:@"\n"]) {
+            for (NSString *line in self.flowSteps) {
                 NSString *s = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
                 if (s.length) [steps addObject:s];
             }
-            if (!steps.count) { if (errText) *errText = @"多步流程至少要写一行。"; return nil; }
+            if (!steps.count) { if (errText) *errText = @"多步流程至少要有一步。"; return nil; }
             action[@"verb"] = @"flow";
             action[@"steps"] = steps;
         } else if ([verb isEqualToString:@"run"]) {
