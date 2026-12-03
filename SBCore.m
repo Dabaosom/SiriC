@@ -2445,6 +2445,51 @@ static int sbProbeRequested(void) {
 }
 
 __attribute__((constructor))
+// 1.8.191：崩溃取证。
+// SpringBoard 主队列里的 block 抛出未捕获的 ObjC 异常时，系统只会
+// __objc_terminate → abort，ips 里那 20 帧在 unwind 阶段就被清干净了，
+// 只剩 libdispatch / CoreFoundation，看不到是谁抛的。
+// 这里挂一个 handler，在 abort 之前把 name / reason / callStackSymbols 落盘。
+// 注意：崩溃时刻任何锁都可能正被当前线程持有（日志写队列的锁尤其），
+// 所以这里绝不能走 SBLogSync，只能裸 open/write。
+static void sbUncaughtHandler(NSException *e) {
+    char buf[8192];
+    int n = 0;
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    n += snprintf(buf + n, sizeof buf - (size_t)n,
+                  "=== UNCAUGHT %ld.%03d ===\n", (long)tv.tv_sec, (int)(tv.tv_usec / 1000));
+    const char *nm = "?";
+    const char *rs = "?";
+    @try { const char *p = [[e name] UTF8String]; if (p) nm = p; } @catch (id x) {}
+    @try { const char *p = [[e reason] UTF8String]; if (p) rs = p; } @catch (id x) {}
+    n += snprintf(buf + n, sizeof buf - (size_t)n, "name=%s\nreason=%s\n", nm, rs);
+    @try {
+        NSArray *st = [e callStackSymbols];
+        NSUInteger c = st ? [st count] : 0;
+        for (NSUInteger i = 0; i < c && n < (int)sizeof buf - 256; i++) {
+            const char *s = [[st objectAtIndex:i] UTF8String];
+            if (!s) continue;
+            n += snprintf(buf + n, sizeof buf - (size_t)n, "  %s\n", s);
+        }
+    } @catch (id x) {}
+    n += snprintf(buf + n, sizeof buf - (size_t)n, "=== END UNCAUGHT ===\n");
+
+    const char *paths[] = {
+        SB_HOME_DIR "/sb.log",
+        "/var/mobile/Documents/aiassist/text.log",
+        NULL
+    };
+    for (int i = 0; paths[i]; i++) {
+        int fd = open(paths[i], O_WRONLY | O_CREAT | O_APPEND, 0644);
+        if (fd >= 0) {
+            ssize_t w = write(fd, buf, (size_t)n);
+            (void)w;
+            close(fd);
+        }
+    }
+}
+
 static void SBBoot(void) {
     // 1.8.90：注入探针。SiriBridge.plist 现在多了 assistantd 这条 filter，
     // 用来验证 RootHide 能不能把 dylib 注进 Siri 的 daemon。
@@ -2488,7 +2533,7 @@ static void SBBoot(void) {
             char b[192];
             struct timeval tv;
             gettimeofday(&tv, NULL);
-            int n = snprintf(b, sizeof b, "%ld AD_INJECTED proc=%s pid=%d ver=190\n",
+            int n = snprintf(b, sizeof b, "%ld AD_INJECTED proc=%s pid=%d ver=191\n",
                              (long)tv.tv_sec, pn ? pn : "?", (int)getpid());
             const char *paths[] = {
                 "/var/mobile/Library/Caches/sb_ad_probe.log",
@@ -2504,6 +2549,10 @@ static void SBBoot(void) {
         }
     }
     sbStageMarker(0x5B01);
+
+    // 1.8.191：崩溃取证钩子。只装在这里（SpringBoard 分支），daemon 里不装。
+    NSSetUncaughtExceptionHandler(sbUncaughtHandler);
+    SBLogSync("CRASH hook installed");
 
     Class conn = objc_getClass("AFConnection");
     Class del = objc_getClass("AFConnectionClientServiceDelegate");
