@@ -12,9 +12,10 @@
 #include <fcntl.h>
 #include <stdarg.h>
 #include <sys/time.h>
+#include <sys/stat.h>
 #include <stdio.h>
 
-static const char *kLogPath = "/var/mobile/Library/SiriBridge/aodcompat.log";
+static const char *kLogPath = "/var/mobile/Library/AODCompat/aodcompat.log";
 
 static void aodLog(const char *fmt, ...) {
     char buf[1024];
@@ -124,6 +125,7 @@ static void aodInstall(void) {
 }
 
 __attribute__((constructor)) static void AODCompatCtor(void) {
+    mkdir("/var/mobile/Library/AODCompat", 0755);
     aodInstall();
     // BulletinBoard 可能懒加载，1 秒后补一次
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)),
