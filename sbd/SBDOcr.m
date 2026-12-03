@@ -127,29 +127,44 @@ static int ocrRun(const char *jpgPath, int ptW, int ptH, int maxItems, char *jso
             return 0;
         }
 
-        // ---- 2. 读图：ImageIO 直读文件，不经过 UIImage ----
-        // 踩坑：CGImageSourceCreateImageAtIndex 给的是惰性解码的壳子，
-        // 在没有 UIKit 图形上下文的 daemon 里直接喂给 Vision，能过 handler 初始化
-        // 但 perform 回来 0 条结果（截图里明明有字）。用 thumbnail 那条路
-        // 带 FromImageAlways 强制把像素解出来，maxPixelSize 给原图长边，不缩放。
+        // ---- 2. 读图：ImageIO 取壳子，再用 CGBitmapContext 纯 CPU 光栅化 ----
+        // 踩坑 1：CGImageSourceCreateImageAtIndex 给的是惰性解码的壳子，直接喂 Vision
+        //         能过 handler 初始化，但 perform 回来 0 条（画面上明明有字）。
+        // 踩坑 2：改成 thumbnail + FromImageAlways 强制解码后，daemon 只打了
+        //         "OCR vision ready" 就被干掉，launchctl 记 SIGKILL(-9)，既没有
+        //         crash 报告也没有 JetsamEvent。怀疑这条路走了 IOSurface / 硬件解码。
+        // 现在改成手工 Draw 到位图上下文：全程 CPU，不碰图形服务，也能保证像素真解出来。
         CGImageRef cg = NULL;
         CFURLRef url = (CFURLRef)[NSURL fileURLWithPath:ocrStr(jpgPath)];
         CGImageSourceRef src = url ? CGImageSourceCreateWithURL(url, NULL) : NULL;
+        SBDOcrLog("OCR src=%p", (void *)src);
         if (src) {
-            int maxPx = 1864;
-            CFNumberRef num = CFNumberCreate(NULL, kCFNumberIntType, &maxPx);
-            const void *keys[] = {
-                kCGImageSourceCreateThumbnailFromImageAlways,
-                kCGImageSourceCreateThumbnailWithTransform,
-                kCGImageSourceThumbnailMaxPixelSize,
-            };
-            const void *vals[] = { kCFBooleanTrue, kCFBooleanTrue, num };
-            CFDictionaryRef opts = CFDictionaryCreate(NULL, keys, vals, 3,
-                &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
-            cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts);
-            if (opts) CFRelease(opts);
-            if (num) CFRelease(num);
-            if (!cg) cg = CGImageSourceCreateImageAtIndex(src, 0, NULL);
+            CGImageRef raw = CGImageSourceCreateImageAtIndex(src, 0, NULL);
+            if (raw) {
+                size_t iw = CGImageGetWidth(raw), ih = CGImageGetHeight(raw);
+                SBDOcrLog("OCR raw %zux%zu", iw, ih);
+                size_t side = iw > ih ? iw : ih;
+                double sc = 1.0;
+                if (side > (size_t)1864) sc = 1864.0 / (double)side;
+                size_t tw = (size_t)((double)iw * sc), th = (size_t)((double)ih * sc);
+                if (tw < 1) tw = 1;
+                if (th < 1) th = 1;
+                CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+                CGContextRef ctx = CGBitmapContextCreate(NULL, tw, th, 8, tw * 4, cs,
+                                   kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
+                SBDOcrLog("OCR ctx=%p %zux%zu", (void *)ctx, tw, th);
+                if (ctx) {
+                    CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)tw, (CGFloat)th), raw);
+                    SBDOcrLog("OCR drawn");
+                    cg = CGBitmapContextCreateImage(ctx);
+                    SBDOcrLog("OCR cg=%p", (void *)cg);
+                    CGContextRelease(ctx);
+                }
+                if (cs) CGColorSpaceRelease(cs);
+                CGImageRelease(raw);
+            } else {
+                SBDOcrLog("OCR raw nil");
+            }
             CFRelease(src);
         }
         if (!cg) {

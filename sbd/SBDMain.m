@@ -29,7 +29,7 @@
 #define SBD_HOME        "/var/mobile/Library/SiriBridge"
 #define SBD_SOCK_PATH   SBD_HOME "/sbd.sock"
 #define SBD_LOG_PATH    SBD_HOME "/sbd.log"
-#define SBD_VER         "0.5.5"
+#define SBD_VER         "0.5.6"
 
 // SBDEnv.m：sbd 侧的系统状态采样（电量/充电/低电量/蓝牙/静音/耳机）
 void SBDEnvStart(void);
