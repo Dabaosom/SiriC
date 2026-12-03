@@ -128,11 +128,28 @@ static int ocrRun(const char *jpgPath, int ptW, int ptH, int maxItems, char *jso
         }
 
         // ---- 2. 读图：ImageIO 直读文件，不经过 UIImage ----
+        // 踩坑：CGImageSourceCreateImageAtIndex 给的是惰性解码的壳子，
+        // 在没有 UIKit 图形上下文的 daemon 里直接喂给 Vision，能过 handler 初始化
+        // 但 perform 回来 0 条结果（截图里明明有字）。用 thumbnail 那条路
+        // 带 FromImageAlways 强制把像素解出来，maxPixelSize 给原图长边，不缩放。
         CGImageRef cg = NULL;
         CFURLRef url = (CFURLRef)[NSURL fileURLWithPath:ocrStr(jpgPath)];
         CGImageSourceRef src = url ? CGImageSourceCreateWithURL(url, NULL) : NULL;
         if (src) {
-            cg = CGImageSourceCreateImageAtIndex(src, 0, NULL);
+            int maxPx = 1864;
+            CFNumberRef num = CFNumberCreate(NULL, kCFNumberIntType, &maxPx);
+            const void *keys[] = {
+                kCGImageSourceCreateThumbnailFromImageAlways,
+                kCGImageSourceCreateThumbnailWithTransform,
+                kCGImageSourceThumbnailMaxPixelSize,
+            };
+            const void *vals[] = { kCFBooleanTrue, kCFBooleanTrue, num };
+            CFDictionaryRef opts = CFDictionaryCreate(NULL, keys, vals, 3,
+                &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+            cg = CGImageSourceCreateThumbnailAtIndex(src, 0, opts);
+            if (opts) CFRelease(opts);
+            if (num) CFRelease(num);
+            if (!cg) cg = CGImageSourceCreateImageAtIndex(src, 0, NULL);
             CFRelease(src);
         }
         if (!cg) {
@@ -140,6 +157,7 @@ static int ocrRun(const char *jpgPath, int ptW, int ptH, int maxItems, char *jso
             snprintf(json, jsonSz, "{\"count\":0,\"items\":[],\"error\":\"IMAGE_LOAD_FAILED\"}");
             return 0;
         }
+        SBDOcrLog("OCR image %zux%zu", CGImageGetWidth(cg), CGImageGetHeight(cg));
 
         // ---- 3. handler + request ----
         Class HC = objc_getClass("VNImageRequestHandler");
