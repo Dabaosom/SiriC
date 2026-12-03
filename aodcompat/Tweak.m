@@ -80,12 +80,24 @@ static Class aodFakeClass(void) {
     return cls;
 }
 
+// bundle id -> App 本地化名字，取不到就退回 bundle id
+static NSString *aodAppName(NSString *sid) {
+    if (!sid.length) return @"通知";
+    Class p = objc_getClass("LSApplicationProxy");
+    if (p) {
+        id proxy = aodGet1((id)p, "applicationProxyForIdentifier:", sid);
+        id n = aodGet0(proxy, "localizedName");
+        if ([n isKindOfClass:[NSString class]] && [n length]) return n;
+    }
+    return sid;
+}
+
 static id aodMakeFake(NSString *sid) {
     Class cls = aodFakeClass();
     if (!cls) return nil;
     id obj = ((id (*)(id, SEL))objc_msgSend)((id)cls, sel_registerName("new"));
     if (!obj) return nil;
-    NSString *name = sid.length ? sid : @"通知";
+    NSString *name = aodAppName(sid);
     objc_setAssociatedObject(obj, &kDNKey, name, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     if (sid) objc_setAssociatedObject(obj, &kSIDKey, sid, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     return obj;
@@ -126,14 +138,52 @@ static id aodLookupSectionInfo(NSString *sid) {
     return nil;
 }
 
+static NSString *aodSectionIDOf(id bulletin) {
+    id sid = aodGet0(bulletin, "sectionID");
+    if ([sid isKindOfClass:[NSString class]] && [sid length]) return sid;
+    // 有些版本 sectionID 返回 BBSectionID 对象，再往里取一层
+    id inner = aodGet0(sid, "sectionID");
+    if ([inner isKindOfClass:[NSString class]] && [inner length]) return inner;
+    return nil;
+}
+
 static id aodSectionInfo(id self, SEL _cmd) {
     (void)_cmd;
-    NSString *sid = aodGet0(self, "sectionID");
+    NSString *sid = aodSectionIDOf(self);
     id real = aodLookupSectionInfo(sid);
     if (real) return real;
     aodLog("fallback sid=%s", sid.length ? [sid UTF8String] : "(nil)");
     return aodMakeFake(sid);
 }
+
+// iOS 17 把 sender / showAvatar 也从 BBBulletin 上删了，AODShortLook 照样会调
+static id aodSender(id self, SEL _cmd) {
+    (void)_cmd;
+    return aodAppName(aodSectionIDOf(self));
+}
+
+static BOOL aodShowAvatar(id self, SEL _cmd) {
+    (void)self;
+    (void)_cmd;
+    return NO;
+}
+
+static id aodEmptyString(id self, SEL _cmd) {
+    (void)self;
+    (void)_cmd;
+    return @"";
+}
+
+typedef struct { const char *sel; IMP imp; const char *types; } AODMethod;
+
+static const AODMethod kMethods[] = {
+    { "sectionInfo", (IMP)aodSectionInfo, "@@:" },
+    { "sender",      (IMP)aodSender,      "@@:" },
+    { "showAvatar",  (IMP)aodShowAvatar,  "B@:" },
+    { "title",       (IMP)aodEmptyString, "@@:" },
+    { "subtitle",    (IMP)aodEmptyString, "@@:" },
+    { NULL, NULL, NULL }
+};
 
 static void aodInstall(void) {
     Class c = objc_getClass("BBBulletin");
@@ -145,12 +195,15 @@ static void aodInstall(void) {
         aodLog("BBBulletin not loaded yet");
         return;
     }
-    if (class_getInstanceMethod(c, sel_registerName("sectionInfo"))) {
-        aodLog("sectionInfo already present");
-        return;
+    for (int i = 0; kMethods[i].sel; i++) {
+        SEL s = sel_registerName(kMethods[i].sel);
+        if (class_getInstanceMethod(c, s)) {
+            aodLog("keep %s (exists)", kMethods[i].sel);
+            continue;
+        }
+        BOOL ok = class_addMethod(c, s, kMethods[i].imp, kMethods[i].types);
+        aodLog("add %s ok=%d", kMethods[i].sel, ok);
     }
-    BOOL ok = class_addMethod(c, sel_registerName("sectionInfo"), (IMP)aodSectionInfo, "@@:");
-    aodLog("add sectionInfo ok=%d", ok);
 }
 
 __attribute__((constructor)) static void AODCompatCtor(void) {
