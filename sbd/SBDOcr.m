@@ -149,6 +149,11 @@ static int ocrRun(const char *jpgPath, int ptW, int ptH, int maxItems, char *jso
                 size_t tw = (size_t)((double)iw * sc), th = (size_t)((double)ih * sc);
                 if (tw < 1) tw = 1;
                 if (th < 1) th = 1;
+                // 踩坑：Vision 内部会把图转成 420f 的 CVPixelBuffer，那个格式要求
+                // 宽高都是偶数。1200 长边缩放后宽算出 553（奇数），perform 直接报
+                // -6662 "Failed to create CVPixelBuffer Width = 554"。对齐到偶数。
+                tw = (tw + 1) & ~(size_t)1;
+                th = (th + 1) & ~(size_t)1;
                 CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
                 CGContextRef ctx = CGBitmapContextCreate(NULL, tw, th, 8, tw * 4, cs,
                                    kCGImageAlphaPremultipliedLast | kCGBitmapByteOrder32Big);
