@@ -318,3 +318,15 @@ void SBAgentCmdBoot(void);      // 文件触发的 Agent 自测通道（agent.cm
 // 全程不碰 AX、不跨进程、不走主线程；Vision 运行时 dlopen，加载失败只降级本工具。
 int  SBAVisionOCR(const char *jpgPath, int ptW, int ptH, int maxItems, char *json, int jsonSz);
 int  SBAVisionState(void);
+
+// ===== 1.9.0：页面签名与条件等待（SBPage.m）=====
+// 目的是把"usleep 固定时长"换成"等画面真的到了"。指纹 = 4x4 分区 RGB 高 3 位。
+// 截图只能在 sc 线程做，所以采样一律走 screen.cmd("sig") → sig.txt 的文件通道。
+// SBPageSig 输出 "<前台bundleId>#<48hex>"；SBPageDiff 只比 # 之后的部分。
+int  SBPageSig(char *out, int sz);              // 1=有结果，0=采样失败
+int  SBPageSigRaw(char *out, int sz);           // 只有 hex 指纹，不含前台 App
+int  SBPageDiff(const char *a, const char *b);  // 0..100，0=一样
+const char *SBPageFront(void);                  // 前台 bundleId，拿不到返回 (unknown)
+int  SBWaitFront(const char *bid, int timeoutMs);        // 1=前台已变成目标 App
+int  SBWaitStable(int tol, int timeoutMs, char *lastSig, int sigSz); // 1=画面稳定
+int  SBActChanged(const char *before, const char *after, int tol);   // 1=这一步确实改变了画面

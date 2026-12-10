@@ -635,6 +635,12 @@ const char *SBTouchStatus(void) {
 }
 
 static int tcEnqueue(TCCmd c) {
+    // 1.9.0：没就绪就别装作投递成功。senderID 还没从真实触摸里学到时，
+    // 以前是照常入队、发送时跳过，上层拿到 0 以为点过了 —— 现在返回 -2 让上层判断。
+    if (!SBTouchReady()) {
+        SBLogSync("TC not ready op=%d (%s)", c.op, SBTouchStatus());
+        return -2;
+    }
     int rc = 0;
     // 1.8.145：入队时记下是谁提交的。之前队列只存动作不存归属，
     // 两个任务的点击只能按到达顺序发出去，等于谁都能改屏幕。

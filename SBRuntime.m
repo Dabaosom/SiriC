@@ -319,19 +319,27 @@ int SBRunTool(const char *name, const char *argsJson, int taskId, char *out, int
         if (!ok && nm[0]) ok = SBOpenAppNamed(nm);
         if (!ok && bid[0] && !strchr(bid, '.')) ok = SBOpenAppNamed(bid);
 
-        // 2026-12-01：SpringBoard 刚重启时 LSApplicationWorkspace 是冷的，
-        // 实测重启后约 3 分钟内首次调用 100% 失败，而那条失败并不代表 App 打不开。
-        // 这里只补一次、只等 1.2 秒 —— 文档第 410 行禁止执行层无限重试，
-        // 所以重试次数和等待时长都是硬编码上限，不做自适应延长。
+        // 2026-12-10：把"盲等 1.2 秒再补发一次"换成"等前台真的切过去"。
+        // 有合法 bundleId 就先等 SBWaitFront（80ms 一轮），快机立刻返回、慢机自动多等；
+        // 等不到才补发一次 open —— SpringBoard 冷启动时 LSApplicationWorkspace 是冷的，
+        // 那条失败并不代表 App 打不开，所以仍然保留一次兜底，只是不再固定睡 1.2 秒。
+        // 按名字打开没有可等的目标，保留短固定等待。重试次数仍是硬上限 1 次。
         int retried = 0;
         if (!ok) {
-            SBLogSync("RT open_app first try failed, retry once after 1.2s");
-            usleep(1200000);
-            if (bid[0]) ok = SBOpenAppID(bid);
-            if (!ok && nm[0]) ok = SBOpenAppNamed(nm);
-            if (!ok && bid[0] && !strchr(bid, '.')) ok = SBOpenAppNamed(bid);
+            if (bid[0] && strchr(bid, '.')) {
+                ok = SBWaitFront(bid, 2400);
+                SBLogSync("RT open_app waitFront ok=%d", (int)ok);
+                if (!ok) {
+                    ok = SBOpenAppID(bid);
+                    SBLogSync("RT open_app resend ok=%d", (int)ok);
+                }
+            } else {
+                usleep(600000);
+                if (bid[0]) ok = SBOpenAppNamed(bid);
+                else if (nm[0]) ok = SBOpenAppNamed(nm);
+                SBLogSync("RT open_app named retry ok=%d", (int)ok);
+            }
             retried = 1;
-            SBLogSync("RT open_app retry ok=%d", (int)ok);
         }
 
         if (!ok) {

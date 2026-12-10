@@ -36,6 +36,7 @@
 #define SC_JPG_FILE   SB_HOME_DIR "/shot.jpg"
 #define SC_B64_FILE   SB_HOME_DIR "/shot.b64"
 #define SC_MARK_FILE  SB_HOME_DIR "/screen_boot.txt"
+#define SC_SIG_FILE   SB_HOME_DIR "/sig.txt"
 
 typedef struct __IOSurface *SCSurfaceRef;
 typedef SCSurfaceRef (*SCSurfaceCreateFn)(CFDictionaryRef properties);
@@ -433,6 +434,66 @@ static void scAvgColor(CGImageRef img, int *r, int *g, int *b) {
     *r = sr / 64; *g = sg / 64; *b = sb / 64;
 }
 
+// 1.9.0：4x4 分区指纹 —— 每格 RGB 各取高 3 位，16 格共 48 个十六进制字符。
+// 只用来比"两次画面像不像"，不追求跨设备可比；量化到 3 位是为了容忍 JPEG 噪声。
+static int scSigOf(CGImageRef img, char *out, int sz) {
+    if (!img || !out || sz < 50) return 0;
+    unsigned char px[4 * 4 * 4];
+    memset(px, 0, sizeof(px));
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    if (!cs) return 0;
+    CGContextRef ctx = CGBitmapContextCreate(px, 4, 4, 8, 4 * 4, cs,
+                                             kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
+    CGColorSpaceRelease(cs);
+    if (!ctx) return 0;
+    CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
+    CGContextDrawImage(ctx, CGRectMake(0, 0, 4, 4), img);
+    CGContextRelease(ctx);
+
+    static const char *hex = "0123456789abcdef";
+    int n = 0;
+    for (int i = 0; i < 16; i++) {
+        int b = px[i * 4 + 0], g = px[i * 4 + 1], r = px[i * 4 + 2];
+        out[n++] = hex[(r >> 5) & 7];
+        out[n++] = hex[(g >> 5) & 7];
+        out[n++] = hex[(b >> 5) & 7];
+    }
+    out[n] = 0;
+    return n;
+}
+
+// 采样一次写 sig.txt（"<48hex> <ms>"）。只在 sc 线程上被调用（scHandleLine）。
+// 写之前先删旧文件，让等待方用「文件重新出现」判定本轮完成。
+static int scSigWrite(void) {
+    unlink(SC_SIG_FILE);
+    const char *src = "(none)";
+    CGImageRef img = scCapture(&src);
+    if (!img) {
+        g_scFails++;
+        SBLogSync("SCR sig FAIL src=%s", src);
+        return 0;
+    }
+    char hexout[64];
+    int n = scSigOf(img, hexout, (int)sizeof hexout);
+    CGImageRelease(img);
+    if (n <= 0) {
+        g_scFails++;
+        SBLogSync("SCR sig hex fail src=%s", src);
+        return 0;
+    }
+    char line[96];
+    snprintf(line, sizeof line, "%s %ld\n", hexout, (long)scNowMs());
+    FILE *f = fopen(SC_SIG_FILE, "w");
+    if (!f) {
+        SBLogSync("SCR sig write fail");
+        return 0;
+    }
+    fputs(line, f);
+    fclose(f);
+    SBLogSync("SCR sig %s src=%s", hexout, src);
+    return 1;
+}
+
 static int scDoShot(int tw, int th, int rawMode, int wantB64) {
     long t0 = scNowMs();
     const char *src = "(none)";
@@ -482,6 +543,7 @@ static int scHandleLine(char *line) {
     if (!*op) return 0;
 
     if (!strcmp(op, "state") || !strcmp(op, "info")) { scState(); return 1; }
+    if (!strcmp(op, "sig")) { scSigWrite(); return 1; }
 
     if (!strncmp(op, "scale", 5)) {
         double n = 0;
