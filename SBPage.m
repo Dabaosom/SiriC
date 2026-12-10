@@ -34,12 +34,51 @@ static long pgNowMs(void) {
     return ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
 }
 
-// SBHidFront 在没拿到时会返回 "none(...)"，这里统一折算成空串表示"不知道"。
+// 前台 bundleId。不调 SBHidFront：SBHid.m 不在 Makefile 的编译单元里，引它会链接失败。
+// 这里按同一套私有 API 自己取，且只用 sel_registerName —— 本 dylib 内禁止编译期 ObjC 常量。
 static const char *pgFrontRaw(void) {
-    const char *f = SBHidFront();
-    if (!f || !*f) return "";
-    if (!strncmp(f, "none", 4)) return "";
-    return f;
+    static char out[128];
+    out[0] = 0;
+    Class ac = objc_getClass("SBApplicationController");
+    Class ws = objc_getClass("SBWorkspace");
+    SEL rs = sel_registerName("respondsToSelector:");
+    id inst = nil, app = nil;
+
+    if (ac) {
+        SEL sh = sel_registerName("sharedInstance");
+        if (((BOOL (*)(id, SEL, SEL))objc_msgSend)((id)ac, rs, sh))
+            inst = ((id (*)(id, SEL))objc_msgSend)((id)ac, sh);
+    }
+    if (inst) {
+        SEL fm = sel_registerName("frontmostApplication");
+        if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(inst, rs, fm))
+            app = ((id (*)(id, SEL))objc_msgSend)(inst, fm);
+    }
+    if (!app && ws) {
+        SEL mw = sel_registerName("mainWorkspace");
+        if (((BOOL (*)(id, SEL, SEL))objc_msgSend)((id)ws, rs, mw)) {
+            id w = ((id (*)(id, SEL))objc_msgSend)((id)ws, mw);
+            if (w) {
+                SEL fm = sel_registerName("frontmostApplication");
+                if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(w, rs, fm))
+                    app = ((id (*)(id, SEL))objc_msgSend)(w, fm);
+            }
+        }
+    }
+    if (!app) return out;
+
+    SEL bi = sel_registerName("bundleIdentifier");
+    if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(app, rs, bi)) {
+        id s = ((id (*)(id, SEL))objc_msgSend)(app, bi);
+        if (s) {
+            SEL u8 = sel_registerName("UTF8String");
+            if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(s, rs, u8)) {
+                const char *c = ((const char *(*)(id, SEL))objc_msgSend)(s, u8);
+                if (c) snprintf(out, sizeof out, "%s", c);
+            }
+        }
+    }
+    return out;
 }
 
 const char *SBPageFront(void) {
