@@ -53,29 +53,38 @@ static long pgNowMs(void) {
 // 仍只使用 sel_registerName，不引入任何编译期 ObjC 常量。
 static const char *pgFrontRaw(void) {
     static char out[128];
+    static int dbg = 0;
     out[0] = 0;
 
     id sb = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("UIApplication"),
                                             sel_registerName("sharedApplication"));
     id ac = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("SBApplicationController"),
                                             sel_registerName("sharedInstance"));
-    if (!sb || !ac) return out;
+    int log = (dbg < 8);
+    if (log) SBLogSync("PG front A sb=%p ac=%p", (void *)sb, (void *)ac);
+    if (!sb || !ac) { dbg++; return out; }
 
     SEL rs  = sel_registerName("respondsToSelector:");
     SEL hfg = sel_registerName("_hasForegroundAppWithPID:");
     SEL awp = sel_registerName("applicationWithPid:");
-    if (!((BOOL (*)(id, SEL, SEL))objc_msgSend)(sb, rs, hfg)) return out;
-    if (!((BOOL (*)(id, SEL, SEL))objc_msgSend)(ac, rs, awp)) return out;
+    BOOL hOk = ((BOOL (*)(id, SEL, SEL))objc_msgSend)(sb, rs, hfg);
+    BOOL aOk = ((BOOL (*)(id, SEL, SEL))objc_msgSend)(ac, rs, awp);
+    if (log) SBLogSync("PG front B hfg=%d awp=%d", (int)hOk, (int)aOk);
+    if (!hOk || !aOk) { dbg++; return out; }
 
     int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
     size_t sz = 0;
-    if (sysctl(mib, 4, NULL, &sz, NULL, 0) != 0 || sz == 0) return out;
+    int r1 = sysctl(mib, 4, NULL, &sz, NULL, 0);
+    if (log) SBLogSync("PG front C r1=%d sz=%zu kp=%zu", r1, sz, sizeof(struct kinfo_proc));
+    if (r1 != 0 || sz == 0) { dbg++; return out; }
     sz += sizeof(struct kinfo_proc) * 8;           // 进程表在两次调用之间会变长
     struct kinfo_proc *kp = (struct kinfo_proc *)malloc(sz);
-    if (!kp) return out;
-    if (sysctl(mib, 4, kp, &sz, NULL, 0) != 0) { free(kp); return out; }
-
+    if (!kp) { dbg++; return out; }
+    int r2 = sysctl(mib, 4, kp, &sz, NULL, 0);
     int n = (int)(sz / sizeof(struct kinfo_proc));
+    if (log) SBLogSync("PG front D r2=%d n=%d", r2, n);
+    if (r2 != 0) { free(kp); dbg++; return out; }
+
     for (int i = 0; i < n; i++) {
         int pid = kp[i].kp_proc.p_pid;
         if (pid <= 0) continue;
@@ -87,9 +96,14 @@ static const char *pgFrontRaw(void) {
         SEL u8 = sel_registerName("UTF8String");
         if (!((BOOL (*)(id, SEL, SEL))objc_msgSend)(bid, rs, u8)) continue;
         const char *c = ((const char *(*)(id, SEL))objc_msgSend)(bid, u8);
-        if (c && *c) { snprintf(out, sizeof out, "%s", c); break; }
+        if (c && *c) {
+            snprintf(out, sizeof out, "%s", c);
+            if (log) SBLogSync("PG front E pid=%d bid=%s", pid, out);
+            break;
+        }
     }
     free(kp);
+    if (log) { if (!out[0]) SBLogSync("PG front F miss"); dbg++; }
     return out;
 }
 
