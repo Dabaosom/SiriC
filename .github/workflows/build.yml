@@ -27,12 +27,6 @@ jobs:
           make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide DEBUG=0
           ls -la packages/
 
-      - name: Build app-side package
-        working-directory: sbapp
-        run: |
-          make package FINALPACKAGE=1 THEOS_PACKAGE_SCHEME=roothide DEBUG=0
-          ls -la packages/
-
       - name: Build backboardd probe package
         working-directory: sbprobe
         run: |
@@ -56,7 +50,6 @@ jobs:
           name: deb
           path: |
             packages/*.deb
-            sbapp/packages/*.deb
             sbprobe/packages/*.deb
             sbd/packages/*.deb
             aodcompat/packages/*.deb
