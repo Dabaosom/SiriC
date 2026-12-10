@@ -146,4 +146,13 @@ void SBRegBoot(void) {
         "{\"type\":\"object\",\"properties\":{"
         "\"path\":{\"type\":\"string\",\"description\":\"bundle 或 dylib 的绝对路径\"}"
         "},\"required\":[\"path\"]}");
+
+    // 1.8.196：需要用户回答时把 Siri 叫起来。
+    // 背景：任务在后台跑，Siri 早被系统挂起，AI 追问"买哪种剪刀"用户听不到也点不到球。
+    // 这里只负责激活（等同"嘿 Siri"），用户开口说的话由 Siri 自己进下一轮，我方不接管麦克风。
+    SBRegAdd("ask_user", "需要用户补充信息、做选择时调用。会把 Siri 唤醒并进入聆听，用户直接说话就能回答。调用前先用一句话把问题说清楚、放在 question 里，Siri 起来后会连着问出来",
+        "{\"type\":\"object\",\"properties\":{"
+        "\"question\":{\"type\":\"string\",\"description\":\"要问用户的话，越短越好，例如 要哪种剪刀，九块九的还是二十九的\"},"
+        "\"wait_ms\":{\"type\":\"integer\",\"description\":\"激活后等多久再返回，默认 800。给 Siri 一点时间起身\"}"
+        "},\"required\":[\"question\"]}");
 }

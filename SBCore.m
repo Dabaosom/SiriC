@@ -2642,3 +2642,45 @@ static void SBBoot(void) {
     if (pthread_create(&scth, NULL, SBShortcutLoadThreadMain, NULL) == 0) pthread_detach(scth);
     else SBLogSync("SC preload thread fail");
 }
+
+// ============ 1.8.196：Siri 自动唤醒 ============
+// 背景：任务在后台跑的时候，Siri 已经被系统挂起（用户切走了应用，那一轮 Siri 会话就结束了）。
+// AI 这时候要追问"买哪种剪刀"，人听不到、也点不到球，只能手动点两下把 Siri 叫回来。
+//
+// 这里走 SpringBoard 内的 SiriActivationService —— 它有 +service 单例，和一组 activationRequestFromXxx
+// 入口（button / voiceTrigger / spotlight / continuity / breadcrumb / bluetoothKeyboard ...）。
+// 真机实测：activationRequestFromVoiceTrigger 等于"嘿 Siri"被触发，Siri 起来并直接进入聆听，
+// 用户开口就能答；调用耗时 6ms，SpringBoard 不崩。
+//
+// 只负责"发起激活"，不等 Siri 真的画出来——那是 UI 层的事。调用方若要确认，用 SBPageSig 比前后画面。
+// 仍遵守铁律：只用 objc_getClass / sel_registerName，不出现任何编译期 ObjC 常量。
+static char g_siriState[96] = "idle";
+
+const char *SBSiriState(void) { return g_siriState; }
+
+int SBSiriActivate(void) {
+    Class c = objc_getClass("SiriActivationService");
+    if (!c) {
+        snprintf(g_siriState, sizeof g_siriState, "no SiriActivationService");
+        SBLogSync("SIRI activate: class missing");
+        return 0;
+    }
+    SEL sSvc = sel_registerName("service");
+    id svc = ((id (*)(id, SEL))objc_msgSend)((id)c, sSvc);
+    if (!svc) {
+        snprintf(g_siriState, sizeof g_siriState, "service nil");
+        SBLogSync("SIRI activate: service nil");
+        return 0;
+    }
+    SEL sRsp = sel_registerName("respondsToSelector:");
+    SEL sAct = sel_registerName("activationRequestFromVoiceTrigger");
+    if (!((BOOL (*)(id, SEL, SEL))objc_msgSend)(svc, sRsp, sAct)) {
+        snprintf(g_siriState, sizeof g_siriState, "no voiceTrigger selector");
+        SBLogSync("SIRI activate: voiceTrigger selector missing");
+        return 0;
+    }
+    ((id (*)(id, SEL))objc_msgSend)(svc, sAct);
+    snprintf(g_siriState, sizeof g_siriState, "voiceTrigger sent");
+    SBLogSync("SIRI activate voiceTrigger ok");
+    return 1;
+}

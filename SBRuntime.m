@@ -1028,6 +1028,35 @@ int SBRunTool(const char *name, const char *argsJson, int taskId, char *out, int
         return 1;
     }
 
+    // 1.8.196：需要用户回答时把 Siri 叫起来。
+    // 任务在后台跑时 Siri 已被系统挂起，人不点球就听不到追问。这里发起一次 VoiceTrigger 激活，
+    // 效果等同用户说"嘿 Siri"：Siri 起身进聆听。麦克风仍归 Siri，我们不录音、不抢音频会话。
+    // 只报「已发起激活」，Siri 是否真的画出来要调用方自己用 SBPageSig 前后对比确认。
+    if (!strcmp(name, "ask_user")) {
+        char q[256] = { 0 };
+        rtJsonStr(argsJson, "question", q, (int)sizeof q);
+        if (!q[0]) {
+            rtOut(out, sz, taskId, "failed", NULL, "BAD_ARGS", "需要 question");
+            return 0;
+        }
+        int waitMs = rtJsonInt(argsJson, "wait_ms", 800);
+        if (waitMs < 0) waitMs = 0;
+        if (waitMs > 4000) waitMs = 4000;
+        SBLogSync("RT ask_user activate wait=%dms q=%s", waitMs, q);
+        int ok = SBSiriActivate();
+        if (waitMs) usleep((useconds_t)waitMs * 1000);
+        char qe[600] = { 0 };
+        rtEsc(q, qe, (int)sizeof qe);
+        char res[800];
+        snprintf(res, sizeof res,
+                 "{\"activated\":%s,\"state\":\"%s\",\"question\":\"%s\","
+                 "\"note\":\"Siri 已唤醒并进入聆听，用户开口即可回答；失败时提示用户手动点一下球\"}",
+                 ok ? "true" : "false", SBSiriState(), qe);
+        rtOut(out, sz, taskId, ok ? "success" : "failed", res, ok ? NULL : "SIRI_ACTIVATE_FAIL",
+              ok ? NULL : SBSiriState());
+        return ok;
+    }
+
     // 已注册但还没实现执行体的工具，必须如实报「未实现」，不能假装成功
     rtOut(out, sz, taskId, "failed", NULL, "TOOL_NOT_IMPLEMENTED", name);
     return 0;

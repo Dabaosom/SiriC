@@ -320,9 +320,10 @@ int  SBAVisionOCR(const char *jpgPath, int ptW, int ptH, int maxItems, char *jso
 int  SBAVisionState(void);
 
 // ===== 1.9.0：页面签名与条件等待（SBPage.m）=====
-// 目的是把"usleep 固定时长"换成"等画面真的到了"。指纹 = 4x4 分区 RGB 高 3 位。
+// 目的是把"usleep 固定时长"换成"等画面真的到了"。
+// 指纹 = 4x4 分区，每格 RGB 各 1 位 + 亮度方差档 1 位 = 64 个十六进制字符（1.8.193 起）。
 // 截图只能在 sc 线程做，所以采样一律走 screen.cmd("sig") → sig.txt 的文件通道。
-// SBPageSig 输出 "<前台bundleId>#<48hex>"；SBPageDiff 只比 # 之后的部分。
+// SBPageSig 输出 "<前台bundleId>#<64hex>"；SBPageDiff 只比 # 之后的部分。
 int  SBPageSig(char *out, int sz);              // 1=有结果，0=采样失败
 int  SBPageSigRaw(char *out, int sz);           // 只有 hex 指纹，不含前台 App
 int  SBPageDiff(const char *a, const char *b);  // 0..100，0=一样
@@ -330,3 +331,11 @@ const char *SBPageFront(void);                  // 前台 bundleId，拿不到�
 int  SBWaitFront(const char *bid, int timeoutMs);        // 1=前台已变成目标 App
 int  SBWaitStable(int tol, int timeoutMs, char *lastSig, int sigSz); // 1=画面稳定
 int  SBActChanged(const char *before, const char *after, int tol);   // 1=这一步确实改变了画面
+
+// ===== 1.8.196：Siri 自动唤醒 =====
+// 任务跑在后台时 Siri 是挂起的，AI 需要追问却叫不动人。
+// 走 SiriActivationService（SpringBoard 内私有单例）的 VoiceTrigger 入口，等同于"嘿 Siri"被触发：
+// Siri 起来并直接进入聆听，用户开口就能答。
+// 返回 1=已发起激活，0=类或单例拿不到（未发起）。
+int  SBSiriActivate(void);
+const char *SBSiriState(void);                  // 最近一次激活结果，给人看的短字符串
