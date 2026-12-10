@@ -434,35 +434,58 @@ static void scAvgColor(CGImageRef img, int *r, int *g, int *b) {
     *r = sr / 64; *g = sg / 64; *b = sb / 64;
 }
 
-// 1.9.0：4x4 分区指纹 —— 每格 RGB 各取高 3 位，16 格共 48 个十六进制字符。
-// 只用来比"两次画面像不像"，不追求跨设备可比；量化到 3 位是为了容忍 JPEG 噪声。
+// 1.9.1：4x4 分区指纹，每格从 64 个像素样本出发。
+// 每格输出 4 个字符：R/G/B 均值各取高 3 位，再加 1 位「格内亮度方差」档位（0~7）。
+// 为什么要方差：只取均值时白底页面（商品列表、聊天页、设置页）每格都接近 255，
+// 指纹退化成全 7，翻了三页看着还是"没变"。方差与明暗无关：纯白格是 0，
+// 同样白底但写了字的格会明显抬高，正好补上结构信息。
 static int scSigOf(CGImageRef img, char *out, int sz) {
-    if (!img || !out || sz < 50) return 0;
-    unsigned char px[4 * 4 * 4];
+    if (!img || !out || sz < 66) return 0;
+    enum { GRID = 4, CELL = 8, SIDE = GRID * CELL };      // 32x32，每格 8x8
+    static unsigned char px[SIDE * SIDE * 4];
     memset(px, 0, sizeof(px));
     CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
     if (!cs) return 0;
-    CGContextRef ctx = CGBitmapContextCreate(px, 4, 4, 8, 4 * 4, cs,
+    CGContextRef ctx = CGBitmapContextCreate(px, SIDE, SIDE, 8, SIDE * 4, cs,
                                              kCGImageAlphaPremultipliedFirst | kCGBitmapByteOrder32Little);
     CGColorSpaceRelease(cs);
     if (!ctx) return 0;
     CGContextSetInterpolationQuality(ctx, kCGInterpolationHigh);
-    CGContextDrawImage(ctx, CGRectMake(0, 0, 4, 4), img);
+    CGContextDrawImage(ctx, CGRectMake(0, 0, SIDE, SIDE), img);
     CGContextRelease(ctx);
 
     static const char *hex = "0123456789abcdef";
     int n = 0;
-    for (int i = 0; i < 16; i++) {
-        int b = px[i * 4 + 0], g = px[i * 4 + 1], r = px[i * 4 + 2];
-        out[n++] = hex[(r >> 5) & 7];
-        out[n++] = hex[(g >> 5) & 7];
-        out[n++] = hex[(b >> 5) & 7];
+    for (int gy = 0; gy < GRID; gy++) {
+        for (int gx = 0; gx < GRID; gx++) {
+            int sr = 0, sg = 0, sb = 0, sl = 0, sl2 = 0;
+            for (int y = 0; y < CELL; y++) {
+                for (int x = 0; x < CELL; x++) {
+                    int idx = ((gy * CELL + y) * SIDE + (gx * CELL + x)) * 4;
+                    int b = px[idx + 0], g = px[idx + 1], r = px[idx + 2];
+                    sr += r; sg += g; sb += b;
+                    int l = (r * 299 + g * 587 + b * 114) / 1000;
+                    sl += l; sl2 += l * l;
+                }
+            }
+            int cnt = CELL * CELL;
+            int mr = sr / cnt, mg = sg / cnt, mb = sb / cnt;
+            int ml = sl / cnt;
+            long var = (long)sl2 / cnt - (long)ml * ml;     // 亮度方差
+            if (var < 0) var = 0;
+            int sd = 0;                                     // 每档 8 个灰度级标准差
+            while (sd < 7 && var >= 64L * (sd + 1) * (sd + 1)) sd++;
+            out[n++] = hex[(mr >> 5) & 7];
+            out[n++] = hex[(mg >> 5) & 7];
+            out[n++] = hex[(mb >> 5) & 7];
+            out[n++] = hex[sd];
+        }
     }
     out[n] = 0;
     return n;
 }
 
-// 采样一次写 sig.txt（"<48hex> <ms>"）。只在 sc 线程上被调用（scHandleLine）。
+// 采样一次写 sig.txt（"<64hex> <ms>"）。只在 sc 线程上被调用（scHandleLine）。
 // 写之前先删旧文件，让等待方用「文件重新出现」判定本轮完成。
 static int scSigWrite(void) {
     unlink(SC_SIG_FILE);
@@ -473,7 +496,7 @@ static int scSigWrite(void) {
         SBLogSync("SCR sig FAIL src=%s", src);
         return 0;
     }
-    char hexout[64];
+    char hexout[80];
     int n = scSigOf(img, hexout, (int)sizeof hexout);
     CGImageRelease(img);
     if (n <= 0) {
@@ -481,7 +504,7 @@ static int scSigWrite(void) {
         SBLogSync("SCR sig hex fail src=%s", src);
         return 0;
     }
-    char line[96];
+    char line[112];
     snprintf(line, sizeof line, "%s %ld\n", hexout, (long)scNowMs());
     FILE *f = fopen(SC_SIG_FILE, "w");
     if (!f) {

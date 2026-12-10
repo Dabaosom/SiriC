@@ -110,7 +110,7 @@ int SBPageSigRaw(char *out, int sz) {
     while (pgNowMs() - t0 < 1600) {
         FILE *sf = fopen(PG_SIG_FILE, "r");
         if (sf) {
-            char line[96];
+            char line[112];
             line[0] = 0;
             if (fgets(line, sizeof line, sf)) {
                 char *sp = strchr(line, ' ');
@@ -135,7 +135,7 @@ int SBPageSigRaw(char *out, int sz) {
 int SBPageSig(char *out, int sz) {
     if (!out || sz < 8) return 0;
     out[0] = 0;
-    char sig[64];
+    char sig[80];
     if (!SBPageSigRaw(sig, (int)sizeof sig)) return 0;
     const char *f = pgFrontRaw();
     snprintf(out, (size_t)sz, "%s#%s", f[0] ? f : "?", sig);
@@ -150,23 +150,28 @@ static int pgHexVal(char c) {
 }
 
 // 差异 0..100。只比 '#' 之后的指纹部分；入参可以是纯 hex 也可以是完整签名。
+// 1.9.1：指纹从 48 位变 64 位（每格多了一个方差位）。这里按两份里较短的长度逐字符比，
+// 满量程按实际长度算，所以 48 和 64 两种格式都能出数，不会因为格式不同就直接判 100。
 int SBPageDiff(const char *a, const char *b) {
     if (!a || !b) return 100;
     const char *sa = strchr(a, '#');
     const char *sb = strchr(b, '#');
     sa = sa ? sa + 1 : a;
     sb = sb ? sb + 1 : b;
-    if (strlen(sa) < 48 || strlen(sb) < 48) return 100;
+    size_t la = strlen(sa), lb = strlen(sb);
+    if (la < 48 || lb < 48) return 100;
+    int n = (int)(la < lb ? la : lb);
+    if (n > 64) n = 64;
 
     int sum = 0;
-    for (int i = 0; i < 48; i++) {
+    for (int i = 0; i < n; i++) {
         int va = pgHexVal(sa[i]);
         int vb = pgHexVal(sb[i]);
         if (va < 0 || vb < 0) return 100;
         int d = va - vb;
         sum += (d < 0 ? -d : d);
     }
-    return sum * 100 / 336;
+    return sum * 100 / (n * 7);
 }
 
 // 等前台变成目标 App。返回 1=到了，0=超时。
@@ -186,8 +191,8 @@ int SBWaitFront(const char *bid, int timeoutMs) {
 // tol 建议 2（静止）或 6（允许时钟/状态栏跳动）。
 int SBWaitStable(int tol, int timeoutMs, char *lastSig, int sigSz) {
     long t0 = pgNowMs();
-    char prev[64] = "";
-    char cur[64] = "";
+    char prev[80] = "";
+    char cur[80] = "";
     int have = 0;
 
     while (pgNowMs() - t0 < timeoutMs) {
