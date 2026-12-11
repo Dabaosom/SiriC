@@ -1851,6 +1851,7 @@ static void SBDoAnswer(void *ctx) {
                     SBLogSync("ACE rest none");
                 }
             }
+            (void)speak; (void)rest;   // 2026-12-11：上屏不再带 speakableText，这两个值只保留原计算逻辑
             if (a && sbResGate(g_taskId, a, "final")) {
                 sbResReplayPending(job->conn);   // 1.8.80：先把欠着的那条补显
                 // 2026-12-11：上屏这条不再带 speakableText。原生 TTS 在这台机器上
