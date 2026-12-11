@@ -1,0 +1,6 @@
+* text=auto eol=lf
+control text eol=lf
+*.plist text eol=lf
+*.m text eol=lf
+*.h text eol=lf
+*.sh text eol=lf
