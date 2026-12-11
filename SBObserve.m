@@ -135,28 +135,35 @@ int SBObsRewriteHeld(id text, id speak) {
     id view = SBNewC("SAUIAssistantUtteranceView");
     if (view) {
         SBSetC(view, "setText:", text);
-        SBSetC(view, "setSpeakableText:", speak ? speak : text);
+        // 2026-12-11：这里必须为 nil。之前写的是 speak ? speak : text，
+        // 于是系统放行后按 speakableText 再念一遍，本地 SBTTSSpeak 也念一遍，
+        // 同一句话响两遍（用户听到的「两个声音」就是这么来的）。
+        // _setShouldSpeak:NO 在这台 iOS 17 上拦不住朗读，只有文本为空才真不念。
+        SBSetC(view, "setSpeakableText:", nil);
+        SBLogSync("OBS rewrite speak=nil");
         if (!SBSetC(cmd, "setViews:", SBArr1(view))) SBLogSync("OBS rewrite setViews fail");
         SBMsgC(view, "release");
     } else {
         SBLogSync("OBS rewrite view nil");
     }
     SBSetC(cmd, "setDialogPhase:", SBStr("Completion"));
-    // 1.8.151：强制这一轮「要说话」。
-    // 文本源请求（startRequestWithText:）默认 shouldSpeak=NO，只上屏不朗读；
-    // 语音源才念。改写放行前把它扳成 YES，TTS 才会真的跑。
+    // 1.8.199：这里从 YES 改成 NO。
+    // 历史：1.8.151 为了让「改写后的原生那条」念出声，把 shouldSpeak 扳成 YES；
+    // 但 sbSayRun 第一步已经用 AVSpeech（SBTTSSpeak）念过一遍，两处一起响 = 双声，
+    // 且内容相同（都是我们的文本），用户听到的就是「一样的两遍」。
+    // 现在统一口径：声音只由 SBTTSSpeak 出，原生这条只上屏。
     if (conn && SBHasSelC(conn, "_setShouldSpeak:")) {
         static void *p_send2 = NULL;
         if (!p_send2) p_send2 = dlsym(RTLD_DEFAULT, "objc_msgSend");
         if (p_send2) {
-            ((void (*)(id, SEL, BOOL))p_send2)(conn, sel_registerName("_setShouldSpeak:"), YES);
-            SBLogSync("OBS rewrite shouldSpeak=YES");
+            ((void (*)(id, SEL, BOOL))p_send2)(conn, sel_registerName("_setShouldSpeak:"), NO);
+            SBLogSync("OBS rewrite shouldSpeak=NO");
         }
     }
     if (conn && SBHasSelC(conn, "_tellDelegateShouldSpeakChanged:")) {
         static void *p_send3 = NULL;
         if (!p_send3) p_send3 = dlsym(RTLD_DEFAULT, "objc_msgSend");
-        if (p_send3) ((void (*)(id, SEL, BOOL))p_send3)(conn, sel_registerName("_tellDelegateShouldSpeakChanged:"), YES);
+        if (p_send3) ((void (*)(id, SEL, BOOL))p_send3)(conn, sel_registerName("_tellDelegateShouldSpeakChanged:"), NO);
     }
     g_holdFired = 1;
     SBLogSync("OBS rewrite held ok");
@@ -178,6 +185,7 @@ int SBObsHeldAlive(void) {
 // _requestDidEnd 是「本轮请求结束」的收尾点，void、无回执，按住它不会悬挂任何东西。
 static void sbObsReqEnd(id self, SEL _cmd) {
     if (SBAIPending()) { SBLogSync("OBS hold reqEnd"); return; }
+    if (SBListenKeepActive()) { SBLogSync("OBS reqEnd held by listen keep"); return; }
     SBLogSync("OBS reqEnd");
     if (g_obsReqEnd) ((void (*)(id, SEL))g_obsReqEnd)(self, _cmd);
 }
@@ -228,6 +236,38 @@ static void sbHoldTick(int gen, int n) {
     }
     SBLogSync("OBS held reply timeout");
     SBFlushHeldReply();
+}
+
+// 2026-12-11：从入站命令里捞可朗读文本（SAUIAssistantUtteranceView.speakableText 等）。
+// 用于「原生一律不发声、改由本地 Yue 念」的统一出声策略。
+static void *p_obsSend = NULL;
+static const char *sbObsAceText(id cmd, char *buf, int sz) {
+    buf[0] = 0;
+    if (!cmd || !SBHasSelC(cmd, "views")) return buf;
+    id views = SBMsgC(cmd, "views");
+    if (!views || !SBHasSelC(views, "count")) return buf;
+    if (!p_obsSend) p_obsSend = dlsym(RTLD_DEFAULT, "objc_msgSend");
+    if (!p_obsSend) return buf;
+    unsigned long n = ((unsigned long (*)(id, SEL))p_obsSend)(views, sel_registerName("count"));
+    if (n > 4) n = 4;
+    for (unsigned long i = 0; i < n; i++) {
+        id v = ((id (*)(id, SEL, unsigned long))p_obsSend)(views, sel_registerName("objectAtIndex:"), i);
+        if (!v) continue;
+        static const char *sels[] = { "speakableText", "speechText", "text", NULL };
+        for (int k = 0; sels[k]; k++) {
+            if (!SBHasSelC(v, sels[k])) continue;
+            id s = ((id (*)(id, SEL))p_obsSend)(v, sel_registerName(sels[k]));
+            if (!s || !SBHasSelC(s, "UTF8String")) continue;
+            const char *u = (const char *)((const char *(*)(id, SEL))p_obsSend)(s, sel_registerName("UTF8String"));
+            if (!u || !*u) continue;
+            int len = (int)strlen(u);
+            if (len > sz - 1) len = sz - 1;
+            memcpy(buf, u, (size_t)len);
+            buf[len] = 0;
+            return buf;
+        }
+    }
+    return buf;
 }
 
 static void sbObsCmd(id self, SEL _cmd, id cmd, id reply) {
@@ -301,6 +341,26 @@ static void sbObsCmd(id self, SEL _cmd, id cmd, id reply) {
         return;
     }
 
+    // 2026-12-11：统一出声。唤醒应答（「嗯」「在呢」）、短确认、系统卡片这些
+    // 入站 SAUIAddViews 仍走原生 TTS，音色不受控。这里一律关掉原生朗读，
+    // 把它的文本用本地 Yue 念一遍 —— 全机只留一个声音。
+    if (cn && !strcmp(cn, "SAUIAddViews")) {
+        char tbuf[1024];
+        sbObsAceText(cmd, tbuf, sizeof(tbuf));
+        id ph = SBHasSelC(cmd, "dialogPhase") ? SBMsgC(cmd, "dialogPhase") : nil;
+        const char *phs = (ph && SBHasSelC(ph, "UTF8String"))
+            ? (const char *)SBMsgC(ph, "UTF8String") : "-";
+        SBLogSync("OBS say mute phase=%s text=%s", phs ? phs : "-", tbuf[0] ? tbuf : "(none)");
+        if (!p_obsSend) p_obsSend = dlsym(RTLD_DEFAULT, "objc_msgSend");
+        if (p_obsSend && SBHasSelC(self, "_setShouldSpeak:")) {
+            ((void (*)(id, SEL, BOOL))p_obsSend)(self, sel_registerName("_setShouldSpeak:"), NO);
+        }
+        if (p_obsSend && SBHasSelC(self, "_tellDelegateShouldSpeakChanged:")) {
+            ((void (*)(id, SEL, BOOL))p_obsSend)(self, sel_registerName("_tellDelegateShouldSpeakChanged:"), NO);
+        }
+        if (tbuf[0]) SBTTSSpeak(tbuf);
+    }
+
     SBLogSync("OBS cmd %s pend=%d cool=%d", cn, SBAIPending() ? 1 : 0, SBCooling() ? 1 : 0);
     if (g_obsCmd) ((void (*)(id, SEL, id, id))g_obsCmd)(self, _cmd, cmd, reply);
 }
@@ -312,6 +372,7 @@ static void sbObsTimeout(id self, SEL _cmd, id reason) {
     } else {
         SBLogSync("OBS timeout (nonstr)");
     }
+    if (SBListenKeepActive()) { SBLogSync("OBS timeout held by listen keep"); return; }
     if (g_obsTimeout) ((void (*)(id, SEL, id))g_obsTimeout)(self, _cmd, reason);
 }
 
@@ -344,8 +405,42 @@ static IMP g_obsPvcPresent = NULL;
 static IMP g_obsPvcState = NULL;
 static volatile long g_pvcStateNow = -1;   // 1.8.75：最近一次 setPresentationState: 的状态值，仅观测
 
+static int g_reviveN = 0;      // 1.8.211：保活期内重开音频会话的次数
+static time_t g_reviveAt = 0;
+
 static void sbObsPvcState(id self, SEL _cmd, long state) {
     g_presentVC = self;
+    // 1.8.210：保活期间不许进 4(dismissing)/5(dismissed)。
+    // 19:43:27 实测：状态改回 2 之后界面确实不走，但 ASR 音频会话在激活后第 8 秒自己停了，
+    // 麦克风不听了 —— 所以光拦 UI 没用，必须连着把会话重开。
+    // 1.8.211：拦 4/5 的同时，200ms 后补一次 SBSiriActivate，把录音通道重新打开；
+    // 保活期内最多补 8 次（约 25 秒），不会无限循环。
+    if ((state == 4 || state == 5) && SBListenKeepActive()) {
+        g_pvcStateNow = 2;
+        time_t now = time(NULL);
+        if (now - g_reviveAt > 30) { g_reviveN = 0; g_reviveAt = now; }
+        // 1.8.212：只补 1 次。上一版补 8 次，面板被连续拉起 8 遍，看着就是「一直重复起来」。
+        int rev = (g_reviveN < 1) ? ++g_reviveN : 0;
+        SBLogSync("OBS pvc state=%ld held -> 2 revive=%d", state, rev);
+        if (g_obsPvcState) ((void (*)(id, SEL, long))g_obsPvcState)(self, _cmd, 2);
+        if (rev) {
+            // 1.8.217：正在播报时绝不激活。20:15:02 播报才起 0.8 秒，revive 就把 Siri 拉起来，
+            // 音频会话被抢，听起来就是「先出现监听、然后才开始念」。播报期间只拦状态，
+            // 激活留给播报结束后那条线程。
+            if (SBTTSSpeaking()) {
+                SBLogSync("LISTEN revive skipped: still speaking");
+            } else {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.2 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
+                    if (SBListenKeepActive() && !SBTTSSpeaking()) {
+                        SBLogSync("LISTEN revive #%d", rev);
+                        SBSiriActivate();
+                    }
+                });
+            }
+        }
+        return;
+    }
     g_pvcStateNow = state;
     SBLogSync("OBS pvc state=%ld", state);
     if (g_obsPvcState) ((void (*)(id, SEL, long))g_obsPvcState)(self, _cmd, state);
@@ -395,6 +490,7 @@ int SBSiriPVCReady(void) { return g_presentVC ? 1 : 0; }
 long SBSiriPVCStateNow(void) { return g_pvcStateNow; }
 
 static void sbObsDisappear(id self, SEL _cmd, BOOL animated) {
+    if (SBListenKeepActive()) { SBLogSync("OBS disappear held by listen keep"); return; }
     SBLogSync("OBS viewWillDisappear %d pend=%d", (int)animated, SBAIPending() ? 1 : 0);
     g_siriVis = 0;
     g_siriVC = nil;
@@ -403,6 +499,7 @@ static void sbObsDisappear(id self, SEL _cmd, BOOL animated) {
 }
 
 static void sbObsDidDisappear(id self, SEL _cmd, BOOL animated) {
+    if (SBListenKeepActive()) { SBLogSync("OBS didDisappear held by listen keep"); return; }
     SBLogSync("OBS viewDidDisappear %d", (int)animated);
     g_siriVis = 0;
     if (g_obsDidDisappear) ((void (*)(id, SEL, BOOL))g_obsDidDisappear)(self, _cmd, animated);

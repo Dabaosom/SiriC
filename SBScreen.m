@@ -32,8 +32,10 @@
 #import <CoreGraphics/CoreGraphics.h>
 #import <ImageIO/ImageIO.h>
 
-#define SC_CMD_FILE   SB_HOME_DIR "/screen.cmd"
-#define SC_JPG_FILE   SB_HOME_DIR "/shot.jpg"
+#define SC_DOCS_DIR   "/var/mobile/Documents/SiriBridge/io"
+#define SC_CMD_FILE   SC_DOCS_DIR "/screen.cmd"
+// 12-11：SB_HOME_DIR 在 RootHide 下 SpringBoard 读不到（ENOENT），截图改落容器 Documents
+#define SC_JPG_FILE   SC_DOCS_DIR "/shot.jpg"
 #define SC_B64_FILE   SB_HOME_DIR "/shot.b64"
 #define SC_MARK_FILE  SB_HOME_DIR "/screen_boot.txt"
 #define SC_SIG_FILE   SB_HOME_DIR "/sig.txt"
@@ -542,8 +544,8 @@ static int scDoShot(int tw, int th, int rawMode, int wantB64) {
     size_t ow = CGImageGetWidth(useImg), oh = CGImageGetHeight(useImg);
     int ar, ag, ab;
     scAvgColor(srcImg, &ar, &ag, &ab);
-    SBLogSync("SCR shot src=%s px=%zux%zu -> pt=%zux%zu bytes=%ld file=%ld b64=%ld avg=%d,%d,%d ms=%ld n=%d fail=%d",
-              src, pw, ph, ow, oh,
+    SBLogSync("SCR shot src=%s px=%zux%zu cap=%zux%zu pt=%dx%d bytes=%ld file=%ld b64=%ld avg=%d,%d,%d ms=%ld n=%d fail=%d",
+              src, pw, ph, ow, oh, g_scPtW, g_scPtH,
               jpg ? (long)CFDataGetLength(jpg) : -1L,
               wrote, b64Len, ar, ag, ab, scNowMs() - t0, g_scShots + 1, g_scFails);
 
@@ -568,6 +570,19 @@ static int scHandleLine(char *line) {
     if (!strcmp(op, "state") || !strcmp(op, "info")) { scState(); return 1; }
     if (!strcmp(op, "sig")) { scSigWrite(); return 1; }
 
+    // 12-11 14:0x：给 ssh 侧一条离线自测入口 —— 把当前 shot.jpg 跑一遍完整 OCR，
+    // 结果落 ocr_test.json。这样验证颜色/红块不用每次都喊 Siri。
+    if (!strncmp(op, "ocr", 3)) {
+        static char jbuf[8192];
+        int t0 = (int)scNowMs();
+        int ok = SBAVisionOCR(SC_JPG_FILE, g_scPtW, g_scPtH, 70, jbuf, (int)sizeof jbuf);
+        int ms = (int)scNowMs() - t0;
+        FILE *f = fopen(SC_DOCS_DIR "/ocr_test.json", "w");
+        if (f) { if (ok) fwrite(jbuf, 1, strlen(jbuf), f); else fputs(jbuf, f); fclose(f); }
+        SBLogSync("SCR ocr test ok=%d len=%d ms=%d", ok, (int)strlen(jbuf), ms);
+        return 1;
+    }
+
     if (!strncmp(op, "scale", 5)) {
         double n = 0;
         if (sscanf(op + 5, "%lf", &n) == 1 && n >= 1 && n <= 6) {
@@ -585,13 +600,24 @@ static int scHandleLine(char *line) {
 
         if (op[4] == 'b') { wantB64 = 1; }
         else if (!strcmp(rest, "raw")) { raw = 1; }
-        else if (!strcmp(rest, "uikit")) { g_scWantUikit = 1; }
+        else if (!strncmp(rest, "uikit", 5)) {
+            // 04:2x：允许 "shot uikit 860 1864"，一次走完「换抓图源 + 定尺寸」。
+            // window-surface 在 App 推新页面后可能给到上一帧，换 _UICreateScreenUIImage 重取。
+            g_scWantUikit = 1;
+            double a = 0, b = 0;
+            if (sscanf(rest + 5, "%lf %lf", &a, &b) == 2 && a > 0 && b > 0) {
+                tw = (int)a; th = (int)b;
+                // 14:3x：tw/th 只是"抓多大"，不是屏幕点尺寸。
+                // 以前这里顺手写了 g_scPtW/g_scPtH，把 430x932 点坐标系覆盖成 860x1864 / 1290x2796 像素，
+                // OCR 交出去的坐标就带 2~3 倍放大，下游所有按点的分区规则（状态栏/标签栏/底栏/块高）全部错位。
+            }
+        }
         else if (!strcmp(rest, "b64") || !strcmp(rest, "base64")) { wantB64 = 1; }
         else if (rest[0]) {
             double a = 0, b = 0;
             if (sscanf(rest, "%lf %lf", &a, &b) == 2 && a > 0 && b > 0) {
                 tw = (int)a; th = (int)b;
-                g_scPtW = tw; g_scPtH = th;
+                // 同上：只定抓图尺寸，点坐标系固定 430x932 不动。
             }
         }
 

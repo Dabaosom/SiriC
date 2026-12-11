@@ -303,6 +303,34 @@ int SBRunTool(const char *name, const char *argsJson, int taskId, char *out, int
         return 0;
     }
 
+    // 1.8.212：动作类工具原地打转拦截。
+    // 19:48:52~19:50:48 在美团里把 search_in_app(美团,环保) 连调 4 次，拼多多那次找了 3 次剪刀，
+    // 根因是 OCR 一直失败、模型拿不到屏幕内容，就一遍遍重来。这里对「有副作用的工具」
+    // 统计最近 8 次调用的签名，同一签名第 3 次出现就拒掉，逼模型换策略或收尾。
+    // screenshot / ocr_screen / find_element 属于取信息，不拦。
+    if (!strcmp(name, "open_app") || !strcmp(name, "search_in_app") ||
+        !strcmp(name, "tap_screen") || !strcmp(name, "input_text") ||
+        !strcmp(name, "swipe_screen") || !strcmp(name, "launch_url")) {
+        static char ring[8][200];
+        static int ridx = 0;
+        char sig[200];
+        snprintf(sig, sizeof sig, "%s|%.160s", name, argsJson ? argsJson : "");
+        int cnt = 0;
+        for (int i = 0; i < 8; i++) if (!strcmp(ring[i], sig)) cnt++;
+        // 1.8.215：搜索/开 App 是幂等动作，重复一次只会把已经点进去的页面顶掉
+        // （20:06:43 已经在"冰糖心苹果"详情页，20:06:51 又搜一次"苹果"，被打回列表）。
+        // 这两类第 2 次就拦；点击/输入保留 3 次余量（同一位置连点是双击、连输是改错）。
+        int lim = (!strcmp(name, "search_in_app") || !strcmp(name, "open_app")) ? 1 : 2;
+        if (cnt >= lim) {
+            SBLogSync("RT repeat block %s cnt=%d sig=%s", name, cnt + 1, sig);
+            rtOut(out, sz, taskId, "failed", NULL, "REPEAT_BLOCKED",
+                  "这个动作刚才已经做过一次了，页面就在你面前：直接看当前 OCR 结果继续，或者告诉我做不到，不要重新搜索");
+            return 0;
+        }
+        snprintf(ring[ridx], sizeof ring[0], "%s", sig);
+        ridx = (ridx + 1) % 8;
+    }
+
     if (!strcmp(name, "open_app")) {
         char bid[128], nm[128];
         rtJsonStr(argsJson, "bundle_id", bid, (int)sizeof bid);
@@ -616,11 +644,18 @@ int SBRunTool(const char *name, const char *argsJson, int taskId, char *out, int
         }
         const char *rp = argsJson ? strstr(argsJson, "\"reuse\"") : NULL;
         if (rp && strstr(rp, "true")) reuse = 1;
+        // 04:2x：{"uikit":true} 走 _UICreateScreenUIImage 强制重取一帧。
+        // 起因：拼多多详情页已经推上来，window-surface 拿到的还是上一帧搜索页，
+        // 导致判定器连着七次都说「没点开」。
+        int useUikit = 0;
+        const char *up = argsJson ? strstr(argsJson, "\"uikit\"") : NULL;
+        if (up && strstr(up, "true")) { useUikit = 1; reuse = 0; }
 
         const char *jpgPath = SB_HOME_DIR "/shot.jpg";
         const char *cmdPath = SB_HOME_DIR "/screen.cmd";
         int haveShot = 0;
 
+        SBLogCrit("RT ocr_screen enter max=%d reuse=%d", maxItems, reuse);
         if (reuse) {
             struct stat st;
             if (stat(jpgPath, &st) == 0 && st.st_size > 2000) haveShot = 1;
@@ -629,33 +664,52 @@ int SBRunTool(const char *name, const char *argsJson, int taskId, char *out, int
             unlink(jpgPath);
             FILE *cf = fopen(cmdPath, "w");
             if (!cf) {
-                SBLogSync("RT ocr_screen: cannot write screen.cmd");
+                SBLogCrit("RT ocr_screen: cannot write screen.cmd");
                 rtOut(out, sz, taskId, "failed", NULL, "SHOT_CMD_WRITE_FAILED", "cannot write screen.cmd");
                 return 0;
             }
-            fprintf(cf, "shot 860 1864\n");
+            fprintf(cf, useUikit ? "shot uikit 1290 2796\n" : "shot 1290 2796\n");
             fclose(cf);
-            // 同 screenshot：必须等文件真正写完（>2000 字节），不能只看存在
-            for (int i = 0; i < 30; i++) {
+            // 同 screenshot：必须等文件真正写完（>2000 字节），不能只看存在。
+            // 04:44：3 秒太紧 —— uikit 抓图超时后回落到 window-surface 时整条要 3.1 秒，
+            // 刚好错过窗口，于是明明出了图却报「没出图」。放到 8 秒。
+            for (int i = 0; i < 80; i++) {
                 usleep(100000);
                 struct stat stq;
                 if (stat(jpgPath, &stq) == 0 && stq.st_size > 2000) { haveShot = 1; break; }
             }
             if (!haveShot) {
                 unlink(cmdPath);
-                SBLogSync("RT ocr_screen: shot.jpg not produced in 3s");
+                SBLogCrit("RT ocr_screen: shot.jpg not produced in 3s");
                 rtOut(out, sz, taskId, "failed", NULL, "SHOT_TIMEOUT", "screen capture produced nothing in 3s");
                 return 0;
             }
         }
 
-        char buf[8192];
-        int ok = sbdOcrCall(jpgPath, 430, 932, maxItems, buf, (int)sizeof buf);
+        char buf[16384];
+        // 12-11 14:0x：改成**先进程内 Vision**，daemon 退为兜底。
+        // 原因：daemon 只回纯文字，而通用屏幕模型还需要底色/饱和度/红块，
+        // 这些必须和 OCR 同一帧、同一次解码才能对齐（分开抓图会错帧）。
+        struct timespec tt0, tt1;
+        clock_gettime(CLOCK_MONOTONIC, &tt0);
+        int ok = SBAVisionOCR(jpgPath, 430, 932, maxItems, buf, (int)sizeof buf);
+        clock_gettime(CLOCK_MONOTONIC, &tt1);
+        int msLocal = (int)((tt1.tv_sec - tt0.tv_sec) * 1000 + (tt1.tv_nsec - tt0.tv_nsec) / 1000000);
+        if (!ok) {
+            SBLogCrit("RT ocr_screen local failed <%s> %dms, daemon fallback",
+                      buf[0] ? buf : "", msLocal);
+            memset(buf, 0, sizeof buf);
+            int okd = sbdOcrCall(jpgPath, 430, 932, maxItems, buf, (int)sizeof buf);
+            SBLogCrit("RT ocr_screen daemon ok=%d len=%d", okd, (int)strlen(buf));
+            if (okd) ok = 1;
+        } else {
+            SBLogCrit("RT ocr_screen local ok=1 %dms rich=1", msLocal);
+        }
         // 完整结果落一份 ocr.json：日志行有长度上限，长 JSON 会被截断，
         // 而这份结果既要给 Agent，也要能事后审计，所以单独落盘。
         FILE *of = fopen(SB_HOME_DIR "/ocr.json", "w");
         if (of) { fwrite(buf, 1, strlen(buf), of); fclose(of); }
-        SBLogSync("RT ocr_screen reuse=%d ok=%d len=%d", reuse, ok, (int)strlen(buf));
+        SBLogCrit("RT ocr_screen reuse=%d ok=%d len=%d", reuse, ok, (int)strlen(buf));
         if (!ok) {
             rtOut(out, sz, taskId, "failed", NULL, "OCR_FAILED", buf);
             return 0;
@@ -1026,6 +1080,38 @@ int SBRunTool(const char *name, const char *argsJson, int taskId, char *out, int
                   path, h ? 1 : 0, bl ? 1 : 0, cls ? 1 : 0, e1s, e2s);
         rtOut(out, sz, taskId, "success", info, NULL, NULL);
         return 1;
+    }
+
+    // 1.8.196：需要用户回答时把 Siri 叫起来。
+    // 任务在后台跑时 Siri 已被系统挂起，人不点球就听不到追问。这里发起一次 VoiceTrigger 激活，
+    // 效果等同用户说"嘿 Siri"：Siri 起身进聆听。麦克风仍归 Siri，我们不录音、不抢音频会话。
+    // 只报「已发起激活」，Siri 是否真的画出来要调用方自己用 SBPageSig 前后对比确认。
+    if (!strcmp(name, "ask_user")) {
+        char q[256] = { 0 };
+        rtJsonStr(argsJson, "question", q, (int)sizeof q);
+        if (!q[0]) {
+            rtOut(out, sz, taskId, "failed", NULL, "BAD_ARGS", "需要 question");
+            return 0;
+        }
+        int waitMs = rtJsonInt(argsJson, "wait_ms", 800);
+        if (waitMs < 0) waitMs = 0;
+        if (waitMs > 4000) waitMs = 4000;
+        SBLogSync("RT ask_user activate wait=%dms q=%s", waitMs, q);
+        // 1.8.209：这条激活以前没开保活，19:30:52 激活、19:30:56 就被 timeout 收面板，
+        // 用户刚听到问题还没答就没了。和播报后的自动聆听一样，一律保活 20 秒。
+        SBListenKeepSet(20);
+        int ok = SBSiriActivate();
+        if (waitMs) usleep((useconds_t)waitMs * 1000);
+        char qe[600] = { 0 };
+        rtEsc(q, qe, (int)sizeof qe);
+        char res[800];
+        snprintf(res, sizeof res,
+                 "{\"activated\":%s,\"state\":\"%s\",\"question\":\"%s\","
+                 "\"note\":\"Siri 已唤醒并进入聆听，用户开口即可回答；失败时提示用户手动点一下球\"}",
+                 ok ? "true" : "false", SBSiriState(), qe);
+        rtOut(out, sz, taskId, ok ? "success" : "failed", res, ok ? NULL : "SIRI_ACTIVATE_FAIL",
+              ok ? NULL : SBSiriState());
+        return ok;
     }
 
     // 已注册但还没实现执行体的工具，必须如实报「未实现」，不能假装成功

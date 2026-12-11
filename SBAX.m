@@ -1,8 +1,16 @@
-// SBAX.m — 1.6.40
+// SBAX.m — 1.7.6
 // 用 AXUIElement（辅助功能通道）做跨进程"看控件 / 点控件"。
-// 不注入目标 App，不需要 HID 投递 entitlement，不碰 backboardd。
-// 走文件命令通道：/rootfs/private/var/mobile/Library/SiriBridge/cmd.txt（Shell 侧写）
-//                /var/mobile/Library/SiriBridge/out.txt（SpringBoard 侧写，Shell 用 /rootfs 前缀读）
+// 本轮按 witchan/ios-mcp 的实测实现补齐七处：
+//   1. AccessibilityUI.framework + AXUIClient(VoiceOver) 注册，真正把 AX 服务叫起来
+//   2. _AXDevicePrimeDisplayManager() / _AXSApplicationAccessibilitySetEnabled() / _AXSVoiceOverTouchSetUsageConfirmed()
+//   3. __AXSetRequestingClient(2) 每次查询前都调，不是只在 BOOT 调一次
+//   4. _AXAddAssociatedPid 双向 + displayType 1/0 两轮
+//   5. AXUIElementCopyElementAtPosition 的 iOS ABI：出参在第二个位置（x1），浮点在 d0/d1
+//   6. 属性名走 XCTest 私有命名空间 kAXXCAttribute*，缺失时回退 AXChildren/AXFrame 等
+//   7. 前台 App 走 AXFrontBoardUtils 的 AXFrontBoardFocusedAppPID，回退 SpringBoard._accessibilityFrontMostApplication
+//
+// 注意：本 dylib 在 RootHide 下 ObjC 字面量（@"…"/@[]/@{}）fixup 不生效，
+//       全部改用 objc_getClass + SBStr/SBArr1/SBDict2 + sel_registerName。
 
 #import "SiriBridge.h"
 #import <sys/sysctl.h>
@@ -11,52 +19,391 @@
 #import <string.h>
 #import <errno.h>
 #import <unistd.h>
+#import <UIKit/UIKit.h>
 
 typedef CFTypeRef AXEl;
 typedef int AXErr;
 
+// ---------------- 句柄与符号 ----------------
+static void *g_libAX = NULL;      // Accessibility.framework / libAccessibility.dylib
+static void *g_libUtil = NULL;    // AccessibilityUtilities.framework
+static void *g_libAXUI = NULL;    // AccessibilityUI.framework
+static void *g_libFB = NULL;      // AXFrontBoardUtils.framework
+
 static AXEl (*FApp)(int);
+static AXEl (*FAppPriv)(int);
+static AXEl (*FSysWide)(void);
 static AXErr (*FCopy)(AXEl, CFStringRef, CFTypeRef *);
+static AXErr (*FCopyMulti)(AXEl, CFArrayRef, uint64_t, CFArrayRef *);
 static AXErr (*FAct)(AXEl, CFStringRef);
-static AXErr (*FAt)(AXEl, float, float, AXEl *);
-static int g_axState = 0;   // 0 未探测 / 1 可用 / -1 不可用
+static AXErr (*FAt)(AXEl, AXEl *, float, float);            // iOS ABI
+static AXErr (*FAtCtx)(AXEl, unsigned, AXEl *, int, float, float);
+static AXErr (*FAtDisp)(AXEl, unsigned, AXEl *, int, float, float);
+static AXErr (*FTimeout)(AXEl, float);
+static AXErr (*FGetPid)(AXEl, int *);
+static void (*FAssoc)(int, int, int);
+static bool (*FIsAssoc)(int);
+static bool (*FIsAssocDT)(int, int);
+static void (*FSetClient)(unsigned);
+static BOOL (*FAXEnabled)(void);
+static void (*FAXSet)(BOOL);
+static BOOL (*FVOConfirmed)(void);
+static void (*FVOConfirm)(BOOL);
+static void (*FPrimeDisplay)(void);
+static int (*FFBFrontPid)(void);
+static bool (*FValueGet)(CFTypeRef, int, void *);
+static CFTypeID (*FValueTypeID)(void);
+
+static int g_axState = 0;         // 0 未探测 / 1 可用 / -1 不可用
+static int g_axPrimed = 0;        // 1 = 已 prime + 已注册 AXUIClient
+
+// ---------------- 属性名 ----------------
+static CFStringRef gKChildren;
+static CFStringRef gKChildrenPlain;
+static CFStringRef gKLabel;
+static CFStringRef gKValue;
+static CFStringRef gKIdent;
+static CFStringRef gKFrame;
+static CFStringRef gKTraits;
+static CFStringRef gKVisible;
+static CFStringRef gKRole;
+static CFStringRef gKTitle;
+static CFStringRef gKCtxId;
 
 static CFStringRef AXK(const char *c) {
     return CFStringCreateWithCString(NULL, c, kCFStringEncodingUTF8);
 }
 
+// 先找 XCTest 的 kAXXC* 全局变量，找不到用字面量兜底
+static CFStringRef AXNamed(void *h, const char *sym, const char *lit) {
+    if (h) {
+        CFStringRef *p = (CFStringRef *)dlsym(h, sym);
+        if (p && *p) return (CFStringRef)CFRetain(*p);
+    }
+    return AXK(lit);
+}
+
+static void AXLoadNames(void) {
+    if (gKChildren) return;
+    void *h = g_libAX ? g_libAX : RTLD_DEFAULT;
+    gKChildren      = AXNamed(h, "kAXXCAttributeChildren", "AXChildren");
+    gKChildrenPlain = AXK("AXChildren");
+    gKLabel         = AXNamed(h, "kAXXCAttributeLabel", "AXLabel");
+    gKValue         = AXNamed(h, "kAXXCAttributeValue", "AXValue");
+    gKIdent         = AXNamed(h, "kAXXCAttributeIdentifier", "AXIdentifier");
+    gKFrame         = AXNamed(h, "kAXXCAttributeFrame", "AXFrame");
+    gKTraits        = AXNamed(h, "kAXXCAttributeTraits", "AXTraits");
+    gKVisible       = AXNamed(h, "kAXXCAttributeIsVisible", "AXIsVisible");
+    gKRole          = AXNamed(h, "kAXXCAttributeElementType", "AXRole");
+    gKTitle         = AXNamed(h, "kAXXCAttributeTitle", "AXTitle");
+    gKCtxId         = AXNamed(h, "kAXXCAttributeWindowContextId", "AXWindowContextId");
+}
+
+// ---------------- 符号解析 ----------------
+static void *AXDlFirst(const char **paths) {
+    for (int i = 0; paths[i]; i++) {
+        void *h = dlopen(paths[i], RTLD_NOW | RTLD_GLOBAL);
+        if (h) { SBLog("AX dl ok %s", paths[i]); return h; }
+        SBLog("AX dl fail %s", paths[i]);
+    }
+    return NULL;
+}
+
 static int SBAXReady(void) {
     if (g_axState) return g_axState > 0;
     g_axState = -1;
-    static const char *paths[] = {
-        "/System/Library/PrivateFrameworks/AXRuntime.framework/AXRuntime",
-        "/System/Library/PrivateFrameworks/AccessibilityUtilities.framework/AccessibilityUtilities",
-        "/System/Library/PrivateFrameworks/Accessibility.framework/Accessibility",
-        "/System/Library/Frameworks/ApplicationServices.framework/ApplicationServices",
+
+    static const char *axPaths[] = {
+        "/System/Library/Frameworks/Accessibility.framework/Accessibility",
         "/usr/lib/libAccessibility.dylib",
+        "/System/Library/PrivateFrameworks/AXRuntime.framework/AXRuntime",
         NULL
     };
-    void *hit = NULL;
-    for (int i = 0; paths[i]; i++) {
-        void *h = dlopen(paths[i], RTLD_NOW);
-        SBLog("AX dl %d h=%p %s", i, h, paths[i]);
-        if (h) {
-            void *f = dlsym(h, "AXUIElementCreateApplication");
-            if (f) { hit = h; FApp = (AXEl (*)(int))f; break; }
+    static const char *utilPaths[] = {
+        "/System/Library/PrivateFrameworks/AccessibilityUtilities.framework/AccessibilityUtilities",
+        NULL
+    };
+    g_libAX = AXDlFirst(axPaths);
+    g_libUtil = AXDlFirst(utilPaths);
+
+    void *h = g_libAX ? g_libAX : RTLD_DEFAULT;
+    void *hu = g_libUtil ? g_libUtil : RTLD_DEFAULT;
+
+    FApp   = (AXEl (*)(int))dlsym(h, "AXUIElementCreateApplication");
+    FAppPriv = (AXEl (*)(int))dlsym(h, "_AXUIElementCreateAppElementWithPid");
+    FSysWide = (AXEl (*)(void))dlsym(h, "AXUIElementCreateSystemWide");
+    FCopy  = (AXErr (*)(AXEl, CFStringRef, CFTypeRef *))dlsym(h, "AXUIElementCopyAttributeValue");
+    FCopyMulti = (AXErr (*)(AXEl, CFArrayRef, uint64_t, CFArrayRef *))dlsym(h, "AXUIElementCopyMultipleAttributeValues");
+    FAct   = (AXErr (*)(AXEl, CFStringRef))dlsym(h, "AXUIElementPerformAction");
+    FAt    = (AXErr (*)(AXEl, AXEl *, float, float))dlsym(h, "AXUIElementCopyElementAtPosition");
+    FAtCtx = (AXErr (*)(AXEl, unsigned, AXEl *, int, float, float))dlsym(h, "AXUIElementCopyElementUsingContextIdAtPosition");
+    FAtDisp= (AXErr (*)(AXEl, unsigned, AXEl *, int, float, float))dlsym(h, "AXUIElementCopyElementUsingDisplayIdAtPosition");
+    FTimeout = (AXErr (*)(AXEl, float))dlsym(h, "AXUIElementSetMessagingTimeout");
+    FGetPid = (AXErr (*)(AXEl, int *))dlsym(h, "AXUIElementGetPid");
+    FAssoc  = (void (*)(int, int, int))dlsym(h, "_AXAddAssociatedPid");
+    FIsAssoc= (bool (*)(int))dlsym(h, "_AXIsPidAssociated");
+    FIsAssocDT = (bool (*)(int, int))dlsym(h, "_AXIsPidAssociatedWithDisplayType");
+    FSetClient = (void (*)(unsigned))dlsym(h, "__AXSetRequestingClient");
+    FAXEnabled = (BOOL (*)(void))dlsym(h, "_AXSApplicationAccessibilityEnabled");
+    if (!FAXEnabled) FAXEnabled = (BOOL (*)(void))dlsym(h, "__AXSApplicationAccessibilityEnabled");
+    FAXSet = (void (*)(BOOL))dlsym(h, "_AXSApplicationAccessibilitySetEnabled");
+    if (!FAXSet) FAXSet = (void (*)(BOOL))dlsym(h, "__AXSApplicationAccessibilitySetEnabled");
+    FVOConfirmed = (BOOL (*)(void))dlsym(h, "_AXSVoiceOverTouchUsageConfirmed");
+    if (!FVOConfirmed) FVOConfirmed = (BOOL (*)(void))dlsym(h, "__AXSVoiceOverTouchUsageConfirmed");
+    FVOConfirm = (void (*)(BOOL))dlsym(h, "_AXSVoiceOverTouchSetUsageConfirmed");
+    if (!FVOConfirm) FVOConfirm = (void (*)(BOOL))dlsym(h, "__AXSVoiceOverTouchSetUsageConfirmed");
+    FPrimeDisplay = (void (*)(void))dlsym(hu, "_AXDevicePrimeDisplayManager");
+    FValueGet = (bool (*)(CFTypeRef, int, void *))dlsym(RTLD_DEFAULT, "AXValueGetValue");
+    if (!FValueGet) FValueGet = (bool (*)(CFTypeRef, int, void *))dlsym(h, "AXValueGetValue");
+    FValueTypeID = (CFTypeID (*)(void))dlsym(RTLD_DEFAULT, "AXValueGetTypeID");
+
+    // 前台 App pid（AXFrontBoardUtils）
+    g_libFB = dlopen("/System/Library/PrivateFrameworks/AXFrontBoardUtils.framework/AXFrontBoardUtils",
+                     RTLD_NOW | RTLD_GLOBAL);
+    if (g_libFB) FFBFrontPid = (int (*)(void))dlsym(g_libFB, "AXFrontBoardFocusedAppPID");
+
+    AXLoadNames();
+
+    SBLog("AX sym create=%d priv=%d sys=%d copy=%d multi=%d at=%d atctx=%d atdisp=%d timeout=%d",
+          !!FApp, !!FAppPriv, !!FSysWide, !!FCopy, !!FCopyMulti, !!FAt, !!FAtCtx, !!FAtDisp, !!FTimeout);
+    SBLog("AX sym assoc=%d isassoc=%d setclient=%d axen=%d axset=%d vo=%d voset=%d prime=%d fbpid=%d valget=%d",
+          !!FAssoc, !!FIsAssoc, !!FSetClient, !!FAXEnabled, !!FAXSet, !!FVOConfirmed, !!FVOConfirm,
+          !!FPrimeDisplay, !!FFBFrontPid, !!FValueGet);
+
+    if (!FCopy || (!FApp && !FAppPriv)) { SBLog("AX miss core"); return 0; }
+    g_axState = 1;
+    return 1;
+}
+
+// ---------------- AXUIClient 委托（运行时建类，避免字面量与类 fixup） ----------------
+static id g_axClient = nil;
+static id g_axDelegate = nil;
+
+static void SBAXVOOnInit(id self, SEL _cmd, id client, id msg) {
+    (void)self; (void)_cmd; (void)client;
+    const char *cls = msg ? object_getClassName(msg) : "-";
+    SBLog("AXUI init msg=%s", cls);
+}
+
+static id SBAXVOOnProc(id self, SEL _cmd, id client, id msg, id ident, id *err) {
+    (void)self; (void)_cmd; (void)client; (void)msg; (void)ident;
+    if (err) *err = nil;
+    return nil;
+}
+
+static Class SBAXDelegateClass(void) {
+    static Class cls = Nil;
+    if (cls) return cls;
+    Class base = objc_getClass("NSObject");
+    if (!base) return Nil;
+    cls = objc_allocateClassPair(base, "SBAXVoiceOverDelegate", 0);
+    if (!cls) return Nil;
+    class_addMethod(cls,
+        sel_registerName("userInterfaceClient:willActivateUserInterfaceServiceWithInitializationMessage:"),
+        (IMP)SBAXVOOnInit, "v@:@@");
+    class_addMethod(cls,
+        sel_registerName("userInterfaceClient:processMessageFromServer:withIdentifier:error:"),
+        (IMP)SBAXVOOnProc, "@@:@@@^@");
+    objc_registerClassPair(cls);
+    return cls;
+}
+
+static id SBAXNumBool(BOOL b) {
+    static Class c;
+    if (!c) c = objc_getClass("NSNumber");
+    return ((id (*)(id, SEL, BOOL))objc_msgSend)((id)c, sel_registerName("numberWithBool:"), b);
+}
+
+static void SBAXSend(id client, id msg, unsigned ident) {
+    if (!client || !msg) return;
+    SEL s = sel_registerName("sendAsynchronousMessage:withIdentifier:targetAccessQueue:completion:");
+    if (![client respondsToSelector:s]) { SBLog("AXUI no send selector"); return; }
+    ((void (*)(id, SEL, id, unsigned, id, id))objc_msgSend)(client, s, msg, ident, nil, nil);
+    SBLog("AXUI sent id=%u", ident);
+}
+
+// 必须在主线程调用
+static void SBAXPrimeAndBootstrap(void) {
+    if (!SBAXReady()) return;
+
+    BOOL enBefore = FAXEnabled ? FAXEnabled() : NO;
+    BOOL voBefore = FVOConfirmed ? FVOConfirmed() : NO;
+    if (FPrimeDisplay) FPrimeDisplay();
+    if (FAXSet) FAXSet(YES);
+    if (FVOConfirm) FVOConfirm(YES);
+    BOOL enAfter = FAXEnabled ? FAXEnabled() : NO;
+    BOOL voAfter = FVOConfirmed ? FVOConfirmed() : NO;
+    SBLog("AX prime axEn %d->%d vo %d->%d prime=%d", enBefore, enAfter, voBefore, voAfter, !!FPrimeDisplay);
+
+    if (!g_libAXUI) {
+        g_libAXUI = dlopen("/System/Library/PrivateFrameworks/AccessibilityUI.framework/AccessibilityUI",
+                           RTLD_NOW | RTLD_GLOBAL);
+        SBLog("AX dl AccessibilityUI h=%p", g_libAXUI);
+    }
+    Class cc = objc_getClass("AXUIClient");
+    if (!cc) { SBLog("AXUI class nil"); return; }
+
+    Class dc = SBAXDelegateClass();
+    if (!g_axDelegate && dc) {
+        g_axDelegate = ((id (*)(id, SEL))objc_msgSend)((id)dc, sel_registerName("new"));
+        SBLog("AXUI delegate=%p", g_axDelegate);
+    }
+    if (!g_axClient) {
+        id alloc = ((id (*)(id, SEL))objc_msgSend)((id)cc, sel_registerName("alloc"));
+        id s1 = SBStr("VOTAXUIClientIdentifier");
+        id s2 = SBStr("VoiceOver");
+        g_axClient = ((id (*)(id, SEL, id, id))objc_msgSend)(alloc,
+            sel_registerName("initWithIdentifier:serviceBundleName:"), s1, s2);
+        SBLog("AXUI client=%p", g_axClient);
+    }
+    if (!g_axClient) return;
+    if (g_axDelegate) {
+        SEL sd = sel_registerName("setDelegate:");
+        if ([g_axClient respondsToSelector:sd])
+            ((void (*)(id, SEL, id))objc_msgSend)(g_axClient, sd, g_axDelegate);
+    }
+
+    SBAXSend(g_axClient, SBDict2(SBAXNumBool(YES), SBStr("register"), nil, nil), 25);
+    SBAXSend(g_axClient, SBDict2(nil, nil, nil, nil), 8);
+    SBAXSend(g_axClient, SBDict2(SBAXNumBool(NO), SBStr("enabled"), nil, nil), 7);
+
+    g_axPrimed = 1;
+
+    Class sb = objc_getClass("SpringBoard");
+    if (sb) {
+        SEL sh = sel_registerName("sharedApplication");
+        id app = [((id)sb) respondsToSelector:sh]
+            ? ((id (*)(id, SEL))objc_msgSend)((id)sb, sh) : nil;
+        SEL fm = sel_registerName("_accessibilityFrontMostApplication");
+        if (app && [app respondsToSelector:fm]) {
+            id front = ((id (*)(id, SEL))objc_msgSend)(app, fm);
+            SBLog("AX front obj=%p cls=%s", front, front ? object_getClassName(front) : "-");
+        } else {
+            SBLog("AX front sel missing app=%p", app);
         }
     }
-    if (!FApp) {
-        void *f = dlsym(RTLD_DEFAULT, "AXUIElementCreateApplication");
-        if (f) { hit = RTLD_DEFAULT; FApp = (AXEl (*)(int))f; }
+}
+
+static void SBAXPrimeAsync(const char *why) {
+    if (g_axPrimed) return;
+    SBLog("AX prime req %s", why ? why : "-");
+    dispatch_async(dispatch_get_main_queue(), ^{
+        SBAXPrimeAndBootstrap();
+    });
+}
+
+// ---------------- 请求方伪装 + 进程关联 ----------------
+static void AXPrepClient(int remotePid) {
+    if (FSetClient) FSetClient(2);          // 每次查询前都要重设
+    if (!FAssoc || remotePid <= 0) return;
+    int local = (int)getpid();
+    bool ra = FIsAssoc ? FIsAssoc(remotePid) : false;
+    bool la = FIsAssoc ? FIsAssoc(local) : false;
+    bool ra1 = FIsAssocDT ? FIsAssocDT(remotePid, 1) : ra;
+    bool la1 = FIsAssocDT ? FIsAssocDT(local, 1) : la;
+    if (!ra1) FAssoc(local, remotePid, 1);
+    if (!la1) FAssoc(remotePid, local, 1);
+    if (!ra)  FAssoc(local, remotePid, 0);
+    if (!la)  FAssoc(remotePid, local, 0);
+    bool ra2 = FIsAssoc ? FIsAssoc(remotePid) : false;
+    bool la2 = FIsAssoc ? FIsAssoc(local) : false;
+    SBLog("AX assoc self=%d->%d remote=%d->%d", local, (int)la2, remotePid, (int)ra2);
+}
+
+// ---------------- 基础取值 ----------------
+static CFStringRef AXAttrStr(AXEl e, CFStringRef key) {
+    if (!key) return NULL;
+    CFTypeRef v = NULL;
+    AXErr r = FCopy(e, key, &v);
+    if (r != 0 || !v) return NULL;
+    if (CFGetTypeID(v) != CFStringGetTypeID()) { CFRelease(v); return NULL; }
+    return (CFStringRef)v;
+}
+
+static void AXTo(char *dst, size_t cap, CFStringRef s) {
+    dst[0] = 0;
+    if (!s) return;
+    CFStringGetCString(s, dst, cap, kCFStringEncodingUTF8);
+}
+
+static int AXFrameOf(AXEl e, CGRect *out) {
+    if (!e || !gKFrame || !FValueGet) return 0;
+    CFTypeRef v = NULL;
+    if (FCopy(e, gKFrame, &v) != 0 || !v) return 0;
+    int ok = 0;
+    if (FValueTypeID && CFGetTypeID(v) == FValueTypeID()) {
+        CGRect r;
+        memset(&r, 0, sizeof r);
+        if (FValueGet(v, 3 /*kAXValueTypeCGRect*/, &r)) { *out = r; ok = 1; }
     }
-    if (!FApp) { SBLog("AX miss createApplication"); return 0; }
-    FCopy = (AXErr (*)(AXEl, CFStringRef, CFTypeRef *))dlsym(hit, "AXUIElementCopyAttributeValue");
-    FAct  = (AXErr (*)(AXEl, CFStringRef))dlsym(hit, "AXUIElementPerformAction");
-    FAt   = (AXErr (*)(AXEl, float, float, AXEl *))dlsym(hit, "AXUIElementCopyElementAtPosition");
-    if (!FCopy) { SBLog("AX miss copyAttribute"); return 0; }
-    g_axState = 1;
-    SBLog("AX ready act=%d at=%d", !!FAct, !!FAt);
-    return 1;
+    CFRelease(v);
+    return ok;
+}
+
+static void AXTraitsTo(AXEl e, char *dst, size_t cap) {
+    dst[0] = 0;
+    if (!e || !gKTraits) return;
+    CFTypeRef v = NULL;
+    if (FCopy(e, gKTraits, &v) != 0 || !v) return;
+    size_t u = 0;
+    if (CFGetTypeID(v) == CFArrayGetTypeID()) {
+        CFArrayRef a = (CFArrayRef)v;
+        CFIndex n = CFArrayGetCount(a);
+        for (CFIndex i = 0; i < n && i < 6; i++) {
+            CFTypeRef it = CFArrayGetValueAtIndex(a, i);
+            if (!it || CFGetTypeID(it) != CFStringGetTypeID()) continue;
+            char b[32] = {0};
+            CFStringGetCString((CFStringRef)it, b, sizeof b, kCFStringEncodingUTF8);
+            int k = snprintf(dst + u, cap > u ? cap - u : 0, "%s%s", u ? "," : "", b);
+            if (k > 0) u += (size_t)k;
+        }
+    } else if (CFGetTypeID(v) == CFStringGetTypeID()) {
+        CFStringGetCString((CFStringRef)v, dst, cap, kCFStringEncodingUTF8);
+    }
+    CFRelease(v);
+}
+
+static CFArrayRef AXCopyChildren(AXEl e) {
+    if (!e) return NULL;
+    CFTypeRef v = NULL;
+    if (gKChildren && FCopy(e, gKChildren, &v) == 0 && v && CFGetTypeID(v) == CFArrayGetTypeID())
+        return (CFArrayRef)v;
+    if (v) { CFRelease(v); v = NULL; }
+    if (gKChildrenPlain && FCopy(e, gKChildrenPlain, &v) == 0 && v && CFGetTypeID(v) == CFArrayGetTypeID())
+        return (CFArrayRef)v;
+    if (v) { CFRelease(v); v = NULL; }
+    return NULL;
+}
+
+// ---------------- 输出缓冲 ----------------
+typedef struct { char *b; size_t cap; size_t u; } Buf;
+static void BApp(Buf *o, const char *fmt, ...) {
+    if (o->u + 400 >= o->cap) return;
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vsnprintf(o->b + o->u, o->cap - o->u - 1, fmt, ap);
+    va_end(ap);
+    if (n > 0) o->u += (size_t)n;
+}
+
+// ---------------- 前台 App ----------------
+static int SBAXFrontPid(void) {
+    if (FFBFrontPid) {
+        int p = FFBFrontPid();
+        if (p > 0) return p;
+    }
+    Class sb = objc_getClass("SpringBoard");
+    if (!sb) return -1;
+    SEL sh = sel_registerName("sharedApplication");
+    id app = [((id)sb) respondsToSelector:sh] ? ((id (*)(id, SEL))objc_msgSend)((id)sb, sh) : nil;
+    if (!app) return -1;
+    SEL fm = sel_registerName("_accessibilityFrontMostApplication");
+    if (![app respondsToSelector:fm]) return -1;
+    id front = ((id (*)(id, SEL))objc_msgSend)(app, fm);
+    if (!front) return -1;
+    SEL ps = sel_registerName("pid");
+    if ([front respondsToSelector:ps]) return ((int (*)(id, SEL))objc_msgSend)(front, ps);
+    return -1;
 }
 
 // 按进程名找 pid（sysctl 全表，无需私有类）
@@ -78,136 +425,16 @@ static int SBPidOf(const char *nm) {
     return r;
 }
 
-static CFStringRef AXAttr(AXEl e, const char *a) {   // 调用方负责 CFRelease
-    CFStringRef k = AXK(a);
-    CFTypeRef v = NULL;
-    AXErr r = FCopy(e, k, &v);
-    CFRelease(k);
-    if (r != 0 || !v) return NULL;
-    if (CFGetTypeID(v) != CFStringGetTypeID()) { CFRelease(v); return NULL; }
-    return (CFStringRef)v;
+// ---------------- 建元素 ----------------
+static AXEl AXAppElement(int pid) {
+    AXEl e = NULL;
+    if (FApp) e = FApp(pid);
+    if (!e && FAppPriv) e = FAppPriv(pid);
+    if (e && FTimeout) FTimeout(e, 0.6f);
+    return e;
 }
 
-static void AXStrTo(char *dst, size_t cap, CFStringRef s) {
-    dst[0] = 0;
-    if (!s) return;
-    CFStringGetCString(s, dst, cap, kCFStringEncodingUTF8);
-}
-
-static AXEl AXChild(AXEl e, int idx) {
-    CFStringRef k = AXK("AXChildren");
-    CFTypeRef v = NULL;
-    AXEl r = NULL;
-    if (FCopy(e, k, &v) == 0 && v && CFGetTypeID(v) == CFArrayGetTypeID()) {
-        CFArrayRef a = (CFArrayRef)v;
-        if (idx >= 0 && idx < CFArrayGetCount(a)) r = (AXEl)CFArrayGetValueAtIndex(a, idx);
-        if (r) CFRetain(r);
-    }
-    if (v) CFRelease(v);
-    CFRelease(k);
-    return r;
-}
-
-static int AXChildCount(AXEl e) {
-    CFStringRef k = AXK("AXChildren");
-    CFTypeRef v = NULL;
-    int n = 0;
-    if (FCopy(e, k, &v) == 0 && v && CFGetTypeID(v) == CFArrayGetTypeID()) n = CFArrayGetCount((CFArrayRef)v);
-    if (v) CFRelease(v);
-    CFRelease(k);
-    return n;
-}
-
-// ---------------- 输出缓冲 ----------------
-typedef struct { char *b; size_t cap; size_t u; } Buf;
-static void BApp(Buf *o, const char *fmt, ...) {
-    if (o->u + 400 >= o->cap) return;
-    va_list ap;
-    va_start(ap, fmt);
-    int n = vsnprintf(o->b + o->u, o->cap - o->u - 1, fmt, ap);
-    va_end(ap);
-    if (n > 0) o->u += (size_t)n;
-}
-
-// ---------------- BKS / FrontBoard 类与方法探测（纯只读） ----------------
-static void BKSProbe(Buf *o) {
-    const char *names[] = {
-        "BKSHIDEvent", "BKSHIDEventDeliveryManager", "BKSHIDEventDigitizerAttributes",
-        "BKSHIDEventDisplay", "BKSHIDEventDeferringEnvironment", "BKSHIDEventDeferringRule",
-        "BKSHIDEventDeferringToken", "BKSHIDEventKeyCommand", "BKSHIDEventDeliveryRuleWrapper",
-        "BKSHIDEventSenderDescriptor", "BKSHIDEventSetDescriptor", "BKSTouchStream",
-        "FBSSystemService", "FBScene", "FBSScene", NULL
-    };
-    BApp(o, "==class\n");
-    for (int i = 0; names[i]; i++) {
-        Class c = objc_getClass(names[i]);
-        BApp(o, "%s=%p", names[i], c);
-        if (!c) { BApp(o, "\n"); continue; }
-        unsigned n = 0;
-        Method *m = class_copyMethodList(object_getClass((id)c), &n);
-        BApp(o, " +%u:", n);
-        for (unsigned k = 0; k < n && k < 14; k++)
-            BApp(o, " %s", sel_getName(method_getName(m[k])));
-        free(m);
-        n = 0;
-        m = class_copyMethodList((Class)c, &n);
-        BApp(o, "\n  -%u:", n);
-        for (unsigned k = 0; k < n && k < 26; k++)
-            BApp(o, " %s", sel_getName(method_getName(m[k])));
-        free(m);
-        BApp(o, "\n");
-    }
-    int cnt = objc_getClassList(NULL, 0);
-    if (cnt <= 0) { BApp(o, "==no classlist\n"); return; }
-    Class *all = (Class *)malloc(sizeof(Class) * (size_t)cnt);
-    cnt = objc_getClassList(all, cnt);
-    BApp(o, "==scan %d\n", cnt);
-    int shown = 0;
-    for (int i = 0; i < cnt && shown < 90; i++) {
-        const char *nm = class_getName(all[i]);
-        if (!nm) continue;
-        if (strncmp(nm, "BKSHIDEvent", 11) == 0 || strncmp(nm, "BKSTouch", 8) == 0 ||
-            strncmp(nm, "BKSEvent", 8) == 0) {
-            BApp(o, "cls %s\n", nm);
-            shown++;
-        }
-    }
-    free(all);
-    BApp(o, "==done\n");
-}
-
-// 第二批：构造链关键类（base attributes / 认证 / 目标 / 流）
-static void BKSProbe2(Buf *o) {
-    const char *names[] = {
-        "BKSHIDEventBaseAttributes", "BKSHIDEventAuthenticationMessage",
-        "BKSHIDEventDispatchingTarget", "BKSHIDEventDeferringTarget",
-        "BKSHIDEventDeferringPredicate", "BKSHIDEventDescriptor",
-        "BKSTouchStreamPolicy", "BKSHIDEventDiscreteDispatchingRule",
-        "BKSHIDEventDigitizerPathAttributes", "BKSTouchDeliveryUpdate",
-        "BKSHIDEventHitTestClientContext", "BKSHIDEventDeferringToken", NULL
-    };
-    for (int i = 0; names[i]; i++) {
-        Class c = objc_getClass(names[i]);
-        BApp(o, "%s=%p", names[i], c);
-        if (!c) { BApp(o, "\n"); continue; }
-        unsigned n = 0;
-        Method *m = class_copyMethodList(object_getClass((id)c), &n);
-        BApp(o, "\n  +%u:", n);
-        for (unsigned k = 0; k < n && k < 24; k++)
-            BApp(o, " %s", sel_getName(method_getName(m[k])));
-        free(m);
-        n = 0;
-        m = class_copyMethodList((Class)c, &n);
-        BApp(o, "\n  -%u:", n);
-        for (unsigned k = 0; k < n && k < 40; k++)
-            BApp(o, " %s", sel_getName(method_getName(m[k])));
-        free(m);
-        BApp(o, "\n");
-    }
-    BApp(o, "==done2\n");
-}
-
-// ---------------- dump / 查找 ----------------
+// ---------------- 遍历 ----------------
 static int g_walkBudget;
 static int g_hit;
 
@@ -215,29 +442,32 @@ static void AXWalk(AXEl e, int depth, const char *kw, int press, Buf *o) {
     if (!e || depth > 6 || g_walkBudget <= 0) return;
     g_walkBudget--;
 
-    CFStringRef role = AXAttr(e, "AXRole");
-    CFStringRef title = AXAttr(e, "AXTitle");
-    CFStringRef desc = AXAttr(e, "AXDescription");
-    CFStringRef label = AXAttr(e, "AXLabel");
-    CFStringRef val = AXAttr(e, "AXValue");
-    CFStringRef ident = AXAttr(e, "AXIdentifier");
+    CFStringRef l = AXAttrStr(e, gKLabel);
+    CFStringRef v = AXAttrStr(e, gKValue);
+    CFStringRef id = AXAttrStr(e, gKIdent);
+    CFStringRef t = AXAttrStr(e, gKTitle);
+    char ls[120] = {0}, vs[120] = {0}, ids[80] = {0}, ts[120] = {0}, tr[80] = {0};
+    AXTo(ls, sizeof ls, l);
+    AXTo(vs, sizeof vs, v);
+    AXTo(ids, sizeof ids, id);
+    AXTo(ts, sizeof ts, t);
+    AXTraitsTo(e, tr, sizeof tr);
 
-    char r[64], t[140], d[140], l[140], v[140], id[64];
-    AXStrTo(r, sizeof r, role);
-    AXStrTo(t, sizeof t, title);
-    AXStrTo(d, sizeof d, desc);
-    AXStrTo(l, sizeof l, label);
-    AXStrTo(v, sizeof v, val);
-    AXStrTo(id, sizeof id, ident);
+    CGRect fr; memset(&fr, 0, sizeof fr);
+    int hasFr = AXFrameOf(e, &fr);
 
     int match = 0;
     if (kw && *kw) {
-        // 只在叶子语义字段里找，不做整行模糊，避免"256"这类误命中
-        if ((t[0] && strstr(t, kw)) || (d[0] && strstr(d, kw)) || (l[0] && strstr(l, kw)) ||
-            (v[0] && strstr(v, kw)) || (id[0] && strstr(id, kw))) match = 1;
+        if ((ls[0] && strstr(ls, kw)) || (vs[0] && strstr(vs, kw)) || (ids[0] && strstr(ids, kw)) ||
+            (ts[0] && strstr(ts, kw))) match = 1;
     }
 
-    BApp(o, "%*s%s|T=%s|D=%s|V=%s%s\n", depth * 2, "", r[0] ? r : "?", t, d, v,
+    BApp(o, "%*s[%d] l=%s v=%s id=%s t=%s tr=%s f=%s%.0f,%.0f,%.0f,%.0f%s\n",
+         depth * 2, "", depth,
+         ls[0] ? ls : "-", vs[0] ? vs : "-", ids[0] ? ids : "-", ts[0] ? ts : "-",
+         tr[0] ? tr : "-", hasFr ? "" : "?",
+         hasFr ? fr.origin.x : 0, hasFr ? fr.origin.y : 0,
+         hasFr ? fr.size.width : 0, hasFr ? fr.size.height : 0,
          match ? "  <<HIT" : "");
 
     if (match) {
@@ -250,100 +480,211 @@ static void AXWalk(AXEl e, int depth, const char *kw, int press, Buf *o) {
         }
     }
 
-    if (role) CFRelease(role);
-    if (title) CFRelease(title);
-    if (desc) CFRelease(desc);
-    if (label) CFRelease(label);
-    if (val) CFRelease(val);
-    if (ident) CFRelease(ident);
+    if (l) CFRelease(l);
+    if (v) CFRelease(v);
+    if (id) CFRelease(id);
+    if (t) CFRelease(t);
 
-    int n = AXChildCount(e);
-    for (int i = 0; i < n && g_walkBudget > 0; i++) {
-        AXEl c = AXChild(e, i);
-        if (c) { AXWalk(c, depth + 1, kw, press, o); CFRelease(c); }
+    CFArrayRef kids = AXCopyChildren(e);
+    if (kids) {
+        CFIndex n = CFArrayGetCount(kids);
+        for (CFIndex i = 0; i < n && g_walkBudget > 0; i++) {
+            AXEl c = (AXEl)CFArrayGetValueAtIndex(kids, i);
+            if (c) AXWalk(c, depth + 1, kw, press, o);
+        }
+        CFRelease(kids);
     }
 }
 
-// ---------------- 符号/类探测（诊断用） ----------------
+static void AXDump(int pid, const char *kw, int press, Buf *o) {
+    if (pid <= 0) { BApp(o, "pid invalid\n"); return; }
+    AXPrepClient(pid);
+    AXEl app = AXAppElement(pid);
+    if (!app) { BApp(o, "app element null pid=%d\n", pid); return; }
+
+    CFArrayRef kids = AXCopyChildren(app);
+    CFIndex n = kids ? CFArrayGetCount(kids) : 0;
+    BApp(o, "app=%p kids=%ld\n", app, (long)n);
+
+    g_walkBudget = 400;
+    g_hit = 0;
+    if (kids) {
+        for (CFIndex i = 0; i < n && g_walkBudget > 0; i++) {
+            AXEl c = (AXEl)CFArrayGetValueAtIndex(kids, i);
+            if (c) AXWalk(c, 0, kw, press, o);
+        }
+        CFRelease(kids);
+    } else {
+        AXWalk(app, 0, kw, press, o);
+    }
+    BApp(o, "done hit=%d budget=%d primed=%d\n", g_hit, g_walkBudget, g_axPrimed);
+    CFRelease(app);
+}
+
+// ---------------- 命中测试 ----------------
+static unsigned AXMainDisplayID(void) {
+    Class c = objc_getClass("CADisplay");
+    if (!c) return 0;
+    SEL md = sel_registerName("mainDisplay");
+    id d = [((id)c) respondsToSelector:md] ? ((id (*)(id, SEL))objc_msgSend)((id)c, md) : nil;
+    if (!d) return 0;
+    SEL dis = sel_registerName("displayId");
+    if (![d respondsToSelector:dis]) return 0;
+    return ((unsigned (*)(id, SEL))objc_msgSend)(d, dis);
+}
+
+static void AXDescribe(AXEl el, Buf *o, const char *tag) {
+    if (!el) { BApp(o, "%s el=nil\n", tag); return; }
+    CFStringRef l = AXAttrStr(el, gKLabel);
+    CFStringRef v = AXAttrStr(el, gKValue);
+    CFStringRef id = AXAttrStr(el, gKIdent);
+    char ls[120] = {0}, vs[120] = {0}, ids[80] = {0}, tr[80] = {0};
+    AXTo(ls, sizeof ls, l);
+    AXTo(vs, sizeof vs, v);
+    AXTo(ids, sizeof ids, id);
+    AXTraitsTo(el, tr, sizeof tr);
+    CGRect fr; memset(&fr, 0, sizeof fr);
+    int hasFr = AXFrameOf(el, &fr);
+    int p = -1;
+    if (FGetPid) FGetPid(el, &p);
+    BApp(o, "%s el=%p pid=%d l=%s v=%s id=%s tr=%s f=%s%.0f,%.0f,%.0f,%.0f\n",
+         tag, el, p, ls[0] ? ls : "-", vs[0] ? vs : "-", ids[0] ? ids : "-", tr[0] ? tr : "-",
+         hasFr ? "" : "?", hasFr ? fr.origin.x : 0, hasFr ? fr.origin.y : 0,
+         hasFr ? fr.size.width : 0, hasFr ? fr.size.height : 0);
+    if (l) CFRelease(l);
+    if (v) CFRelease(v);
+    if (id) CFRelease(id);
+}
+
+static void AXAtRun(float x, float y, int press, Buf *o) {
+    if (!SBAXReady()) { BApp(o, "AX not ready\n"); return; }
+    int pid = SBAXFrontPid();
+    BApp(o, "front pid=%d\n", pid);
+    if (pid <= 0) return;
+    AXPrepClient(pid);
+
+    AXEl app = AXAppElement(pid);
+    if (!app) { BApp(o, "app element null\n"); return; }
+
+    AXEl hit = NULL;
+    AXErr r = -9999;
+    if (FAt) {
+        r = FAt(app, &hit, x, y);            // iOS ABI：出参第二、浮点 d0/d1
+        BApp(o, "at(%.0f,%.0f) rc=%d hit=%p\n", x, y, r, hit);
+    }
+    if (!hit && FAtDisp) {
+        unsigned d = AXMainDisplayID();
+        if (d) {
+            r = FAtDisp(app, d, &hit, 0, x, y);
+            BApp(o, "atDisp d=%u rc=%d hit=%p\n", d, r, hit);
+        }
+    }
+    if (!hit && FAtCtx) {
+        CFTypeRef cv = NULL;
+        unsigned cid = 0;
+        if (gKCtxId && FCopy(app, gKCtxId, &cv) == 0 && cv) {
+            if (CFGetTypeID(cv) == CFNumberGetTypeID())
+                CFNumberGetValue((CFNumberRef)cv, kCFNumberSInt32Type, &cid);
+            CFRelease(cv);
+        }
+        if (cid) {
+            r = FAtCtx(app, cid, &hit, 0, x, y);
+            BApp(o, "atCtx cid=%u rc=%d hit=%p\n", cid, r, hit);
+        } else {
+            BApp(o, "atCtx no contextId\n");
+        }
+    }
+
+    if (hit) {
+        AXDescribe(hit, o, "hit");
+        if (press && FAct) {
+            CFStringRef pk = AXK("AXPress");
+            AXErr er = FAct(hit, pk);
+            CFRelease(pk);
+            BApp(o, "press rc=%d\n", er);
+        }
+        CFRelease(hit);
+    } else {
+        // 兜底：走 ObjC AXElement（老路线）
+        Class c1 = objc_getClass("AXElement");
+        SEL s = sel_registerName("elementAtCoordinate:withVisualPadding:");
+        if (c1 && [((id)c1) respondsToSelector:s]) {
+            CGPoint pt; pt.x = x; pt.y = y;
+            id el = ((id (*)(id, SEL, CGPoint, char))objc_msgSend)((id)c1, s, pt, (char)0);
+            BApp(o, "objc AXElement -> %p\n", el);
+            if (el) {
+                SEL psel = sel_registerName("performAction:");
+                if (press && [el respondsToSelector:psel])
+                    ((id (*)(id, SEL, id))objc_msgSend)(el, psel, SBStr("AXPress"));
+                SEL fsel = sel_registerName("frame");
+                if ([el respondsToSelector:fsel]) {
+                    CGRect fr = ((CGRect (*)(id, SEL))objc_msgSend)(el, fsel);
+                    BApp(o, "objc frame=%.0f,%.0f,%.0f,%.0f\n", fr.origin.x, fr.origin.y, fr.size.width, fr.size.height);
+                }
+            }
+        } else {
+            BApp(o, "no hit, no objc fallback\n");
+        }
+    }
+    CFRelease(app);
+}
+
+// ---------------- 状态 ----------------
+static void AXStat(Buf *o) {
+    BApp(o, "state=%d primed=%d\n", g_axState, g_axPrimed);
+    BApp(o, "libAX=%p libUtil=%p libAXUI=%p libFB=%p\n", g_libAX, g_libUtil, g_libAXUI, g_libFB);
+    BApp(o, "sym app=%d priv=%d copy=%d at=%d atctx=%d atdisp=%d multi=%d\n",
+         !!FApp, !!FAppPriv, !!FCopy, !!FAt, !!FAtCtx, !!FAtDisp, !!FCopyMulti);
+    BApp(o, "sym assoc=%d setclient=%d axset=%d vo=%d prime=%d fbpid=%d valget=%d\n",
+         !!FAssoc, !!FSetClient, !!FAXSet, !!FVOConfirm, !!FPrimeDisplay, !!FFBFrontPid, !!FValueGet);
+    BApp(o, "axEnabled=%d voConfirmed=%d\n",
+         FAXEnabled ? (int)FAXEnabled() : -1, FVOConfirmed ? (int)FVOConfirmed() : -1);
+    BApp(o, "frontPid=%d client=%p delegate=%p\n", SBAXFrontPid(), g_axClient, g_axDelegate);
+    BApp(o, "names children=%p label=%p frame=%p traits=%p\n", gKChildren, gKLabel, gKFrame, gKTraits);
+}
+
+// ---------------- 诊断（保留原有） ----------------
 #import <objc/runtime.h>
 #import <objc/message.h>
 
-#define MSG_ID ((id (*)(id, SEL))objc_msgSend)
-#define MSG_INT ((int (*)(id, SEL))objc_msgSend)
-
 static int axHas(id el, SEL s);
-static int clsHas(Class c, SEL s);   // 查"类方法"必须走元类
+static int clsHas(Class c, SEL s);
 
-static void ax2Walk(id el, int depth, Buf *o, int *budget) {
-    if (!el || depth > 3 || *budget <= 0) return;
-    (*budget)--;
-    NSString *bid = axHas(el, @selector(bundleId)) ? MSG_ID(el, @selector(bundleId)) : nil;
-    id val = axHas(el, @selector(value)) ? MSG_ID(el, @selector(value)) : nil;
-    int p = axHas(el, @selector(pid)) ? MSG_INT(el, @selector(pid)) : -1;
-    id kids = axHas(el, @selector(children)) ? MSG_ID(el, @selector(children)) : nil;
-
-    char vs[100] = {0};
-    if (val) {
-        CFTypeRef v = (CFTypeRef)val;
-        CFTypeID t = CFGetTypeID(v);
-        if (t == CFStringGetTypeID()) {
-            CFStringGetCString((CFStringRef)v, vs, sizeof vs, kCFStringEncodingUTF8);
-        } else if (t == CFNumberGetTypeID()) {
-            snprintf(vs, sizeof vs, "num");
-        } else {
-            snprintf(vs, sizeof vs, "t%lu", (unsigned long)t);
-        }
+static void AXProbe(Buf *o) {
+    static const char *nm[] = {
+        "AXUIElementCreateApplication",
+        "_AXUIElementCreateAppElementWithPid",
+        "AXUIElementCreateSystemWide",
+        "AXUIElementCopyAttributeValue",
+        "AXUIElementCopyMultipleAttributeValues",
+        "AXUIElementCopyElementAtPosition",
+        "AXUIElementCopyElementUsingContextIdAtPosition",
+        "AXUIElementPerformAction",
+        "_AXAddAssociatedPid",
+        "__AXSetRequestingClient",
+        "_AXSApplicationAccessibilitySetEnabled",
+        "_AXSVoiceOverTouchSetUsageConfirmed",
+        "_AXDevicePrimeDisplayManager",
+        "AXFrontBoardFocusedAppPID",
+        NULL
+    };
+    void *hs[5] = {g_libAX, g_libUtil, g_libFB, RTLD_DEFAULT, NULL};
+    for (int i = 0; nm[i]; i++) {
+        BApp(o, "%s:", nm[i]);
+        for (int j = 0; j < 4; j++) BApp(o, " [%d]=%p", j, hs[j] ? dlsym(hs[j], nm[i]) : NULL);
+        BApp(o, "\n");
     }
-    unsigned long kn = 0;
-    if (kids && CFGetTypeID((CFTypeRef)kids) == CFArrayGetTypeID())
-        kn = CFArrayGetCount((CFArrayRef)kids);
-
-    BApp(o, "%*s d%d pid=%d bid=%s val=%s kids=%lu\n", depth * 2, "", depth, p,
-         bid ? [bid UTF8String] : "-", vs, kn);
-
-    if (kn && kn < 60 && kids) {
-        CFArrayRef a = (CFArrayRef)kids;
-        for (unsigned long i = 0; i < kn; i++) {
-            CFTypeRef k = CFArrayGetValueAtIndex(a, (CFIndex)i);
-            if (k) ax2Walk((id)k, depth + 1, o, budget);
-        }
-    }
-}
-
-static void AX2Run(const char *wantBundle, const char *kw, int press, Buf *o) {
-    Class c = objc_getClass("AXElement");
-    if (!c) { BApp(o, "no AXElement\n"); return; }
-    id roots[3] = {NULL, NULL, NULL};
-    const char *tags[3] = {"systemWide", "systemApplication", "systemEventDispatch"};
-    if (clsHas(c, @selector(systemWideElement)))
-        roots[0] = MSG_ID((id)c, @selector(systemWideElement));
-    if (clsHas(c, @selector(systemApplication)))
-        roots[1] = MSG_ID((id)c, @selector(systemApplication));
-    if (clsHas(c, @selector(systemEventDispatchElement)))
-        roots[2] = MSG_ID((id)c, @selector(systemEventDispatchElement));
-    for (int r = 0; r < 3; r++) {
-        id root = roots[r];
-        if (!root) { BApp(o, "%s=null\n", tags[r]); continue; }
-        id apps = axHas(root, @selector(children)) ? MSG_ID(root, @selector(children)) : nil;
-        unsigned long an = 0;
-        if (apps && CFGetTypeID((CFTypeRef)apps) == CFArrayGetTypeID())
-            an = CFArrayGetCount((CFArrayRef)apps);
-        BApp(o, "%s=%p children=%lu\n", tags[r], root, an);
-        if (!apps || !an) continue;
-        CFArrayRef aa = (CFArrayRef)apps;
-        for (unsigned long i = 0; i < an && i < 40; i++) {
-            id a = (id)CFArrayGetValueAtIndex(aa, (CFIndex)i);
-            NSString *bid = a && axHas(a, @selector(bundleId)) ? MSG_ID(a, @selector(bundleId)) : nil;
-            int p = a && axHas(a, @selector(pid)) ? MSG_INT(a, @selector(pid)) : -1;
-            BApp(o, " - [%lu] pid=%d bid=%s\n", i, p, bid ? [bid UTF8String] : "-");
-            if (wantBundle && *wantBundle && bid &&
-                [bid isEqualToString:[NSString stringWithUTF8String:wantBundle]]) {
-                BApp(o, "   >>> MATCH\n");
-                int budget = 70;
-                ax2Walk(a, 0, o, &budget);
-                BApp(o, "   >>> left=%d\n", budget);
-            }
-        }
+    const char *cls[] = {"AXUIClient", "AXElement", "AXUIElement", "AXApplication", NULL};
+    for (int i = 0; cls[i]; i++) {
+        Class c = objc_getClass(cls[i]);
+        BApp(o, "class %s=%p\n", cls[i], c);
+        if (!c) continue;
+        unsigned n = 0;
+        Method *mf = class_copyMethodList(c, &n);
+        BApp(o, "  -m %u:", n);
+        for (unsigned k = 0; k < n && k < 16; k++) BApp(o, " %s", sel_getName(method_getName(mf[k])));
+        BApp(o, "\n");
+        free(mf);
     }
 }
 
@@ -358,193 +699,52 @@ static int axHas(id el, SEL s) {
     return k && class_respondsToSelector(k, s);
 }
 
-static void axDesc(id el, Buf *o, const char *tag, int depth) {
-    if (!el) { BApp(o, "%s el=nil\n", tag); return; }
-    NSString *bid = axHas(el, @selector(bundleId)) ? MSG_ID(el, @selector(bundleId)) : nil;
-    id val = axHas(el, @selector(value)) ? MSG_ID(el, @selector(value)) : nil;
-    int p = axHas(el, @selector(pid)) ? MSG_INT(el, @selector(pid)) : -1;
-    id kids = axHas(el, @selector(children)) ? MSG_ID(el, @selector(children)) : nil;
-    CGRect fr;
-    fr.origin.x = 0; fr.origin.y = 0; fr.size.width = 0; fr.size.height = 0;
-    if (axHas(el, @selector(frame))) fr = ((CGRect (*)(id, SEL))objc_msgSend)(el, @selector(frame));
-    char vs[110] = {0};
-    if (val) {
-        CFTypeID t = CFGetTypeID((CFTypeRef)val);
-        if (t == CFStringGetTypeID()) CFStringGetCString((CFStringRef)val, vs, sizeof vs, kCFStringEncodingUTF8);
-        else snprintf(vs, sizeof vs, "t%lu", (unsigned long)t);
-    }
-    unsigned long kn = 0;
-    if (kids && CFGetTypeID((CFTypeRef)kids) == CFArrayGetTypeID()) kn = CFArrayGetCount((CFArrayRef)kids);
-    BApp(o, "%s el=%p pid=%d bid=%s val=%s kids=%lu frame=%.0f,%.0f,%.0f,%.0f\n",
-         tag, el, p, bid ? [bid UTF8String] : "-", vs, kn, fr.origin.x, fr.origin.y, fr.size.width, fr.size.height);
-    if (kn && kn < 40 && depth < 1) {
-        CFArrayRef a = (CFArrayRef)kids;
-        for (unsigned long i = 0; i < kn && i < 8; i++) {
-            id k = (id)CFArrayGetValueAtIndex(a, (CFIndex)i);
-            axDesc(k, o, "   child", depth + 1);
-        }
-    }
-}
-
-static void AXAtRun(double x, double y, int press, Buf *o) {
-    CGPoint pt;
-    pt.x = x;
-    pt.y = y;
-    id el = NULL;
-    Class c1 = objc_getClass("AXElement");
-    Class c2 = objc_getClass("AXUIElement");
-
-    if (c1 && clsHas(c1, @selector(elementAtCoordinate:withVisualPadding:))) {
-        el = ((id (*)(id, SEL, CGPoint, char))objc_msgSend)((id)c1,
-             @selector(elementAtCoordinate:withVisualPadding:), pt, (char)0);
-        BApp(o, "AXElement elementAtCoordinate:withVisualPadding: -> %p\n", el);
-    }
-    if (!el && c1 && clsHas(c1, @selector(applicationAtCoordinate:))) {
-        el = ((id (*)(id, SEL, CGPoint))objc_msgSend)((id)c1, @selector(applicationAtCoordinate:), pt);
-        BApp(o, "AXElement applicationAtCoordinate: -> %p\n", el);
-    }
-    if (!el && c2 && clsHas(c2, @selector(uiElementAtCoordinate:))) {
-        el = ((id (*)(id, SEL, CGPoint))objc_msgSend)((id)c2, @selector(uiElementAtCoordinate:), pt);
-        BApp(o, "AXUIElement uiElementAtCoordinate: -> %p\n", el);
-    }
-    if (!el) { BApp(o, "no element\n"); return; }
-    axDesc(el, o, "hit", 0);
-    if (press) {
-        if (axHas(el, @selector(performAction:))) {
-            id rr = ((id (*)(id, SEL, id))objc_msgSend)(el, @selector(performAction:), @"AXPress");
-            BApp(o, "performAction AXPress -> %p\n", rr);
-        } else if (axHas(el, @selector(performAXAction:))) {
-            id rr = ((id (*)(id, SEL, id))objc_msgSend)(el, @selector(performAXAction:), @"AXPress");
-            BApp(o, "performAXAction AXPress -> %p\n", rr);
-        } else {
-            BApp(o, "no perform selector on %s\n", object_getClassName(el));
-        }
-    }
-}
-
-static void AXProbe(Buf *o) {
-    static const char *nm[] = {
-        "AXUIElementCreateApplication",
-        "AXUIElementCreateApplicationWithPid",
-        "_AXUIElementCreateApplication",
-        "AXUIElementCreateSystemWide",
-        "AXUIElementCreateWithPid",
-        "AXElementCreateApplication",
-        "AXUIElementCopyAttributeValue",
-        "AXUIElementCopyElementAtPosition",
-        "AXUIElementPerformAction",
-        "AXIsProcessTrusted",
-        "AXUIElementCreateElementArray",
-        NULL
-    };
-    const char *paths[] = {
-        "/System/Library/PrivateFrameworks/AXRuntime.framework/AXRuntime",
-        "/System/Library/PrivateFrameworks/AccessibilityUtilities.framework/AccessibilityUtilities",
-        "/usr/lib/libAccessibility.dylib",
-        NULL
-    };
-    void *hs[4] = {0};
-    for (int i = 0; paths[i] && i < 3; i++) hs[i] = dlopen(paths[i], RTLD_NOW);
-    hs[3] = RTLD_DEFAULT;
-    for (int i = 0; nm[i]; i++) {
-        BApp(o, "%s:", nm[i]);
-        for (int j = 0; j < 4; j++) {
-            void *f = dlsym(hs[j], nm[i]);
-            BApp(o, " [%d]=%p", j, f);
-        }
-        BApp(o, "\n");
-    }
-    const char *cls[] = {"AXElement", "AXApplication", "AXSystemWideElement", "AXPidElement",
-                         "AXUIElement", "AXAuditElement", NULL};
-    for (int i = 0; cls[i]; i++) {
-        Class c = objc_getClass(cls[i]);
-        BApp(o, "class %s=%p\n", cls[i], c);
-        if (!c) continue;
-        unsigned n = 0;
-        Method *mf = class_copyMethodList(object_getClass(c), &n);
-        BApp(o, "  +m %u:", n);
-        for (unsigned k = 0; k < n && k < 12; k++) BApp(o, " %s", sel_getName(method_getName(mf[k])));
-        BApp(o, "\n");
-        free(mf);
-        n = 0;
-        mf = class_copyMethodList(c, &n);
-        BApp(o, "  -m %u:", n);
-        for (unsigned k = 0; k < n && k < 12; k++) BApp(o, " %s", sel_getName(method_getName(mf[k])));
-        BApp(o, "\n");
-        free(mf);
-    }
-}
-
+// ---------------- 命令 ----------------
 static void SBAXRun(const char *line, Buf *o) {
-    // 命令格式：
-    //   pid <procname>
-    //   ax <procname> [kw]        —— dump（带 kw 则标记命中）
-    //   press <procname> <kw>     —— 找第一个命中并 AXPress
     char a[64] = {0}, b[128] = {0}, c[128] = {0};
     sscanf(line, "%63s %127s %127s", a, b, c);
 
-    if (strcmp(a, "bkstap") == 0) { BApp(o, "bkstap disabled (BKS route rejected)\n"); return; }
-    if (strcmp(a, "bks2") == 0) { BKSProbe2(o); return; }
-    if (strcmp(a, "bks") == 0) { BKSProbe(o); return; }
-    if (strcmp(a, "axprobe") == 0) { AXProbe(o); return; }
-    if (strcmp(a, "frontprobe") == 0) { SBHidFrontProbe(); BApp(o, "see sb.log\n"); return; }
+    if (strcmp(a, "axprobe") == 0) { SBAXReady(); AXProbe(o); return; }
+    if (strcmp(a, "axstat") == 0) { SBAXReady(); AXStat(o); return; }
+    if (strcmp(a, "axboot") == 0) {
+        SBAXReady();
+        dispatch_async(dispatch_get_main_queue(), ^{ SBAXPrimeAndBootstrap(); });
+        BApp(o, "boot scheduled\n");
+        return;
+    }
+    if (strcmp(a, "axfront") == 0) {
+        int p = SBAXFrontPid();
+        BApp(o, "frontPid=%d fbSym=%d\n", p, !!FFBFrontPid);
+        return;
+    }
+    if (strcmp(a, "axtree") == 0) {
+        int p = 0;
+        if (b[0] && (b[0] >= '0' && b[0] <= '9')) p = atoi(b);
+        else if (b[0]) p = SBPidOf(b);
+        else p = SBAXFrontPid();
+        SBAXPrimeAsync("axtree");
+        AXDump(p, c[0] ? c : NULL, 0, o);
+        return;
+    }
+    if (strcmp(a, "axat") == 0) { SBAXPrimeAsync("axat"); AXAtRun((float)atof(b), (float)atof(c), 0, o); return; }
+    if (strcmp(a, "axpress") == 0) { SBAXPrimeAsync("axpress"); AXAtRun((float)atof(b), (float)atof(c), 1, o); return; }
+
     if (strcmp(a, "front") == 0) { BApp(o, "front=%s\n", SBHidFront()); return; }
     if (strcmp(a, "tapx") == 0) { SBHidTap(atof(b), atof(c)); BApp(o, "tap %.0f,%.0f see sb.log\n", atof(b), atof(c)); return; }
     if (strcmp(a, "hidprobe") == 0) { SBHidProbe(); BApp(o, "see sb.log\n"); return; }
 
-    if (strcmp(a, "ax2") == 0) { AX2Run(b, c, 0, o); return; }
+    if (strcmp(a, "pid") == 0) { BApp(o, "pid(%s)=%d\n", b, SBPidOf(b)); return; }
 
-    if (strcmp(a, "axapps") == 0) { AX2Run(NULL, NULL, 0, o); return; }
-
-    if (strcmp(a, "axat") == 0) {
-        AXAtRun(atof(b), atof(c), 0, o);
-        return;
-    }
-    if (strcmp(a, "axpress") == 0) {
-        AXAtRun(atof(b), atof(c), 1, o);
-        return;
-    }
-
-    if (strcmp(a, "pid") == 0) {
+    // 兼容老用法： ax <proc> [kw] / press <proc> <kw>
+    if (strcmp(a, "ax") == 0 || strcmp(a, "press") == 0) {
         int p = SBPidOf(b);
-        BApp(o, "pid(%s)=%d\n", b, p);
+        BApp(o, "target=%s pid=%d\n", b, p);
+        SBAXPrimeAsync("axtree-legacy");
+        AXDump(p, c[0] ? c : NULL, strcmp(a, "press") == 0, o);
         return;
     }
 
-    if (!SBAXReady()) { BApp(o, "AX not ready\n"); return; }
-
-    int pid = SBPidOf(b);
-    BApp(o, "target=%s pid=%d\n", b, pid);
-    if (pid <= 0) return;
-
-    AXEl app = FApp(pid);
-    if (!app) { BApp(o, "AXUIElementCreateApplication null\n"); return; }
-
-    CFStringRef kwk = AXK("AXWindows");
-    CFTypeRef wins = NULL;
-    AXErr r = FCopy(app, kwk, &wins);
-    CFRelease(kwk);
-    BApp(o, "windows rc=%d type=%d\n", r, wins ? (int)CFGetTypeID(wins) : 0);
-
-    if (wins && CFGetTypeID(wins) == CFArrayGetTypeID()) {
-        CFArrayRef wa = (CFArrayRef)wins;
-        int wn = CFArrayGetCount(wa);
-        BApp(o, "window count=%d\n", wn);
-        g_walkBudget = 400;
-        g_hit = 0;
-        int doPress = (strcmp(a, "press") == 0);
-        const char *kw = (strcmp(a, "pid") == 0) ? NULL : (c[0] ? c : (b[0] ? NULL : NULL));
-        if (strcmp(a, "press") == 0) kw = c;
-        else if (strcmp(a, "ax") == 0) kw = c;
-        for (int i = 0; i < wn; i++) {
-            AXEl w = (AXEl)CFArrayGetValueAtIndex(wa, i);
-            BApp(o, "--win %d\n", i);
-            AXWalk(w, 0, kw, doPress, o);
-        }
-        BApp(o, "done hit=%d budget=%d\n", g_hit, g_walkBudget);
-    }
-    if (wins) CFRelease(wins);
-    CFRelease(app);
+    BApp(o, "unknown cmd: %s\n", a);
 }
 
 // ---------------- 文件命令通道 ----------------
@@ -559,16 +759,16 @@ static void sbCmdOnce(void) {
     fclose(f);
     while (n && (line[n-1] == '\n' || line[n-1] == '\r' || line[n-1] == ' ' || line[n-1] == '\t')) line[--n] = 0;
     if (!n) { unlink(SB_CMD_PATH); return; }
-    unlink(SB_CMD_PATH);                     // 先删，保证只执行一次
+    unlink(SB_CMD_PATH);
 
     SBLog("CMD %s", line);
 
-    char *ob = malloc(16384);
+    char *ob = malloc(32768);
     if (!ob) return;
-    Buf o = { ob, 16384, 0 };
+    Buf o = { ob, 32768, 0 };
     ob[0] = 0;
     SBAXRun(line, &o);
-    ob[o.u < 16384 ? o.u : 16383] = 0;
+    ob[o.u < 32768 ? o.u : 32767] = 0;
 
     char tmp[440];
     snprintf(tmp, sizeof tmp, "%s.tmp", SB_OUT_PATH);
@@ -580,10 +780,12 @@ static void sbCmdOnce(void) {
 
 static void *sbCmdThread(void *a) {
     (void)a;
-    usleep(800000);
+    usleep(2500000);
+    SBAXReady();
+    dispatch_async(dispatch_get_main_queue(), ^{ SBAXPrimeAndBootstrap(); });   // 开机自举
     for (;;) {
         sbCmdOnce();
-        usleep(1200000);                     // 1.2s 轮询，开销可忽略
+        usleep(1200000);
     }
     return NULL;
 }

@@ -13,12 +13,21 @@
 #import <dlfcn.h>
 #import <stdlib.h>
 #import <string.h>
+#include <sys/time.h>
 
 static int g_ttsDone = 0;
 static void *g_ttsSend = NULL;
 static id g_ttsSyn = nil;
 static id g_saySyn = nil;      // 1.8.155：正式播报用的复用实例
 static int g_audioUp = 0;      // 1.8.155：音频会话是否已激活（一次即可，不要反复 deactivate）
+
+// 1.8.216：播报时长下界（见 SBTTSSpeaking 的注释）。放在文件头，SBTTSSpeakStop 也要清它。
+static volatile long long g_speakUntilMs = 0;
+static long long sbNowMs2(void) {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    return (long long)tv.tv_sec * 1000 + tv.tv_usec / 1000;
+}
 
 // 1.8.155：激活音频会话。1.8.153/154 的结论 —— 合成正常但完全静音，
 // 唯一差别就是这一步；setCategory:Playback + setActive:YES 之后立刻出声。
@@ -184,7 +193,40 @@ void SBTTSSpeak(const char *text) {
 
     id u = ((id (*)(id, SEL, id))p_send)((id)utt, sel_registerName("speechUtteranceWithString:"), SBStr(text));
     if (!u) { SBLogSync("SAYP utterance nil"); return; }
-    id v = sbPickZhVoice();
+    // 2026-12-11：钉死 com.apple.voice.premium.zh-CN.Yue（实测 yue-CN 解析到的就是它）。
+    // 直取 identifier 不碰音色表，比按语言查更稳；查不到再退回语言标签。
+    id v = nil;
+    if (voi && SBHasSelC((id)voi, "voiceWithIdentifier:")) {
+        v = ((id (*)(id, SEL, id))p_send)((id)voi, sel_registerName("voiceWithIdentifier:"),
+                                          SBStr("com.apple.voice.premium.zh-CN.Yue"));
+        if (v) SBLogSync("SAYP pinned Yue");
+    }
+    // 兜底：按语言标签取「Yue」。voiceWithLanguage:
+    // 不会触发全量枚举，比遍历 speechVoices 安全得多（那条路会让 SpringBoard 卡死）。
+    if (!v && voi && SBHasSelC((id)voi, "voiceWithLanguage:")) {
+        static const char *kLang[] = { "yue-CN", "yue-HK", "yue", NULL };
+        for (int i = 0; kLang[i]; i++) {
+            id c = ((id (*)(id, SEL, id))p_send)((id)voi, sel_registerName("voiceWithLanguage:"),
+                                                SBStr(kLang[i]));
+            if (c) {
+                v = c;
+                const char *idf = sbUTF8(((id (*)(id, SEL))p_send)(c, sel_registerName("identifier")));
+                SBLogSync("SAYP lang %s -> %s", kLang[i], idf ? idf : "-");
+                break;
+            }
+        }
+        if (!v) SBLogSync("SAYP no yue voice");
+    }
+    // 找不到 Yue 就退回黎潋（premium zh-CN）
+    if (!v && voi && SBHasSelC((id)voi, "voiceWithIdentifier:")) {
+        v = ((id (*)(id, SEL, id))p_send)((id)voi, sel_registerName("voiceWithIdentifier:"),
+                                          SBStr("com.apple.voice.premium.zh-CN.Lilian"));
+        if (v) SBLogSync("SAYP pinned Lilian");
+    }
+    if (!v) {
+        v = sbPickZhVoice();
+        SBLogSync("SAYP pin miss fallback=%d", v ? 1 : 0);
+    }
     if (v) {
         SBSetC(u, "setVoice:", v);
     } else if (voi && SBHasSelC((id)voi, "voiceWithLanguage:")) {
@@ -197,6 +239,14 @@ void SBTTSSpeak(const char *text) {
 
     SBLogSync("SAYP speak len=%lu", (unsigned long)strlen(text));
     ((void (*)(id, SEL, id))p_send)(g_saySyn, sel_registerName("speakUtterance:"), u);
+    // 1.8.216：按字节估时（中文 3 字节/字，实测约 8.5 秒念 57 字 → 每字节 ~50ms），
+    // 给 SBTTSSpeaking 一道不会提前归零的下界。
+    {
+        long long dur = (long long)strlen(text) * 50;
+        if (dur < 1200) dur = 1200;
+        g_speakUntilMs = sbNowMs2() + dur;
+        SBLogSync("SAYP hold %lldms", dur);
+    }
     // speechUtteranceWithString: 返回 autoreleased（+0）。这里再 release 就是 over-release；
     // 合成器念完这一句时再去 retain 同一对象即为 use-after-free（AXSpeech 线程 SIGBUS）。
 }
@@ -208,8 +258,24 @@ void SBTTSSpeakStop(void) {
     if (!p_send) return;
     if (SBHasSelC(g_saySyn, "stopSpeakingAtBoundary:")) {
         ((void (*)(id, SEL, long))p_send)(g_saySyn, sel_registerName("stopSpeakingAtBoundary:"), 0L);
+        g_speakUntilMs = 0;
         SBLogSync("SAYP stop");
     }
+}
+
+// 1.8.205：查询本地播报是否还在念。用于「念完自动回到聆听」。
+// 1.8.216：AVSpeechSynthesizer 的 isSpeaking 在长句中途会误报 0 ——
+// 20:06:03 开始念 57 字，20:06:08 它就返回 0，实际到 20:06:11 才停，
+// 于是「念完再听」提前了 3 秒，监听和播报叠在一起。
+// 这里再加一道按时长估算的兜底：按字节数给足时间，两者取「还在念」。
+int SBTTSSpeaking(void) {
+    if (g_speakUntilMs && sbNowMs2() < g_speakUntilMs) return 1;
+    if (!g_saySyn) return 0;
+    void *p = g_ttsSend ? g_ttsSend : dlsym(RTLD_DEFAULT, "objc_msgSend");
+    if (!p) return 0;
+    g_ttsSend = p;
+    if (!SBHasSelC(g_saySyn, "isSpeaking")) return 0;
+    return ((BOOL (*)(id, SEL))p)(g_saySyn, sel_registerName("isSpeaking")) ? 1 : 0;
 }
 
 void SBTTSTest(void) {

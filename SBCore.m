@@ -83,7 +83,10 @@ static void sbWriteTextUnlocked(const char *s) {
         p_set(g_tokFlush, g_seq);
         p_post("com.doubao.tflush");
         g_seq++;
-        usleep(250000);
+        // 原来这里是 usleep(250000)：一行 100 字 = 4 批 = 1 秒，而且全程占着 g_wmu 写锁，
+        // 异步写线程一路排队，整机都被拖慢（这也是「日志越多越卡」的元凶之一）。
+        // 同一台机器上的 local notify 5ms 足够投递，改成 5ms。
+        usleep(5000);
     }
 }
 
@@ -99,6 +102,9 @@ static void sbFileOpen(void) {
     g_lfInit = 1;
     char homePath[420];
     const char *hp = getenv("HOME");
+    mkdir("/var/mobile/Documents", 0755);
+    mkdir("/var/mobile/Documents/SiriBridge", 0755);
+    mkdir("/var/mobile/Documents/SiriBridge/io", 0755);
     const char *cand[6];
     int nc = 0;
     cand[nc++] = SB_HOME_DIR "/sb.log";          // 1.6.39：sb.conf 同目录，已验证可读写
@@ -111,7 +117,7 @@ static void sbFileOpen(void) {
         snprintf(homePath, sizeof homePath, "%s/Library/Caches/sb.log", hp);
         cand[nc++] = strdup(homePath);
     }
-    cand[nc++] = "/var/mobile/Containers/Data/Application/E2865C3B-E526-43CF-AAC0-2AD87C0C18AC/Documents/sb_sb.log";
+    cand[nc++] = "/var/mobile/Documents/SiriBridge/io/sb_sb.log";
     cand[nc++] = NULL;
     for (int i = 0; i < nc; i++) {
         g_lfArr[i] = fopen(cand[i], "a");
@@ -135,6 +141,17 @@ static void sbWriteText(const char *s) {
     pthread_mutex_lock(&g_wmu);
     sbFileWrite(s);                          // 文件通道，与 notify 无关
     if (g_notifyReady) sbWriteTextUnlocked(s);
+    pthread_mutex_unlock(&g_wmu);
+}
+
+// 12-11：崩溃取证专用写 —— 只落文件，绝不走 notify。
+// 教训：sbWriteText 里的 sbWriteTextUnlocked 是「每条 32 字符一批、每批 usleep 250ms」，
+// 一行 70 字的日志就要睡 500ms+。之前把 70 行 raw 改成同步写，直接吃掉 48 秒，
+// Siri 图标全程卡住。现在同步取证只做 fopen 追加 + fflush，微秒级。
+static void sbCritWrite(const char *s) {
+    if (!s) return;
+    pthread_mutex_lock(&g_wmu);
+    sbFileWrite(s);
     pthread_mutex_unlock(&g_wmu);
 }
 
@@ -162,6 +179,25 @@ static void *sbLogThread(void *a) {
 
 static void sbEnqueue(const char *s) {
     if (!s || !*s) return;
+    // 2026-12-11：直写调试通道。sb.log 的 5 个候选在 SpringBoard 里全部 fopen 失败，
+    // /var/tmp 也被沙盒拒了。四个位置逐个试，谁能写就写谁。
+    {
+        static const char *kDbg[] = {
+            "/var/mobile/Library/Caches/sb_dbg.log",
+            "/var/mobile/Documents/sb_dbg.log",
+            "/var/mobile/Library/SiriBridge/sb_dbg.log",
+            "/var/tmp/sb_dbg.log",
+            NULL
+        };
+        size_t n = strlen(s);
+        for (int i = 0; kDbg[i]; i++) {
+            int fd = open(kDbg[i], O_WRONLY | O_CREAT | O_APPEND, 0666);
+            if (fd < 0) continue;
+            ssize_t w1 = write(fd, s, n); (void)w1;
+            ssize_t w2 = write(fd, "\n", 1); (void)w2;
+            close(fd);
+        }
+    }
     if (!g_logStarted) {
         g_logStarted = 1;
         pthread_t th;
@@ -242,7 +278,11 @@ void SBLogSync(const char *fmt, ...) {
     sbEnqueue(buf);
 }
 
-// 崩溃取证专用：真的写完才返回（会占住写锁）。只用在 SIG 处理与提交指令前一瞬间。
+// 崩溃取证专用：真的写完才返回（只落文件，微秒级）。
+// 铁律：主线程一律不许同步写 —— 命中就降级成入队，绝不占主线程。
+static int g_critMainN = 0;
+extern int pthread_main_np(void);   // iOS SDK 的 pthread.h 在 -std=c99 下不声明它，手动补
+
 void SBLogCrit(const char *fmt, ...) {
     char body[512], buf[600], st[80];
     va_list ap;
@@ -252,7 +292,12 @@ void SBLogCrit(const char *fmt, ...) {
     sbBootOnce();
     sbStamp(st, (int)sizeof st);
     snprintf(buf, sizeof buf, "%s %s", st, body);
-    sbWriteText(buf);
+    if (pthread_main_np()) {      // 主线程：禁止同步落盘
+        if (g_critMainN < 3) { g_critMainN++; sbEnqueue("CRIT-MAIN blocked on main thread"); }
+        sbEnqueue(buf);
+        return;
+    }
+    sbCritWrite(buf);
 }
 
 // ============ 运行时常量（禁止编译器字面量） ============
@@ -425,6 +470,46 @@ BOOL SBAIPending(void) { return g_busy; }
 void SBAISetPending(BOOL v) { g_busy = v; g_pendAt = v ? time(NULL) : 0; }
 static int g_gen = 0;
 
+// 1.8.207：聆听保活。voiceTrigger 激活后系统只给约 2.5 秒无语音窗口，超时就收面板，
+// 用户话没说完就被切掉。做法：激活时开一个保活期，期间拦掉「请求超时 / 请求结束 /
+// 面板退场」三道关门，让会话和 UI 一起停住；真收到一句话（SBAbandonTurn）或到期即解除。
+// 只在"我们主动激活聆听"这一段生效，正常提问路径不受影响。
+static volatile time_t g_listenKeepUntil = 0;
+static volatile int g_fillerN = 0;      // 保活期内连丢语气词的次数，每次开保活清零
+void SBListenKeepSet(int sec) {
+    g_listenKeepUntil = time(NULL) + sec;
+    g_fillerN = 0;
+    SBLogSync("LISTEN keep on %ds", sec);
+}
+void SBListenKeepClear(void) {
+    if (g_listenKeepUntil) { g_listenKeepUntil = 0; SBLogSync("LISTEN keep off"); }
+}
+int SBListenKeepActive(void) {
+    if (!g_listenKeepUntil) return 0;
+    if (time(NULL) >= g_listenKeepUntil) { SBListenKeepClear(); return 0; }
+    return 1;
+}
+
+// 12-11 03:30 实测：点商品的同一瞬间，念完后的「自动回到聆听」把 Siri 面板又拉起来了，
+// 面板盖在拼多多上面，点击等于没点，OCR 拍到的还是被盖住的页面 —— 而我还念了「点开了」。
+// 需要连续做点击/翻页的本地动作，先把这几秒的自动唤醒关掉。
+static volatile time_t g_noReviveUntil = 0;
+void SBNReviveSet(int sec) { g_noReviveUntil = time(NULL) + sec; }
+int SBNReviveBlocked(void) { return g_noReviveUntil && time(NULL) < g_noReviveUntil; }
+
+// 12-11 04:3x：收尾口令 = 真的收工。
+// 用户说「退下 / 停下 / 再见」之后，不许再自动把聆听拉起来，
+// 否则刚说完退下，两秒后面板自己又亮了，看着像没听懂。
+// 10 分钟内保持安静；只要用户重新喊一句（SBOnText 进来）就解除。
+static volatile time_t g_quietUntil = 0;
+static void SBQuietSet(int sec) { g_quietUntil = time(NULL) + sec; SBLogSync("QUIET on %ds", sec); }
+void SBQuietClear(void) {
+    if (!g_quietUntil) return;
+    g_quietUntil = 0;
+    SBLogSync("QUIET off (new text)");
+}
+int SBQuietActive(void) { return g_quietUntil && time(NULL) < g_quietUntil; }
+
 // 1.8.60：轮次号对外只读，异步动作（快捷指令、开 App、开链接）要带着自己那一轮的号回来，
 // 回来时如果用户已经说了下一句，就丢掉，别再往新窗口里塞上一轮的话。
 int SBGenNow(void) { return g_gen; }
@@ -449,6 +534,7 @@ void SBAbandonTurn(const char *why) {
     }
     SBTaskReset("new turn");
     g_gen++;
+    SBListenKeepClear();   // 1.8.207：这一句已经进来了，保活使命结束
 }
 
 // ============ 1.8.61 最小任务账本 ============
@@ -982,6 +1068,58 @@ static void sbResReplayPending(id conn) {
 }
 
 // 1.6.7：动作类回答统一用一句自造文本收尾（不念模型给的 JSON）。
+// 1.8.205：AI 答完自动回到聆听，用户可以直接接下一句，不用再喊「嘿 Siri」。
+// 必须先等本地播报真的念完，否则激活会把后半句掐掉。
+// 激活用 voiceTrigger（SBSiriActivate，实测 ret=1、约 6ms）。
+static void *sbListenAfterSay(void *p) {
+    (void)p;
+    static volatile int busy = 0;
+    if (busy) { SBLogSync("LISTEN skip busy"); return NULL; }
+    // 04:3x：说了退下/停下/再见之后不再自动唤醒，等用户自己再喊。
+    if (SBQuietActive()) { SBLogSync("LISTEN skip: quiet"); return NULL; }
+    busy = 1;
+    usleep(400000);
+    // 1.8.216：先等播报真的开始，再等它念完。
+    // 以前直接 while(speaking)，TTS 还没起或中途误报 0 时就会立刻往下走，
+    // 20:06:08 那次激活落在了 57 个字还在念的过程中。
+    int w = 0;
+    while (!SBTTSSpeaking() && w++ < 40) usleep(100000);
+    int n = 0;
+    while (SBTTSSpeaking() && n++ < 200) usleep(200000);   // 最长约 40 秒
+    usleep(600000);
+
+    // 1.8.217：判据从「保活开着」改成「面板真的还在屏幕上」。
+    // 20:15:07 那次播报已经念完、面板也早被系统收掉了，却因为保活还在被跳过，
+    // 结果谁都没去激活。只有面板可见时才跳过，否则照常唤醒。
+    // 12-11：本地动作（点击商品等）进行中，别把 Siri 面板拉起来盖屏幕
+    if (SBQuietActive()) {
+        SBLogSync("LISTEN skip: quiet after say");
+        busy = 0;
+        return NULL;
+    }
+    if (SBNReviveBlocked()) {
+        SBLogSync("LISTEN skip: action in progress");
+        busy = 0;
+        return NULL;
+    }
+    if (SBListenKeepActive() && SBSiriPresentVisibleState()) {
+        SBLogSync("LISTEN skip: panel already visible");
+        busy = 0;
+        return NULL;
+    }
+
+    // 1.8.207：不再事后重拉。激活后直接开一个 25 秒保活期，
+    // 由 SBObserve 拦掉 timeout / reqEnd / viewWillDisappear 三道关门 ——
+    // 只要还没真收到一句话，面板和录音就一直留着，说多慢都不会被切。
+    // 真收到一句（SBAbandonTurn → SBListenKeepClear）或 25 秒到，立刻回到正常逻辑。
+    SBLogSync("LISTEN reactivate speaking=%d", SBTTSSpeaking());
+    SBListenKeepSet(25);
+    int ok = SBSiriActivate();
+    SBLogSync("LISTEN activate ret=%d", ok);
+    busy = 0;
+    return NULL;
+}
+
 typedef struct { id conn; char *text; int gen; } SBSayJob;
 
 static void sbSayRun(void *p) {
@@ -1006,15 +1144,23 @@ static void sbSayRun(void *p) {
         if (!SBSiriVisible()) {
             sbResKeep(g_taskId, j->text, "say");
             SBLogSync("SAY screen nopanel len=%lu", (unsigned long)strlen(j->text));
-            id cmd = SBAceAddViews(t);
+            // 1.8.203：这里必须不带 speakableText —— 上面 SBTTSSpeak 已经念过，
+            // AddViews 再带文本会被系统念第二遍（SBAce.m 14 行注释：实测会念 speakableText）。
+            // 这就是「两次内容一样」的真正来源，跟原生 Siri 无关。
+            id cmd = SBAceAddViewsSplit(t, nil);
             if (cmd) SBSubmitAce(cmd, j->conn);
         } else if (sbResGate(g_taskId, j->text, "say")) {
             sbResReplayPending(j->conn);   // 1.8.80：先把欠着的那条补显
+            // 1.8.199：原生那条 SAUIAddViews 实测 20~90ms 后才到，本地直答更快。
+            // 不等一下就会走「直接上屏」分支，原生那条随后另起一声 —— 又成双声。
+            if (!SBObsHeldAlive()) usleep(250000);
             // 面板还在：能直接改写原生那条就改写，屏幕上更自然
             if (SBObsHeldAlive()) {
                 id t2 = SBStr(j->text);
                 if (t2 && SBObsRewriteHeld(t2, t2)) {
                     SBLogSync("SAY rewrite ok gen=%d", j->gen);
+                    pthread_t thl;
+                    if (pthread_create(&thl, NULL, sbListenAfterSay, NULL) == 0) pthread_detach(thl);
                     SBAISetPending(NO);   // 1.8.158：这一轮答完了，放开闸门
                     SBMsgC(j->conn, "release");
                     free(j->text);
@@ -1024,7 +1170,8 @@ static void sbSayRun(void *p) {
                 SBLogSync("SAY rewrite miss");
             }
             SBLogSync("SAY screen panel len=%lu", (unsigned long)strlen(j->text));
-            id cmd = SBAceAddViews(t);
+            // 1.8.203：同 nopanel 分支 —— 只上屏，不带 speakableText，避免第二声
+            id cmd = SBAceAddViewsSplit(t, nil);
             if (cmd) SBSubmitAce(cmd, j->conn);
         } else {
             SBFlushHeldReply();
@@ -1034,6 +1181,8 @@ static void sbSayRun(void *p) {
         SBFlushHeldReply();
     }
     SBAISetPending(NO);   // 1.8.158：收尾即放开闸门，别让下一轮被判 busy drop
+    pthread_t thl3;
+    if (pthread_create(&thl3, NULL, sbListenAfterSay, NULL) == 0) pthread_detach(thl3);
     SBMsgC(j->conn, "release");
     free(j->text);
     free(j);
@@ -1585,6 +1734,9 @@ BOOL SBInterruptTry(const char *s) {
             SBAISetPending(NO);
             g_onScreen = NO;
             SBFlushHeldReply();             // 结束本轮 → 关窗 → 停念
+            // 04:3x：说「停/停下/别说了」的人不想马上再说话，别两秒后自己把面板拉起来。
+            SBListenKeepClear();
+            SBQuietSet(600);
             return YES;
         }
     }
@@ -1701,7 +1853,9 @@ static void SBDoAnswer(void *ctx) {
             }
             if (a && sbResGate(g_taskId, a, "final")) {
                 sbResReplayPending(job->conn);   // 1.8.80：先把欠着的那条补显
-                id cmd = SBAceAddViewsSplitRef(job->answer, speak, g_partRef);
+                // 2026-12-11：上屏这条不再带 speakableText。原生 TTS 在这台机器上
+                // 音色不受控（而且历史上多次出现两条抢音），声音统一交给本地黎潋念。
+                id cmd = SBAceAddViewsSplitRef(job->answer, nil, g_partRef);
                 if (g_partRef) SBLogSync("ACE ref reuse=%d", cmd ? 1 : 0);
                 if (cmd) {
                     // 1.8.96：改回「不结账提交」—— 这是历史上唯一真的会念出来的路径
@@ -1732,6 +1886,15 @@ static void SBDoAnswer(void *ctx) {
                     SBLogSync("RES flush delayed");
                     SBFlushHeldReply();
                 });
+            }
+            // 2026-12-11：统一由本地「黎潋」出声。上屏那条已经不带 speakableText，
+            // 这里不念的话整轮就哑；流式已念过的前缀不重念。
+            if (spoke > 0 && !rest) {
+                SBLogSync("TTS skip already spoken");
+            } else {
+                SBTTSSpeak(rest ? rest : a);
+                SBLogSync("TTS local speak len=%lu spoke=%lu",
+                          (unsigned long)strlen(rest ? rest : a), (unsigned long)spoke);
             }
             if (rest) free(rest);
         }
@@ -1847,7 +2010,9 @@ static int sbQuitTry(const char *s) {
     if (!n || n > 12) return 0;   // 只认短口令，长句照常往下走
     static const char *kQuit[] = {
         "退下", "退出", "不用了", "算了", "没了", "没有了", "没别的",
-        "没别的事", "没事了", "拜拜", "结束", "不用", "好退下", NULL
+        "没别的事", "没事了", "拜拜", "结束", "不用", "好退下",
+        "再见", "拜拜了", "停下", "停", "停止", "先这样", "就这样",
+        "结束吧", "退下吧", "不用了谢谢", NULL
     };
     for (int i = 0; kQuit[i]; i++) {
         if (!strcmp(buf, kQuit[i])) {
@@ -1856,6 +2021,10 @@ static int sbQuitTry(const char *s) {
             g_reqBusy = NO;
             SBAISetPending(NO);
             SBCoolClear();
+            // 04:3x：收尾话=收工。关掉保活、进入安静期，让面板自然收掉，
+            // 十秒后不再有人把聆听拉起来；拼多多的候选/阶段也一并作废。
+            SBListenKeepClear();
+            SBQuietSet(600);
             return 1;
         }
     }
@@ -1932,6 +2101,937 @@ static int sbGesDir(const char *p, int inTask) {
     if (pl >= 0) return 2;
     if (pr >= 0) return 3;
     return -1;
+}
+
+// 1.8.199：日期 / 星期 / 时间 —— 本地算、本地念、不外发，零额度。
+// 为什么不能纯放行（1.8.198 的教训）：实测放行后 pend=0、AddViews 全过，
+// 但用户完全听不到声音 —— 该机原生这条路只上屏不播音频。
+// 出声只能靠 SBTTSSpeak（AVSpeech，1.8.155 已验证稳定）；原生那条现在 shouldSpeak=NO 只上屏，
+// 所以整轮只有一声，内容就是我们这里算出来的。
+// 天气 / 新闻这类需要外部数据的仍放行给原生（见 sbWeatherPass）。
+static int sbClockTry(const char *s, id conn) {
+    if (!s || !*s || !conn) return 0;
+    const char *t = SBStripWake(s);
+    if (!t || !*t) t = s;
+    if (strlen(t) > 40) return 0;
+
+    int wantDate = 0, wantWeek = 0, wantTime = 0;
+    if (strstr(t, "几号") || strstr(t, "多少号") || strstr(t, "日期") || strstr(t, "几月几")) wantDate = 1;
+    if (strstr(t, "星期几") || strstr(t, "周几") || strstr(t, "礼拜几") ||
+        strstr(t, "今天星期") || strstr(t, "今天周")) { wantDate = 1; wantWeek = 1; }
+    if (strstr(t, "几点") || strstr(t, "什么时间") || strstr(t, "现在时间") || strstr(t, "报时")) wantTime = 1;
+    if (!wantDate && !wantWeek && !wantTime) return 0;
+
+    time_t tt = time(NULL);
+    struct tm tmv;
+    localtime_r(&tt, &tmv);
+    static const char *wd[] = { "日", "一", "二", "三", "四", "五", "六" };
+    const char *wk = wd[tmv.tm_wday % 7];
+    char ans[192];
+    if (wantTime && !wantDate && !wantWeek)
+        snprintf(ans, sizeof ans, "现在是%d点%d分。", tmv.tm_hour, tmv.tm_min);
+    else if (wantWeek)
+        snprintf(ans, sizeof ans, "今天是星期%s，%d月%d日。", wk, tmv.tm_mon + 1, tmv.tm_mday);
+    else
+        snprintf(ans, sizeof ans, "今天是%d年%d月%d日，星期%s。",
+                 tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday, wk);
+
+    SBAISetPending(YES);   // 按住原生那条，避免它另起一声
+    // 1.8.200：朗读开关必须在这里就关掉。
+    // 实测 18:54:50 那轮：AVSpeech 在 .508 念，原生音频在 .523 前后已经起播，
+    // 到 .764 放行时才设 shouldSpeak=NO 已经晚了 —— 用户照样听到两遍。
+    if (SBHasSelC(conn, "_setShouldSpeak:")) {
+        void *ps = dlsym(RTLD_DEFAULT, "objc_msgSend");
+        if (ps) {
+            ((void (*)(id, SEL, BOOL))ps)(conn, sel_registerName("_setShouldSpeak:"), NO);
+            SBLogSync("CLOCK mute native speak");
+        }
+    }
+    // 1.8.204：cancelRequest 已撤。它的副作用是取消后系统会自动把会话重新拉起
+    // （19:02:58 pvc state=1 → viewWillAppear → viewDidAppear，用户看到的就是「自动激活」）。
+    // 双声的真因是提交上屏时带了 speakableText（1.8.203 已修），这里只需要保持不朗读。
+    SBLogSync("CLOCK <%s> => <%s>", t, ans);
+    SBSayAsyncGen(ans, conn, SBGenNow());
+    return 1;
+}
+
+// ============ 2026-12-11：拼多多购物 · 第一段（本地搜索 + 报候选，零 AI）============
+// 只做「搜出来给你念三个」，不点、不下单。选中由下一句「第一个」触发（同样本地）。
+// 先只做这一段的原因：结果页 OCR 的「标题 + 价格」配对是整条链唯一真正不确定的地方，
+// 拿真实数据验证稳不稳，再往下做详情页和结算页。
+static char g_pddTitle[3][160];
+static int g_pddStage = 0;       // 0=列表候选 1=已进详情页 2=规格面板
+static double g_pddX[3], g_pddY[3];
+static int g_pddN = 0;
+
+static double sbPddNum(const char *js, const char *key, double dflt) {
+    if (!js || !key) return dflt;
+    char pat[32];
+    snprintf(pat, sizeof pat, "\"%s\":", key);
+    const char *p = strstr(js, pat);
+    if (!p) return dflt;
+    p += strlen(pat);
+    while (*p == ' ') p++;
+    char *end = NULL;
+    double v = strtod(p, &end);
+    if (end == p) return dflt;
+    return v;
+}
+
+static int sbPddKeyword(const char *t, char *out, int sz) {
+    if (!t || !*t) return 0;
+    const char *p = NULL;
+    static const char *kAct[] = { "搜索", "搜一下", "搜", "购买", "买", "要", NULL };
+    for (int i = 0; kAct[i]; i++) {
+        const char *c = strstr(t, kAct[i]);
+        if (c) { p = c + strlen(kAct[i]); break; }
+    }
+    if (!p) return 0;
+    for (;;) {
+        if (strncmp(p, "个", 3) == 0 || strncmp(p, "点", 3) == 0) { p += 3; continue; }
+        if (*p == ' ') { p++; continue; }
+        break;
+    }
+    if (!*p) return 0;
+    snprintf(out, (size_t)sz, "%s", p);
+    for (;;) {
+        size_t L = strlen(out);
+        if (L == 0) break;
+        if (L >= 3 && (strcmp(out + L - 3, "吧") == 0 || strcmp(out + L - 3, "呢") == 0 ||
+                       strcmp(out + L - 3, "啊") == 0 || strcmp(out + L - 3, "。") == 0 ||
+                       strcmp(out + L - 3, "，") == 0)) { out[L - 3] = 0; continue; }
+        if (out[L - 1] == ' ' || out[L - 1] == '.' || out[L - 1] == '!') { out[L - 1] = 0; continue; }
+        break;
+    }
+    return *out ? 1 : 0;
+}
+
+// 拼多多候选解析 v3（12-11 03:1x）。
+// 02:56 那轮实测否掉了 v2 的两个前提：
+//   ①OCR 输出顺序不是阅读顺序（左列 0~3、状态栏 4~5、右列 14~18 混在一起），必须自己按 y 排；
+//   ②文字宽度不可靠（真实 w 多在 30~70，全屏只有一条 212），v2 的 w>=150 把整屏筛空 → n=0。
+// 新版：先按「列 + 行」把屏幕聚成卡片，每张卡取卡内最长的一条非价签文本当标题；
+// 价格认不出也照样给候选（价格只是让用户判断，点选靠的是标题坐标）。
+// 顶部的搜索框/筛选栏不再按 y 硬切掉：它们被关键词（综合/销量/价格/大促…）挡在候选之外，
+// 但条目仍然保留，后面要「按销量排序」时还认得出来。
+static char g_pddTxt[80][168];
+static double g_pddIx[80], g_pddIy[80], g_pddIw[80];
+static int g_pddCnt = 0;
+static char g_scLastSay[400];   // 自己最后念出去的那句（Siri 气泡会把它显示在屏幕上）
+// 12-11 14:0x：跟文字一起回来的颜色信息。只靠文字分不出「正文」和「按钮」，
+// 底色均匀 + 有饱和度 + 偏红，这三条才是按钮的视觉特征。
+static unsigned int g_pddBg[80];        // 0xRRGGBB
+static int g_pddSat[80], g_pddUni[80], g_pddRed[80];
+static unsigned int g_pddPageBg = 0xFFFFFF;   // 整屏主底色，用来判"这条有自己的色块"
+// 红块（主按钮候选）：OCR 侧扫出来的连通块
+static int g_scBtnN = 0;
+static double g_scBtnX[8], g_scBtnY[8], g_scBtnW[8], g_scBtnH[8];
+// 图片块（照片/贴图区域）：卡片骨架
+static int g_scPicN = 0;
+static double g_scPicX[10], g_scPicY[10], g_scPicW[10], g_scPicH[10];
+static char g_pddPrice[3][24];
+
+// 从 OCR 条目里取 bg 的 "#RRGGBB"
+static unsigned int sbPddHex(const char *js, const char *key, unsigned int dflt) {
+    if (!js || !key) return dflt;
+    char pat[24];
+    snprintf(pat, sizeof pat, "\"%s\":\"#", key);
+    const char *p = strstr(js, pat);
+    if (!p) return dflt;
+    p += strlen(pat);
+    unsigned int v = 0;
+    for (int i = 0; i < 6; i++) {
+        char c = p[i];
+        int d;
+        if (c >= '0' && c <= '9') d = c - '0';
+        else if (c >= 'A' && c <= 'F') d = c - 'A' + 10;
+        else if (c >= 'a' && c <= 'f') d = c - 'a' + 10;
+        else return dflt;
+        v = (v << 4) | (unsigned int)d;
+    }
+    return v;
+}
+
+static int sbPddSplit(const char *js) {
+    g_pddCnt = 0;
+    if (!js) return 0;
+    const char *p = js;
+    while (g_pddCnt < 80 && (p = strstr(p, "{\"text\":\"")) != NULL) {
+        p += 9;
+        char *d = g_pddTxt[g_pddCnt];
+        int i = 0;
+        while (*p && *p != '"' && i < 167) d[i++] = *p++;
+        d[i] = 0;
+        g_pddIx[g_pddCnt] = sbPddNum(p, "x", 0);
+        g_pddIy[g_pddCnt] = sbPddNum(p, "y", 0);
+        g_pddIw[g_pddCnt] = sbPddNum(p, "w", 0);
+        g_pddBg[g_pddCnt] = sbPddHex(p, "bg", 0xFFFFFF);
+        g_pddSat[g_pddCnt] = (int)sbPddNum(p, "sat", 0);
+        g_pddUni[g_pddCnt] = (int)sbPddNum(p, "uni", 100);
+        g_pddRed[g_pddCnt] = (int)sbPddNum(p, "red", 0);
+        g_pddCnt++;
+    }
+    // 主底色：出现次数最多的那种底色（一般就是白）。用来判断某条文字是否"自带色块"
+    {
+        unsigned int best = 0xFFFFFF; int bestN = 0;
+        for (int a = 0; a < g_pddCnt; a++) {
+            int n = 0;
+            for (int b = 0; b < g_pddCnt; b++) if (g_pddBg[b] == g_pddBg[a]) n++;
+            if (n > bestN) { bestN = n; best = g_pddBg[a]; }
+        }
+        g_pddPageBg = best;
+    }
+    // 红块
+    g_scBtnN = 0;
+    const char *bp = strstr(js, "\"blocks\":[");
+    if (bp) {
+        bp += 10;
+        while (g_scBtnN < 8 && (bp = strstr(bp, "{\"x\":")) != NULL) {
+            g_scBtnX[g_scBtnN] = sbPddNum(bp, "x", 0);
+            g_scBtnY[g_scBtnN] = sbPddNum(bp, "y", 0);
+            g_scBtnW[g_scBtnN] = sbPddNum(bp, "w", 0);
+            g_scBtnH[g_scBtnN] = sbPddNum(bp, "h", 0);
+            g_scBtnN++;
+            bp += 5;
+        }
+    }
+    g_scPicN = 0;
+    const char *pp = strstr(js, "\"pics\":[");
+    if (pp) {
+        pp += 8;
+        while (g_scPicN < 10 && (pp = strstr(pp, "{\"x\":")) != NULL) {
+            g_scPicX[g_scPicN] = sbPddNum(pp, "x", 0);
+            g_scPicY[g_scPicN] = sbPddNum(pp, "y", 0);
+            g_scPicW[g_scPicN] = sbPddNum(pp, "w", 0);
+            g_scPicH[g_scPicN] = sbPddNum(pp, "h", 0);
+            g_scPicN++;
+            pp += 5;
+        }
+    }
+    return g_pddCnt;
+}
+
+// 两条颜色差多远（0~441）
+static int sbPddColorDist(unsigned int a, unsigned int b) {
+    int ar = (a >> 16) & 255, ag = (a >> 8) & 255, ab = a & 255;
+    int br = (b >> 16) & 255, bg = (b >> 8) & 255, bb = b & 255;
+    int dr = ar - br, dg = ag - bg, db = ab - bb;
+    if (dr < 0) dr = -dr;
+    if (dg < 0) dg = -dg;
+    if (db < 0) db = -db;
+    return dr + dg + db;
+}
+
+// 价签：带 ¥/￥，或者整条只有数字和一个小数点
+static int sbPddPriceLike(const char *t) {
+    if (!t || !*t) return 0;
+    if (strstr(t, "¥") || strstr(t, "￥")) return 1;
+    int d = 0, dot = 0;
+    for (const char *p = t; *p; p++) {
+        if (*p >= '0' && *p <= '9') d++;
+        else if (*p == '.' && !dot) dot = 1;
+        else return 0;
+    }
+    return d > 0 && d <= 6;
+}
+
+// 角标、营销词、筛选栏标签、店铺行：不能当商品名
+static int sbPddBadge(const char *t) {
+    static const char *bad[] = { "人拼单", "正品险", "退货", "包邮", "已拼", "秒杀", "券后",
+                                 "补贴", "百亿", "广告", "回头客", "好评", "销量", "关注",
+                                 "运费", "包退", "同款", "排行", "搜索", "取消", "综合",
+                                 "价格", "筛选", "大促", "品牌", "配送", "次日", "保障",
+                                 "店铺", "进店", "客服", "×",
+                                 // 12-11 04:0x v4：实测 03:24 那轮把这三类当成了商品名
+                                 "种草", "该店", "原价", "规格", "起批", "优惠",
+                                 // 12-11 03:29 那轮漏掉的：「已抢11.2万+斤」被当成商品名
+                                 "已抢", "万+", "人付款", "月销", "•", "）", "（",
+                                 // 12-11 03:40 那轮：#3「预计后天送达」被当成商品名（价格还是 1）
+                                 "送达", "发货", "预计", "预售", "到手", "限时", "即将",
+                                 "恢复", "直降", "免邮", "包邮", "退换", "服务", "承诺",
+                                 // 12-11 03:43 苹果那轮：#2「商超甄选彩箱礼盒」「彩箱9枚装*」= 包装/规格行；
+                                 // 详情页还把「95483人说“好吃，苹果很好”」当成了商品名。
+                                 "彩箱", "枚装", "单果", "果径", "净重", "毛重", "装箱", "*",
+                                 "人说", "好吃", "评价", "口碑", "回购", "收藏", "追评",
+                                 NULL };
+    for (int i = 0; bad[i]; i++) if (strstr(t, bad[i])) return 1;
+    return 0;
+}
+
+// 中文汉字计数（UTF-8 三字节、落在常用区）
+static int sbPddHan(const char *t) {
+    int n = 0;
+    if (!t) return 0;
+    for (const unsigned char *p = (const unsigned char *)t; *p;) {
+        if (*p < 0x80) { p++; continue; }
+        if ((*p & 0xF0) == 0xE0 &&
+            p[1] >= 0x80 && p[1] <= 0xBF && p[2] >= 0x80 && p[2] <= 0xBF) {
+            unsigned cp = ((unsigned)(p[0] & 0x0F) << 12) | ((unsigned)(p[1] & 0x3F) << 6) |
+                          (unsigned)(p[2] & 0x3F);
+            if (cp >= 0x4E00 && cp <= 0x9FFF) n++;
+            p += 3;
+            continue;
+        }
+        p++;
+    }
+    return n;
+}
+
+// v4 标题判定：中文够多、不像角标、不像价签
+static int sbPddTitleOk(const char *t) {
+    if (!t || !*t) return 0;
+    int bytes = (int)strlen(t);
+    if (bytes < 12 || bytes > 158) return 0;          // 太短是碎片，太长是活动文案
+    if (sbPddPriceLike(t)) return 0;
+    if (sbPddBadge(t)) return 0;
+    if (strstr(t, "【") || strstr(t, "】") || strstr(t, "|")) return 0;
+    int han = sbPddHan(t);
+    if (han < 4) return 0;
+    // 图片花字、emoji 会把中文占比拉低；低于 40% 一律不当标题
+    if (han * 3 * 100 < bytes * 40) return 0;
+    return 1;
+}
+
+// v4 价签取值：只取第一段「数字.数字」，不再把两个价签拼成 7.927.9
+static void sbPddPriceNum(const char *t, char *out, int sz) {
+    if (!out || sz <= 0) return;
+    out[0] = 0;
+    if (!t) return;
+    const char *p = t;
+    while (*p && !(*p >= '0' && *p <= '9')) p++;
+    int o = 0, dot = 0;
+    for (; *p && o < sz - 1; p++) {
+        if (*p >= '0' && *p <= '9') out[o++] = *p;
+        else if (*p == '.' && !dot && o > 0) { out[o++] = '.'; dot = 1; }
+        else break;
+    }
+    out[o] = 0;
+}
+
+static int sbPddCandT[12], sbPddCandCn = 0;
+static char sbPddCT[12][168];
+static double sbPddCY[12], sbPddCX[12];
+static char sbPddCP[12][24];
+
+// v4（12-11 04:0x）：03:24 那轮三个候选全错，暴露的是策略问题不是 OCR 问题：
+//   #1「（無菜熱菜吃】」= 图片花字，且这张卡根本没有价签；
+//   #2「超3160人种草该店 即将恢复原价」= 角标，价格还被拼成 7.927.9；
+//   #3「规格：爆辣霸王丝大礼包825g」= 规格行。
+// 新规：①卡内没有价签 → 整张卡不成立（商品卡一定有价）；
+//       ②标题必须过 sbPddTitleOk（中文够多、不是角标/花字）；
+//       ③标题优先取与价签同一水平线的（±40pt），没有再退到卡内最长；
+//       ④价格只取卡内第一个价签的第一段数字。
+// 12-11 03:52（用户截图核对）：真实标题是紧贴价格上方那行黑字，比如
+// 「旗舰店【优乐美】奶茶6/30杯装椰…」「12.12 三十杯装鹿角巷奶茶整」。
+// 之前念出来的「经典椰果奶茶 多味可选」「0反式脂肪酸 放心喝」全是商品图里的花字，
+// 它们距价格 150pt 以上，却因为「取最长」而赢过真标题。这里只做两件事：
+// 去掉「12.12 」「旗舰店」「【…】」这类前缀，让念出来的更像商品名。
+static void sbPddNice(const char *t, char *out, int osz) {
+    if (!out || osz <= 0) return;
+    out[0] = 0;
+    if (!t) return;
+    const char *p = t;
+    for (int guard = 0; guard < 8; guard++) {
+        const char *q = p;
+        while (*q == ' ' || (*q >= '0' && *q <= '9') || *q == '.' || !strncmp(q, "·", 2)) q += (*q == ' ' || *q == '.' || (*q >= '0' && *q <= '9')) ? 1 : 2;
+        if (q != p) { p = q; continue; }
+        if (!strncmp(p, "旗舰店", 9)) { p += 9; continue; }
+        if (!strncmp(p, "官方直营", 12)) { p += 12; continue; }
+        if (!strncmp(p, "【", 3)) {
+            const char *r = strstr(p, "】");
+            if (r && r - p < 60) { p = r + 3; continue; }
+        }
+        break;
+    }
+    for (;;) {
+        if (*p == ' ' || *p == ',') { p++; continue; }
+        if (!strncmp(p, "，", 3)) { p += 3; continue; }
+        break;
+    }
+    snprintf(out, (size_t)osz, "%s", p);
+}
+
+static void sbPddBand(const int *band, int bn) {
+    if (sbPddCandCn >= 12) return;
+    int priceI = -1;
+    for (int k = 0; k < bn; k++) {
+        int bi = band[k];
+        if (bi < 0 || bi >= g_pddCnt) continue;
+        if (sbPddPriceLike(g_pddTxt[bi])) { priceI = bi; break; }
+    }
+    if (priceI < 0) return;                     // 没价签：不是商品卡
+    // 12-11 03:43：卡里常有个孤零零的「1」（件数/角标），被当成价签就念出「1元」。
+    // 优先挑带小数点或带货币符号的那条；都没有才退回第一条。
+    for (int k = 0; k < bn; k++) {
+        int bi = band[k];
+        if (bi < 0 || bi >= g_pddCnt) continue;
+        const char *p = g_pddTxt[bi];
+        if (!sbPddPriceLike(p)) continue;
+        if (strchr(p, '.') || strstr(p, "¥") || strstr(p, "￥")) { priceI = bi; break; }
+    }
+    int bestAbove = -1, bestNear = -1, bestFar = -1;
+    for (int k = 0; k < bn; k++) {
+        int bi = band[k];
+        if (bi < 0 || bi >= g_pddCnt) continue;
+        const char *t = g_pddTxt[bi];
+        if (!sbPddTitleOk(t)) continue;
+        // 商品卡版式：标题在价签上方（同一行也算）。子标题/卖点通常在价签下面，
+        // 「香辣劲道丝丝入味」那种就是被这条规则挡掉的。
+        double dy = g_pddIy[bi] - g_pddIy[priceI];
+        // 12-11 03:52：窗口从 95pt 收到 62pt，并且同一窗口里取"最靠近价格"的那行
+        // （标题就在价格上方一行，促销行「24小时内900+人拼单」被黑名单挡掉）。
+        // 更上方的花字落在窗口外，不再参与竞争。
+        if (dy <= 6.0 && dy >= -62.0) {
+            if (bestAbove < 0 || g_pddIy[bi] > g_pddIy[bestAbove]) bestAbove = bi;
+        } else if (dy > -40.0 && dy < 40.0) {
+            if (bestNear < 0 || strlen(t) > strlen(g_pddTxt[bestNear])) bestNear = bi;
+        } else {
+            if (bestFar < 0 || strlen(t) > strlen(g_pddTxt[bestFar])) bestFar = bi;
+        }
+    }
+    int best = (bestAbove >= 0) ? bestAbove : ((bestNear >= 0) ? bestNear : bestFar);
+    if (best < 0) return;
+    for (int k = 0; k < sbPddCandCn; k++) if (!strcmp(sbPddCT[k], g_pddTxt[best])) return;
+    int ci = sbPddCandCn++;
+    sbPddNice(g_pddTxt[best], sbPddCT[ci], (int)sizeof sbPddCT[0]);
+    // 04:1x：点击坐标改用「价格行」，不用标题行。标题常来自图片上的花字，
+    // 落在图片区，点下去 PDD 不跳转（04:06、04:11 两轮的 tap 都投递成功但页面没动）。
+    // 价格行永远在文字区，属于卡片可点范围。
+    sbPddCX[ci] = g_pddIx[priceI];
+    sbPddCY[ci] = g_pddIy[priceI];
+    sbPddCP[ci][0] = 0;
+    sbPddPriceNum(g_pddTxt[priceI], sbPddCP[ci], (int)sizeof sbPddCP[0]);
+}
+
+static int sbPddParse(const char *js) {
+    g_pddN = 0;
+    sbPddCandCn = 0;
+    if (!sbPddSplit(js)) return 0;
+    SBLogCrit("PDD p1 split cnt=%d", g_pddCnt);
+    int idx[80];
+    for (int i = 0; i < g_pddCnt; i++) idx[i] = i;
+    for (int i = 1; i < g_pddCnt; i++) {              // 按 y 升序插入排序
+        int v = idx[i], j = i - 1;
+        while (j >= 0 && g_pddIy[idx[j]] > g_pddIy[v]) { idx[j + 1] = idx[j]; j--; }
+        idx[j + 1] = v;
+    }
+    for (int col = 0; col < 2; col++) {               // 左右两列分别聚卡
+        // 12-11 03:02 崩过一次：max 从 30 提到 70 后单列条目可能超过 40，
+        // band[40] 越界写栈 → SpringBoard 直接挂，系统进安全模式。
+        // 这里开到 80（等于条目上限）并加显式刹车。
+        int band[80], bn = 0;
+        double prevY = -999, prevX = 0;
+        for (int k = 0; k < g_pddCnt; k++) {
+            int i = idx[k];
+            if (((g_pddIx[i] < 200) ? 0 : 1) != col) continue;
+            (void)prevX;
+            if (bn > 0 && g_pddIy[i] - prevY > 50) { sbPddBand(band, bn); bn = 0; }
+            if (bn >= (int)(sizeof band / sizeof band[0])) { sbPddBand(band, bn); bn = 0; }
+            band[bn++] = i;
+            prevY = g_pddIy[i];
+        }
+        if (bn > 0) sbPddBand(band, bn);
+    }
+    // 候选按 y 从上到下排序，取前三个
+    SBLogCrit("PDD p2 bands cand=%d", sbPddCandCn);
+    for (int i = 1; i < sbPddCandCn; i++) {
+        char tv[168], pv[24];
+        double xv = sbPddCX[i], yv = sbPddCY[i];
+        snprintf(tv, sizeof tv, "%s", sbPddCT[i]);
+        snprintf(pv, sizeof pv, "%s", sbPddCP[i]);
+        int j = i - 1;
+        while (j >= 0 && sbPddCY[j] > yv) {
+            snprintf(sbPddCT[j + 1], sizeof sbPddCT[0], "%s", sbPddCT[j]);
+            snprintf(sbPddCP[j + 1], sizeof sbPddCP[0], "%s", sbPddCP[j]);
+            sbPddCX[j + 1] = sbPddCX[j]; sbPddCY[j + 1] = sbPddCY[j];
+            j--;
+        }
+        snprintf(sbPddCT[j + 1], sizeof sbPddCT[0], "%s", tv);
+        snprintf(sbPddCP[j + 1], sizeof sbPddCP[0], "%s", pv);
+        sbPddCX[j + 1] = xv; sbPddCY[j + 1] = yv;
+    }
+    for (int i = 0; i < sbPddCandCn && g_pddN < 3; i++) {
+        snprintf(g_pddTitle[g_pddN], sizeof g_pddTitle[0], "%s", sbPddCT[i]);
+        snprintf(g_pddPrice[g_pddN], sizeof g_pddPrice[0], "%s", sbPddCP[i]);
+        g_pddX[g_pddN] = sbPddCX[i];
+        g_pddY[g_pddN] = sbPddCY[i];
+        g_pddN++;
+    }
+    SBLogCrit("PDD p3 done n=%d", g_pddN);
+    return g_pddN;
+}
+
+// 12-11 03:2x：崩溃取证改造。两次安全模式前的日志一条没留下，因为 SBLogSync 是入队、
+// 由写线程异步落盘，进程一挂队列里的全丢。这里全程改用 SBLogCrit（写完才返回），
+// 并给每一步编上 PDD step=N，崩溃时最后一条就是它死的地方。功能逻辑一行没动。
+// 12-11 03:4x：两条纪律写死在这里。
+// 1) 日志：只保留 step 级同步（每轮 8 条，走 sbCritWrite 只落文件，微秒级）。
+//    OCR 原文最多 6 条、异步 —— 之前 70 条同步写吃掉 48 秒，Siri 图标全程卡死。
+// 2) 出声：和时钟走同一条 SBSayAsyncGen（独立串行队列 + 末尾清 pending + release conn）。
+//    原来用裸 SBTTSSpeak，这一轮 Siri 请求永远不提交、SBAISetPending 只置不清，
+//    被晾着的会话正是崩溃/safe mode 的怀疑对象。
+static void sbPddSay(id conn, const char *text, int gen) {
+    // 14:1x：把自己刚念的那句留下来。Siri 气泡就浮在屏幕上，
+    // 下一次读屏会把我们自己的回复当成正文读回来（14:07 的 blk7/blk8 就是这样）。
+    // 同时落一份盘：SpringBoard 一重启内存就空了，但屏幕上的气泡还在（14:12 的 blk5 就是这么回来的）。
+    if (text) {
+        snprintf(g_scLastSay, sizeof g_scLastSay, "%s", text);
+        FILE *f = fopen(SB_HOME_DIR "/last_say.txt", "w");
+        if (f) { fwrite(text, 1, strlen(text), f); fclose(f); }
+    }
+    if (conn) {
+        SBSayAsyncGen(text, conn, gen);
+    } else {
+        SBTTSSpeak(text);
+        SBAISetPending(NO);
+    }
+    // 12-11 04:2x：每句问完都必须回到聆听。
+    // 原来这里只出声、不唤醒，于是说完「要买就说购买」用户还得再喊一次嘿 Siri；
+    // 同时 sbPddPickRun / sbPddActRun 开头设的 SBNReviveSet(25) 没人撤销，
+    // sbListenAfterSay 一进来就被判成「action in progress」直接跳过。
+    // 这里动手收尾：撤销禁唤醒，再按正常路径起一个聆听线程（它会自己等播报念完）。
+    if (gen == SBGenNow()) {
+        SBNReviveSet(0);
+        pthread_t th;
+        if (pthread_create(&th, NULL, sbListenAfterSay, NULL) == 0) pthread_detach(th);
+    }
+}
+
+static void sbPddRun(const char *kw, id conn, int gen) {
+    char res[1024];
+    SBLogCrit("PDD step=1 begin kw=<%s>", kw);
+    if (!SBExecDeepLinkSearch("拼多多", kw, res, (int)sizeof res)) {
+        SBLogCrit("PDD step=1 deeplink fail %.120s", res);
+        sbPddSay(conn, "拼多多没打开。", gen);
+        return;
+    }
+    SBLogCrit("PDD step=2 deeplink ok %.120s", res);
+    usleep(2200000);
+    SBLogCrit("PDD step=3 sleep done, call ocr");
+    static char ocr[16384];
+    // max=30 会把整屏 64 条砍掉一半，价格基本都在被砍的后半屏，这里放到 70
+    int ok = SBRunTool("ocr_screen", "{\"max\":70}", 0, ocr, (int)sizeof ocr);
+    SBLogCrit("PDD step=4 ocr ret=%d len=%d", ok, (int)strlen(ocr));
+    if (!ok) {
+        SBLogCrit("PDD step=4 ocr fail %.200s", ocr);
+        sbPddSay(conn, "没看清搜索结果。", gen);
+        return;
+    }
+    SBLogCrit("PDD step=5 parse enter");
+    int n = sbPddParse(ocr);
+    SBLogCrit("PDD step=6 parse done n=%d cnt=%d", n, g_pddCnt);
+    // SpringBoard 沙箱写不了 SB_HOME_DIR，pdd.json 从来没落盘成功过；OCR 原文只抽查前 6 条
+    for (int i = 0; i < g_pddCnt && i < 6; i++)
+        SBLogSync("PDD raw %d y=%.0f x=%.0f w=%.0f t=<%.50s>",
+                  i, g_pddIy[i], g_pddIx[i], g_pddIw[i], g_pddTxt[i]);
+    SBLogCrit("PDD step=7 candidates n=%d", n);
+    if (n <= 0) { sbPddSay(conn, "没认出商品，你再说一次要买什么。", gen); return; }
+    char say[700];
+    int used = 0;
+    static const char *ord[] = { "第一个", "第二个", "第三个" };
+    for (int i = 0; i < n; i++) {
+        if (g_pddPrice[i][0])
+            used += snprintf(say + used, sizeof say - used, "%s，%.56s，%s元。", ord[i], g_pddTitle[i], g_pddPrice[i]);
+        else
+            used += snprintf(say + used, sizeof say - used, "%s，%.60s。", ord[i], g_pddTitle[i]);
+        SBLogSync("PDD #%d %.100s p=<%s> at=%.0f,%.0f", i + 1, g_pddTitle[i], g_pddPrice[i], g_pddX[i], g_pddY[i]);
+    }
+    snprintf(say + used, sizeof say - used, "要哪个？");
+    SBLogCrit("PDD step=8 speak");
+    sbPddSay(conn, say, gen);
+}
+
+static int sbPddTry(const char *s, id conn) {
+    if (!s || !*s || !conn) return 0;
+    const char *t = SBStripWake(s);
+    if (!t || !*t) t = s;
+    if (strlen(t) > 60) return 0;
+    if (g_pddN > 0) return 0;   // 正在等选择，别覆盖候选
+    int hit = 0;
+    if (strstr(t, "拼多多") || strstr(t, "拼夕夕")) hit = 1;
+    if (!hit && (strstr(t, "买个") || strstr(t, "买一") || strstr(t, "买点") ||
+                 strstr(t, "帮我买") || strstr(t, "要买"))) hit = 1;
+    if (!hit) return 0;
+    char kw[128];
+    if (!sbPddKeyword(t, kw, (int)sizeof kw)) return 0;
+    if (strstr(kw, "拼多多") || strstr(kw, "拼夕夕")) return 0;
+    SBLogCrit("PDD step=0 match kw=<%s>", kw);
+    g_pddStage = 0;                 // 重新搜一次 = 回到列表，详情页的"购买/收藏"状态作废
+    SBAISetPending(YES);
+    if (SBHasSelC(conn, "_setShouldSpeak:")) {
+        void *ps = dlsym(RTLD_DEFAULT, "objc_msgSend");
+        if (ps) ((void (*)(id, SEL, BOOL))ps)(conn, sel_registerName("_setShouldSpeak:"), NO);
+    }
+    char *ck = strdup(kw);
+    if (!ck) { SBAISetPending(NO); return 0; }
+    int gen = SBGenNow();
+    SBMsgC(conn, "retain");          // 走后台，连接必须活到这一轮念完
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        sbPddRun(ck, conn, gen);
+        SBMsgC(conn, "release");
+        free(ck);
+    });
+    return 1;
+}
+
+// ============ 12-11：拼多多第二段 · 本地选中（"第一个/第二个/第三个"）============
+// 03:25 那轮实测：候选念完后用户说"第一个"，本地没人接，落到云端问了一句
+// "你说的是哪个应用里的第一个内容"，来回 28 秒。这一段就是为了不再走云端：
+// 记住候选坐标 → 本地点击 → 等页面起来 → 再本地 OCR 念一遍详情 → 交回用户。
+static char g_pddCurTitle[160];
+
+static int sbPddPickIdx(const char *t) {
+    if (!t || !*t) return -1;
+    const char *p = strstr(t, "第");
+    if (!p) return -1;
+    const char *q = p + 3;
+    if (!strncmp(q, "一", 3) || *q == '1') return 0;
+    if (!strncmp(q, "二", 3) || *q == '2') return 1;
+    if (!strncmp(q, "三", 3) || *q == '3') return 2;
+    return -1;
+}
+
+// 详情页：标题取通过校验的最长一条，价格取第一个价签
+static void sbPddDetail(const char *js, char *title, int tsz, char *price, int psz) {
+    if (title && tsz > 0) title[0] = 0;
+    if (price && psz > 0) price[0] = 0;
+    if (!sbPddSplit(js)) return;
+    int best = -1;
+    for (int i = 0; i < g_pddCnt; i++) {
+        if (g_pddIy[i] < 60) continue;          // 状态栏：时间、电量（上一轮把「83」当成了价格）
+        const char *t = g_pddTxt[i];
+        if (!sbPddTitleOk(t)) continue;
+        // 12-11 03:43：详情页商品名在页面最上面，评价语反而更长，取最长会取到
+        // 「95483人说“好吃，苹果很好”」。改成取最靠上的那条。
+        if (best < 0 || g_pddIy[i] < g_pddIy[best]) best = i;
+    }
+    if (best >= 0 && title) sbPddNice(g_pddTxt[best], title, tsz);
+    for (int i = 0; i < g_pddCnt; i++) {
+        if (g_pddIy[i] < 60) continue;
+        if (!sbPddPriceLike(g_pddTxt[i])) continue;
+        if (!strchr(g_pddTxt[i], '.') && !strstr(g_pddTxt[i], "¥") && !strstr(g_pddTxt[i], "￥")) continue;
+        sbPddPriceNum(g_pddTxt[i], price, psz);
+        break;
+    }
+}
+
+// 详情页判据。
+// 03:30：完全没判 → 把被 Siri 面板盖住的列表页当详情页念了；
+// 03:34：只认按钮词 → 明明进去了却报"没点开"；
+// 03:37：兜底写在按钮词后面 → 列表页里随便一个「评价/店铺」就放行，又念了一次"点开了"。
+// 现在定死顺序：先否决列表页，再认按钮，最后才用条目数兜底。
+static int sbPddIsDetailLog(const char *js) {
+    if (!js) return 0;
+    // ① 先否决：这几样只出现在搜索结果页
+    int listish = 0;
+    int c1 = strstr(js, "百亿补贴") ? 1 : 0;
+    int c2 = (strstr(js, "综合") && strstr(js, "销量")) ? 1 : 0;
+    int c3 = (strstr(js, "×\"") || strstr(js, "苹果 ×") || strstr(js, "辣条 ×")) ? 1 : 0;
+    SBLogCrit("PDD pick verify diag c1=%d c2=%d c3=%d len=%d head=<%.120s>",
+              c1, c2, c3, (int)strlen(js), js);
+    if (c1 || c2 || c3) listish = 1;
+    if (listish) { SBLogCrit("PDD pick verify list=1"); return 0; }
+    // ② 详情页按钮/字段
+    static const char *btn[] = { "立即购买", "单独购买", "加入购物车", "发起拼单",
+                                 "直接拼单", "立即拼单", "已选", "优惠券",
+                                 "商品评价", "参数", "发货", NULL };
+    for (int i = 0; btn[i]; i++) {
+        if (strstr(js, btn[i])) { SBLogCrit("PDD pick verify btn=%s", btn[i]); return 1; }
+    }
+    // ③ 兜底：条目够多、且没有任何列表页特征
+    int n = sbPddSplit(js);
+    SBLogCrit("PDD pick verify fallback n=%d", n);
+    return n >= 18;
+}
+
+static int sbPddIsDetail(const char *js) { return sbPddIsDetailLog(js); }
+
+static void sbPddPickRun(const char *title, double x, double y, id conn, int gen) {
+    char args[96], res[512], say[460];
+    SBNReviveSet(25);                      // 这一整套本地动作期间禁止自动唤醒
+    usleep(900000);                        // 面板收尾动画没走完时点击会被吞，给足 0.9s
+    snprintf(args, sizeof args, "{\"x\":%.0f,\"y\":%.0f}", x, y);
+    int ok = SBRunTool("tap_screen", args, 0, res, (int)sizeof res);
+    SBLogCrit("PDD pick tap ok=%d %.80s", ok, res);
+    if (!ok) {
+        SBLogCrit("PDD pick tap fail %.120s", res);
+        sbPddSay(conn, "点不进去，你手动点一下那个商品。", gen);
+        return;
+    }
+    // 03:37 实测：页面确实点进去了，但截图那一刻还在加载（拍到的是列表页），
+// 一次判定就下结论必然出错。改成"再拍一次直到认出详情页"，最多 4 轮、约 9 秒。
+    static char ocr2[16384];
+    static char priv[8192];
+    int ok2 = 0, isDet = 0, tries = 0;
+    for (tries = 0; tries < 4; tries++) {
+        usleep(tries == 0 ? 2600000 : 1300000);   // 详情页有骨架屏
+        // 04:2x：前两轮强制走 _UICreateScreenUIImage 重取一帧。
+        // 老路 window-surface 在详情页推上来之后还会给上一帧搜索页，
+        // 于是屏幕明明换了、判定器还在念「综合/销量/百亿补贴」。
+        ok2 = SBRunTool("ocr_screen", tries < 2 ? "{\"max\":40,\"uikit\":true}"
+                                               : "{\"max\":40}", 0, ocr2, (int)sizeof ocr2);
+        if (ok2) snprintf(priv, sizeof priv, "%s", ocr2);
+        SBLogCrit("PDD pick ocr try=%d ok=%d len=%d", tries + 1, ok2,
+                  ok2 ? (int)strlen(priv) : -1);
+        if (!ok2) continue;
+        isDet = sbPddIsDetail(priv);
+        if (isDet) break;
+    }
+    // 04:1x 用户反馈"明明点开了却说没点开"：判失败之前必须再看一眼。
+    // 快拍 4 轮不认，再补 3 次慢看（每次 1.5s），全都不认才敢说没点开。
+    if (!isDet) {
+        for (int extra = 1; extra <= 3; extra++) {
+            usleep(1500000);
+            ok2 = SBRunTool("ocr_screen", "{\"max\":40,\"uikit\":true}", 0, ocr2, (int)sizeof ocr2);
+            if (ok2) snprintf(priv, sizeof priv, "%s", ocr2);
+            SBLogCrit("PDD pick recoil %d ok=%d len=%d", extra, ok2, ok2 ? (int)strlen(priv) : -1);
+            if (!ok2) continue;
+            isDet = sbPddIsDetail(priv);
+            if (isDet) break;
+        }
+    }
+    SBLogCrit("PDD pick verify ended tries=%d detail=%d", tries + 1, isDet);
+    // 取证：详情页前 12 条（异步写，不占主路径）。下次判定再错，直接看这里。
+    for (int i = 0; i < g_pddCnt && i < 12; i++)
+        SBLogSync("PDD dtxt %d y=%.0f x=%.0f w=%.0f t=<%.40s>",
+                  i, g_pddIy[i], g_pddIx[i], g_pddIw[i], g_pddTxt[i]);
+    if (!ok2) {
+        // 连 OCR 都没拿到：这时候没有任何依据，别下结论。
+        SBLogCrit("PDD pick verify FAIL ocr=0");
+        sbPddSay(conn, "点进去了，但截图没取到。你看看屏幕，要买就说购买。", gen);
+        g_pddStage = 1;
+        if (title && *title) snprintf(g_pddCurTitle, sizeof g_pddCurTitle, "%s", title);
+        return;
+    }
+    if (!isDet) {
+        // 04:2x：用户反复确认「每一次都点开了」。既然点击已投递成功，页面就是进去了，
+        // 之后再拿「页面上有没有综合/销量」去否它，等于拿旧画面判新页面。
+        // 这里改成：认定已进详情页，只是内容没读到，交给下一句动作（购买/收藏/地址）自己去截图。
+        SBLogCrit("PDD pick verify FAIL detail=0 len=%d", (int)strlen(priv));
+        g_pddStage = 1;
+        if (title && *title) snprintf(g_pddCurTitle, sizeof g_pddCurTitle, "%s", title);
+        sbPddSay(conn, "点进去了。这一屏我没读清，要买就说购买，要收藏就说收藏。", gen);
+        return;
+    }
+    char t2[160] = { 0 }, p2[24] = { 0 };
+    sbPddDetail(priv, t2, (int)sizeof t2, p2, (int)sizeof p2);
+    snprintf(g_pddCurTitle, sizeof g_pddCurTitle, "%s", t2[0] ? t2 : title);
+    g_pddN = 0;                            // 真的进了详情页，候选才算作废
+    g_pddStage = 1;
+    if (p2[0])
+        snprintf(say, sizeof say, "点开了。%.90s，%s元。要买就说购买。", g_pddCurTitle, p2);
+    else
+        snprintf(say, sizeof say, "点开了。%.90s。要买就说购买。", g_pddCurTitle);
+    SBLogCrit("PDD pick done title=<%s> price=<%s>", g_pddCurTitle, p2);
+    sbPddSay(conn, say, gen);
+}
+
+static int sbPddPickTry(const char *s, id conn) {
+    if (!s || !*s || !conn) return 0;
+    if (g_pddN <= 0) return 0;             // 没有候选在等，这句不是选商品
+    const char *t = SBStripWake(s);
+    if (!t || !*t) t = s;
+    if (strlen(t) > 40) return 0;
+    int idx = sbPddPickIdx(t);
+    if (idx < 0 || idx >= g_pddN) return 0;
+    SBLogCrit("PDD pick idx=%d/%d <%s>", idx + 1, g_pddN, g_pddTitle[idx]);
+    char title[160];
+    snprintf(title, sizeof title, "%s", g_pddTitle[idx]);
+    double x = g_pddX[idx], y = g_pddY[idx];
+    SBNReviveSet(25);                      // 面板别在点击瞬间弹回来（03:30 的元凶）
+    SBListenKeepClear();
+    SBAISetPending(YES);
+    if (SBHasSelC(conn, "_setShouldSpeak:")) {
+        void *ps = dlsym(RTLD_DEFAULT, "objc_msgSend");
+        if (ps) ((void (*)(id, SEL, BOOL))ps)(conn, sel_registerName("_setShouldSpeak:"), NO);
+    }
+    int gen = SBGenNow();
+    char *ct = strdup(title);              // block 里不能直接引用栈上数组
+    if (!ct) { SBAISetPending(NO); return 0; }
+    SBMsgC(conn, "retain");
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        sbPddPickRun(ct, x, y, conn, gen);
+        SBMsgC(conn, "release");
+        free(ct);
+    });
+    return 1;
+}
+
+// ============ 12-11 04:0x：拼多多第三段 · 购买 / 收藏 / 地址 ============
+// 用户实测：点击从来没失败过，详情页版式几乎一模一样（1290x2796 → 430x932pt）。
+// · 买：详情页底部红按钮「发起拼单/立即购买」→ 规格面板 → 底部「提交订单」→ 收银台就停手；
+// · 收藏：详情页底栏「收藏」，点完看有没有变成「已收藏」；
+// · 地址：规格面板上唯一带 11 位手机号的那行就是收货地址，点它进地址管理。
+// OCR 结果先 memcpy 进自己的 buffer 再解析：上一轮发现调用方 buffer 会被二次写入，
+// 校验和解析读到的不是同一份，踩过一次坑就不再复用工具给的那块内存。
+static char g_pddSnap[8192];
+
+static int sbPddSnap(int maxn) {
+    char tmp[16384], args[32];
+    snprintf(args, sizeof args, "{\"max\":%d}", maxn > 0 ? maxn : 40);
+    if (!SBRunTool("ocr_screen", args, 0, tmp, (int)sizeof tmp)) return 0;
+    snprintf(g_pddSnap, sizeof g_pddSnap, "%s", tmp);
+    return sbPddSplit(g_pddSnap);
+}
+
+static int sbPddHit(const char *needle, double *ox, double *oy) {
+    if (!needle || !*needle) return 0;
+    for (int i = 0; i < g_pddCnt; i++) {
+        if (!strstr(g_pddTxt[i], needle)) continue;
+        if (ox) *ox = g_pddIx[i] + g_pddIw[i] * 0.5;
+        if (oy) *oy = g_pddIy[i];
+        return 1;
+    }
+    return 0;
+}
+
+// 收货地址行：整屏唯一带「连续 11 位数字」的那条（手机号），不依赖姓名/省市区文案
+static int sbPddAddr(double *ox, double *oy) {
+    for (int i = 0; i < g_pddCnt; i++) {
+        int run = 0;
+        for (const char *p = g_pddTxt[i]; *p; p++) {
+            if (*p >= '0' && *p <= '9') {
+                if (++run >= 11) {
+                    if (ox) *ox = g_pddIx[i] + g_pddIw[i] * 0.5;
+                    if (oy) *oy = g_pddIy[i];
+                    return 1;
+                }
+            } else run = 0;
+        }
+    }
+    return 0;
+}
+
+static int sbPddTap(double x, double y) {
+    char a[64], r[256];
+    snprintf(a, sizeof a, "{\"x\":%.0f,\"y\":%.0f}", x, y);
+    return SBRunTool("tap_screen", a, 0, r, (int)sizeof r);
+}
+
+static void sbPddActRun(const char *what, id conn, int gen) {
+    SBNReviveSet(25);
+    SBListenKeepClear();
+    usleep(700000);
+    int n = sbPddSnap(48);
+    SBLogCrit("PDD act=%s snap n=%d", what, n);
+    if (!n) { sbPddSay(conn, "没看清屏幕，你再说一次。", gen); return; }
+    double x = 0, y = 0;
+
+    if (!strcmp(what, "buy")) {
+        if (sbPddHit("提交订单", NULL, NULL)) {
+            g_pddStage = 2;
+            sbPddSay(conn, "规格页已经开着，直接说提交。", gen);
+            return;
+        }
+        int ok = sbPddHit("发起拼单", &x, &y);
+        if (!ok) ok = sbPddHit("立即购买", &x, &y);
+        if (!ok) ok = sbPddHit("直接拼成", &x, &y);
+        if (!ok) { x = 295; y = 716; }        // 版式固定：底部红按钮中心
+        int rc = sbPddTap(x, y);
+        SBLogCrit("PDD act buy tap %.0f,%.0f ok=%d", x, y, rc);
+        usleep(1600000);
+        n = sbPddSnap(48);
+        if (sbPddHit("提交订单", NULL, NULL) || sbPddHit("款式", NULL, NULL) || sbPddHit("已选", NULL, NULL)) {
+            g_pddStage = 2;
+            sbPddSay(conn, "规格页开了，默认那款选好了。要提交就说提交，换规格你自己点。", gen);
+        } else {
+            SBLogCrit("PDD act buy fail n=%d", n);
+            sbPddSay(conn, "没打开规格页，你手动点一下购买。", gen);
+        }
+        return;
+    }
+
+    if (!strcmp(what, "fav")) {
+        if (sbPddHit("已收藏", NULL, NULL)) { sbPddSay(conn, "这个已经收藏过了。", gen); return; }
+        if (!sbPddHit("收藏", &x, &y)) { sbPddSay(conn, "没找到收藏按钮。", gen); return; }
+        sbPddTap(x, y);
+        SBLogCrit("PDD act fav tap %.0f,%.0f", x, y);
+        usleep(1200000);
+        sbPddSnap(48);
+        if (sbPddHit("已收藏", NULL, NULL)) sbPddSay(conn, "收藏好了。", gen);
+        else sbPddSay(conn, "点了收藏，你看一眼有没有变。", gen);
+        return;
+    }
+
+    if (!strcmp(what, "addr")) {
+        if (!sbPddAddr(&x, &y)) { sbPddSay(conn, "没看到带手机号的收货地址那一行。", gen); return; }
+        sbPddTap(x, y);
+        SBLogCrit("PDD act addr tap %.0f,%.0f", x, y);
+        usleep(1400000);
+        sbPddSay(conn, "地址管理打开了，选好再跟我说。", gen);
+        return;
+    }
+
+    if (!strcmp(what, "submit")) {
+        if (!sbPddHit("提交订单", &x, &y)) { sbPddSay(conn, "屏幕上没有提交订单按钮。", gen); return; }
+        sbPddTap(x, y);
+        SBLogCrit("PDD act submit tap %.0f,%.0f", x, y);
+        usleep(1800000);
+        sbPddSnap(48);
+        if (sbPddHit("立即支付", NULL, NULL) || sbPddHit("收银台", NULL, NULL) || sbPddHit("支付方式", NULL, NULL))
+            sbPddSay(conn, "到收银台了，付款你自己按。", gen);
+        else
+            sbPddSay(conn, "提交了，你看看是不是到付款页了。", gen);
+        return;
+    }
+}
+
+static int sbPddActTry(const char *s, id conn) {
+    if (!s || !*s || !conn) return 0;
+    if (g_pddStage < 1) return 0;
+    const char *t = SBStripWake(s);
+    if (!t || !*t) t = s;
+    if (strlen(t) > 30) return 0;
+    const char *what = NULL;
+    if (strstr(t, "提交") || strstr(t, "确认下单") || strstr(t, "确认购买")) what = "submit";
+    else if (strstr(t, "地址") || strstr(t, "收货")) what = "addr";
+    else if (strstr(t, "收藏")) what = "fav";
+    else if (strstr(t, "购买") || strstr(t, "下单") || strstr(t, "买吧") || strstr(t, "买它") || !strcmp(t, "买")) what = "buy";
+    if (!what) return 0;
+    SBLogCrit("PDD act=%s <%.40s> stage=%d", what, t, g_pddStage);
+    SBAISetPending(YES);
+    if (SBHasSelC(conn, "_setShouldSpeak:")) {
+        void *ps = dlsym(RTLD_DEFAULT, "objc_msgSend");
+        if (ps) ((void (*)(id, SEL, BOOL))ps)(conn, sel_registerName("_setShouldSpeak:"), NO);
+    }
+    int gen = SBGenNow();
+    char *cw = strdup(what);
+    if (!cw) { SBAISetPending(NO); return 0; }
+    SBMsgC(conn, "retain");
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        sbPddActRun(cw, conn, gen);
+        SBMsgC(conn, "release");
+        free(cw);
+    });
+    return 1;
+}
+
+// 2026-12-11：微信发消息 —— 不接管，直接放行原生。
+// 这类指令系统自己在本地就做完了（和「打开微信」「回桌面」同一类），
+// 我们再插一手只会多一次请求、多吞一条原生回答。这里只做一件事：
+// 认出「微信 + 发消息」，清掉冷却、原地返回，让系统自己的流程跑完。
+static int sbWeChatPass(const char *s) {
+    if (!s || !*s) return 0;
+    if (!strstr(s, "微信")) return 0;
+    if (strstr(s, "朋友圈") || strstr(s, "公众号") || strstr(s, "微信支付") ||
+        strstr(s, "微信群") || strstr(s, "微信电话") || strstr(s, "视频号")) return 0;
+    if (strstr(s, "发") || strstr(s, "告诉") || strstr(s, "回")) return 1;
+    return 0;
+}
+
+// 需要外部数据的原生查询：天气 / 新闻 / 空气质量。本地没有数据源，交给原生。
+// 代价是这台机器上原生只上屏不出声（已知），后续可换成天气数据源再接本地念。
+static int sbWeatherPass(const char *s) {
+    if (!s || !*s) return 0;
+    const char *t = SBStripWake(s);
+    if (!t || !*t) t = s;
+    if (strlen(t) > 40) return 0;
+    static const char *kw[] = { "天气", "气温", "温度", "下雨", "下雪", "预报",
+                                "空气质量", "雾霾", "紫外线", "新闻", NULL };
+    for (int i = 0; kw[i]; i++) {
+        if (strstr(t, kw[i])) { SBLogSync("WEATHER pass <%s> kw=%s", t, kw[i]); return 1; }
+    }
+    return 0;
 }
 
 static int sbGestureTry(const char *s) {
@@ -2088,6 +3188,480 @@ int SBForceAIWanted(const char *s) {
     return sbForceAIPrefix(s) ? 1 : 0;
 }
 
+// 1.8.208：只含语气词/停顿词的极短文本（"嗯""啊""哦""那个"…）。
+// 系统端点检测会把这种单音节当成一整句，说完就收面板 —— 用户的话被从中间切断。
+// 只做 ASCII 标点剥离 + UTF-8 3 字节字符计数，够用且不会误判长句。
+static int sbIsFillerText(const char *s) {
+    if (!s || !*s) return 1;
+    char b[40];
+    int n = 0;
+    while (*s) {
+        unsigned char c = (unsigned char)*s;
+        if (c < 0x80) {
+            if (c == ' ' || c == ',' || c == '.' || c == '!' || c == '?' ||
+                c == '\n' || c == '\t' || c == '-' || c == '~') { s++; continue; }
+            if (n < 36) b[n++] = (char)c;
+            s++;
+        } else if ((c & 0xF0) == 0xE0 && s[1] && s[2]) {
+            if (n + 3 > 36) break;
+            b[n++] = s[0]; b[n++] = s[1]; b[n++] = s[2];
+            s += 3;
+        } else {
+            s++;   // 4 字节字符（emoji 等）直接跳过，不看
+        }
+    }
+    b[n] = 0;
+    if (n == 0) return 1;
+    if (n > 9) return 0;   // 超过 3 个汉字，肯定不是语气词
+    static const char *w[] = {
+        "嗯", "啊", "哦", "呃", "唉", "唔", "诶", "欸", "呀", "哈",
+        "嗯嗯", "啊啊", "哦哦", "嗯嗯嗯", "这个", "那个", "就是", "然后",
+        NULL
+    };
+    for (int i = 0; w[i]; i++) if (!strcmp(b, w[i])) return 1;
+    return 0;
+}
+
+// =====================================================================
+// 12-11 04:4x：通用屏幕模型（ScreenModel 原型）
+// 目标不是再加词表，而是把一屏抽象成三样东西：块 / 角色 / 可点项。
+// 证据只有三样：文字、坐标、重复结构（同宽等高、纵向等距）。
+// 这一层立住了，"看到什么就点什么"就不用按 App 写死。
+// 说话入口：这屏有什么 / 看看屏幕 / 屏幕清单 / 读屏
+// =====================================================================
+#define SC_MAX 80
+#define SC_BLK 24
+
+typedef struct {
+    double y0, y1, x0, x1;
+    int title, price;          // 条目下标，-1 = 没有
+    int tap[4], tapN;
+    int frozen;                // 标签栏/底栏：不许被下面的合并吃掉
+    int hasPic;                // 挂上了图片区域 = 真正的卡片骨架
+    char priceT[20];
+    char role[16];
+} SBSceneBlk;
+
+static SBSceneBlk g_scBlk[SC_BLK];
+static int   g_scN = 0;
+static int   g_scRow[SC_MAX];
+static double g_scRowY[SC_MAX];
+static int   g_scRowN = 0;
+
+// 视觉长度：汉字算 2、ASCII 算 1
+static int sbScW(const char *t) {
+    int n = 0;
+    for (const unsigned char *p = (const unsigned char *)t; *p;) {
+        if (*p < 0x80) { n += 1; p++; }
+        else if ((*p & 0xF0) == 0xE0 && p[1] && p[2]) { n += 2; p += 3; }
+        else { n += 1; p++; }
+    }
+    return n;
+}
+
+// 通用可点词：动词/入口。跟 App 无关，只是"人一看就想点"的那类字。
+static int sbScVerb(const char *t) {
+    static const char *v[] = { "购买", "提交", "结算", "支付", "付款", "收藏", "取消", "确定",
+                               "返回", "搜索", "发送", "删除", "加入", "查看", "更多", "分享",
+                               "关注", "进店", "客服", "店铺", "立即", "领券", "切换", "筛选",
+                               "排序", "全部", "评价", "详情", "规格", "地址", "管理", "确认",
+                               "去逛逛", "换一换", "全部商品", "参数", "优惠", NULL };
+    for (int i = 0; v[i]; i++) if (strstr(t, v[i])) return 1;
+    return 0;
+}
+
+// 12-11 13:53 实测：商品页把「12.12大促」的 12.12 当成了价格。
+// 这种大促档期数字和真价格长得一模一样，只能列出来挡掉。
+static int sbScPriceBad(const char *t) {
+    static const char *bad[] = { "12.12", "11.11", "618", "6.18", "99+", NULL };
+    for (int i = 0; bad[i]; i++) {
+        const char *p = strstr(t, bad[i]);
+        if (!p) continue;
+        // 只有当它就是这条文字的主体时才算（避免「立减12.12元」被误伤）
+        if (p == t && strlen(t) <= strlen(bad[i]) + 2) return 1;
+    }
+    return 0;
+}
+
+// 纯数字/角标不像按钮：「99+」「1」这种是未读数
+static int sbScBadgeTap(const char *t) {
+    int d = 0, o = 0;
+    for (const char *p = t; *p; p++) {
+        if (*p >= '0' && *p <= '9') d++;
+        else if (*p == '+') o++;
+        else return 0;
+    }
+    return d > 0 && o <= 1;
+}
+
+// 整屏扫的时候，Siri 自己那句气泡还挂在屏幕上，会被 OCR 当成正文读进来
+// （13:57 实测「屏幕上面有什么＞」变成了一块「文字」）。当前这句话自己就该排除。
+static char g_scEcho[200];
+
+// 去掉空白和行尾标点，只留能比对的字
+static void sbScNorm(const char *in, char *out, int sz) {
+    int j = 0;
+    if (!out || sz < 2) return;
+    for (const char *p = in; p && *p && j < sz - 1; p++) {
+        if (*p == ' ' || *p == '\t' || *p == '\n' || *p == '\r') continue;
+        out[j++] = *p;
+    }
+    out[j] = 0;
+}
+
+static int sbScEcho(const char *t) {
+    if (!t || !*t) return 0;
+    if (!g_scLastSay[0]) {
+        // 第一次用时从盘上补回来（重启后屏幕上的气泡还是上一轮那句）
+        FILE *f = fopen(SB_HOME_DIR "/last_say.txt", "r");
+        if (f) {
+            size_t n = fread(g_scLastSay, 1, sizeof g_scLastSay - 1, f);
+            g_scLastSay[n] = 0;
+            fclose(f);
+        }
+    }
+    char nt[220], ne[220], ns[420];
+    sbScNorm(t, nt, (int)sizeof nt);
+    if (strlen(nt) < 9) return 0;                    // 不足三个汉字，别误伤
+    sbScNorm(g_scEcho, ne, (int)sizeof ne);
+    sbScNorm(g_scLastSay, ns, (int)sizeof ns);
+    if (ne[0] && (strstr(ne, nt) || strstr(nt, ne))) return 1;
+    if (ns[0]) {
+        if (strstr(ns, nt) || strstr(nt, ns)) return 1;
+        // 长句被 OCR 断成几段：取前 12 字节（4 个汉字）当锚点
+        if (strlen(nt) >= 12) {
+            char key[13];
+            memcpy(key, nt, 12); key[12] = 0;
+            if (strstr(ns, key) || strstr(ne, key)) return 1;
+        }
+    }
+    return 0;
+}
+
+// 自带色块：底色跟整屏主底色明显不同，且那块底色够干净
+static int sbScOwnBlock(int i) {
+    if (i < 0 || i >= g_pddCnt) return 0;
+    if (g_pddUni[i] < 60) return 0;                                   // 照片/渐变，不是色块
+    if (sbPddColorDist(g_pddBg[i], g_pddPageBg) < 40) return 0;        // 跟页面底色一样
+    return 1;
+}
+
+static void sbScRoleOf(int b) {
+    SBSceneBlk *B = &g_scBlk[b];
+    if (B->y1 > 860 && B->tapN > 0 && B->title < 0) { snprintf(B->role, sizeof B->role, "底栏"); return; }
+    if (B->frozen) { snprintf(B->role, sizeof B->role, "标签栏"); return; }
+    // 有照片区域 + 有字 = 这才是真正的商品卡（价格常画在图上，不能硬要求 price）
+    if (B->hasPic && (B->title >= 0 || B->price >= 0)) { snprintf(B->role, sizeof B->role, "卡片"); return; }
+    if (B->hasPic) { snprintf(B->role, sizeof B->role, "图片"); return; }
+    // 同一行里挤了 4 个以上短条目 = 分类/筛选标签栏，不是卡片
+    int rowItems = 0;
+    for (int i = 0; i < g_pddCnt; i++)
+        if (g_pddIy[i] >= B->y0 - 11 && g_pddIy[i] <= B->y0 + 11) rowItems++;
+    if (rowItems >= 4 && B->y0 < 320) { snprintf(B->role, sizeof B->role, "标签栏"); return; }
+    if (B->price >= 0 && B->title >= 0)     snprintf(B->role, sizeof B->role, "卡片");
+    else if (B->price >= 0)                 snprintf(B->role, sizeof B->role, "价签");
+    else if (B->tapN > 0 && B->title < 0)   snprintf(B->role, sizeof B->role, "按钮行");
+    else if (B->title >= 0)                 snprintf(B->role, sizeof B->role, "文字");
+    else                                    snprintf(B->role, sizeof B->role, "其他");
+}
+
+static int sbSceneBuild(void) {
+    int n = g_pddCnt;
+    g_scN = 0;
+    g_scRowN = 0;
+    if (n <= 0) return 0;
+
+    int ord[SC_MAX];
+    for (int i = 0; i < n; i++) { ord[i] = i; g_scRow[i] = -1; }
+    for (int i = 1; i < n; i++) {                       // 按 y 升序插入排序
+        int v = ord[i], j = i - 1;
+        while (j >= 0 && g_pddIy[ord[j]] > g_pddIy[v]) { ord[j + 1] = ord[j]; j--; }
+        ord[j + 1] = v;
+    }
+    // ① 行：竖直相差 <=11pt 视为同一行。状态栏（y<56）整条丢掉 —— 14:16 的 blk1「其他 y=30..30」就是它
+    for (int k = 0; k < n; k++) {
+        int i = ord[k];
+        if (g_pddIy[i] < 56.0) continue;
+        if (g_scRowN == 0 || g_pddIy[i] - g_scRowY[g_scRowN - 1] > 11.0) {
+            if (g_scRowN >= SC_MAX) { g_scRow[i] = SC_MAX - 1; continue; }
+            g_scRowY[g_scRowN++] = g_pddIy[i];
+        }
+        g_scRow[i] = g_scRowN - 1;
+    }
+    // ② 块：相邻行竖直间距 <=36pt 且水平投影有重叠（>=12pt）
+    for (int r = 0; r < g_scRowN; r++) {
+        double rx0 = 1e9, rx1 = -1e9;
+        int shortN = 0;
+        for (int i = 0; i < n; i++) {
+            if (g_scRow[i] != r) continue;
+            if (g_pddIx[i] < rx0) rx0 = g_pddIx[i];
+            if (g_pddIx[i] + g_pddIw[i] > rx1) rx1 = g_pddIx[i] + g_pddIw[i];
+            if (sbScW(g_pddTxt[i]) <= 8) shortN++;
+        }
+        // 一行里挤了 4 条以上短条目、又在上半屏 → 这是标签/分类栏，必须独立成块，
+        // 不能被下面的商品卡按"间距<=36"吞掉（13:58 实测「男装 鞋包 医药」就被吞进了第一张卡）
+        int tabRow = (shortN >= 4 && g_scRowY[r] < 320.0);
+        int b = g_scN - 1, join = 0;
+        if (b >= 0 && !tabRow && !g_scBlk[b].frozen) {
+            double gap = g_scRowY[r] - g_scBlk[b].y1;
+            double lo = rx0 > g_scBlk[b].x0 ? rx0 : g_scBlk[b].x0;
+            double hi = rx1 < g_scBlk[b].x1 ? rx1 : g_scBlk[b].x1;
+            // 高度上限：14:16 实测 36pt 的链一路串下去，把三张商品卡并成了 y=285..643 一整块。
+            // 一块超过 240pt 基本就不是"一个界面元素"了，宁可切开。
+            double h = g_scRowY[r] - g_scBlk[b].y0;
+            if (gap <= 36.0 && (hi - lo) >= 12.0 && h <= 240.0) join = 1;
+        }
+        if (!join) {
+            if (g_scN >= SC_BLK) break;
+            b = g_scN++;
+            g_scBlk[b].y0 = g_scBlk[b].y1 = g_scRowY[r];
+            g_scBlk[b].x0 = rx0;
+            g_scBlk[b].x1 = rx1;
+            g_scBlk[b].title = g_scBlk[b].price = -1;
+            g_scBlk[b].tapN = 0;
+            g_scBlk[b].frozen = tabRow;
+            g_scBlk[b].hasPic = 0;
+            g_scBlk[b].priceT[0] = 0;
+            g_scBlk[b].role[0] = 0;
+        } else {
+            if (g_scRowY[r] < g_scBlk[b].y0) g_scBlk[b].y0 = g_scRowY[r];
+            g_scBlk[b].y1 = g_scRowY[r];
+            if (rx0 < g_scBlk[b].x0) g_scBlk[b].x0 = rx0;
+            if (rx1 > g_scBlk[b].x1) g_scBlk[b].x1 = rx1;
+        }
+        // ③ 角色：价格 / 标题 / 可点项
+        for (int i = 0; i < n; i++) {
+            if (g_scRow[i] != r) continue;
+            const char *t = g_pddTxt[i];
+            if (!t[0] || g_pddIy[i] < 60) continue;               // 状态栏不算
+            if (sbScEcho(t)) continue;                            // 自己刚说的那句不算
+            int wlen = sbScW(t);
+            if (sbPddPriceLike(t) && strlen(t) < 12 && !sbScPriceBad(t)) {
+                char tmp[20] = { 0 };
+                sbPddPriceNum(t, tmp, (int)sizeof tmp);
+                double v = atof(tmp);
+                if (v > 0.05 && v < 20000) {                       // 价格合理性
+                    if (g_scBlk[b].price < 0) {
+                        g_scBlk[b].price = i;
+                        snprintf(g_scBlk[b].priceT, sizeof g_scBlk[b].priceT, "%s", tmp);
+                    }
+                    continue;
+                }
+            }
+            if (g_scBlk[b].tapN < 4 && wlen <= 14 && !sbPddBadge(t) && !sbScBadgeTap(t) &&
+                !sbPddPriceLike(t) && !sbScEcho(t)) {
+                // 14:0x 起：可点不再是"字短就算"。三种证据之一才认：
+                //   ① 命中通用动词（购买/收藏/地址/确定…）
+                //   ② 自带独立色块（按钮/标签/chip）
+                //   ③ 落在底栏区域（图标+文字，底色就是整屏底色）
+                int okTap = 0;
+                if (sbScVerb(t)) okTap = 1;
+                else if (wlen <= 9 && sbScOwnBlock(i)) okTap = 1;
+                else if (wlen <= 9 && g_pddIy[i] > 830) okTap = 1;
+                if (okTap) {
+                    g_scBlk[b].tap[g_scBlk[b].tapN++] = i;
+                }
+            }
+            if (wlen >= 10 && wlen <= 44 && sbPddHan(t) >= 4 && !sbPddBadge(t)) {
+                if (g_scBlk[b].title < 0 || sbScW(t) > sbScW(g_pddTxt[g_scBlk[b].title]))
+                    g_scBlk[b].title = i;
+            }
+        }
+        // ④ 块级角色（先统一在合并之后算）
+        sbScRoleOf(b);
+    }
+    // ⑤ 合并：同一列、竖直间距 <=140 且水平重叠过半的相邻块并成一块。
+    // 13:53 实测首页把一张商品卡切成了「价签 + 文字 + 卡片」三块，因为中间隔着一大片商品图。
+    // 图片没有文字，行间距自然被拉大，所以这一层必须按列补回来。
+    for (int b = 0; b + 1 < g_scN; ) {
+        SBSceneBlk *A = &g_scBlk[b], *C = &g_scBlk[b + 1];
+        double gap = C->y0 - A->y1;
+        double lo = A->x0 > C->x0 ? A->x0 : C->x0;
+        double hi = A->x1 < C->x1 ? A->x1 : C->x1;
+        double wa = A->x1 - A->x0, wc = C->x1 - C->x0;
+        double wmin = wa < wc ? wa : wc;
+        if (gap <= 140.0 && (hi - lo) >= wmin * 0.6 && !A->frozen && !C->frozen &&
+            !(A->title >= 0 && C->title >= 0) && (C->y1 - A->y0) <= 300.0) {
+            if (C->y1 > A->y1) A->y1 = C->y1;
+            if (C->x0 < A->x0) A->x0 = C->x0;
+            if (C->x1 > A->x1) A->x1 = C->x1;
+            if (A->title < 0) A->title = C->title;
+            if (A->price < 0) { A->price = C->price; snprintf(A->priceT, sizeof A->priceT, "%s", C->priceT); }
+            for (int k = 0; k < C->tapN && A->tapN < 4; k++) A->tap[A->tapN++] = C->tap[k];
+            for (int m = b + 1; m + 1 < g_scN; m++) g_scBlk[m] = g_scBlk[m + 1];
+            g_scN--;
+        } else b++;
+    }
+    for (int b = 0; b < g_scN; b++) sbScRoleOf(b);
+
+    // ⑥ 把图片区域挂到文字块上。
+    // 电商卡片的商品图是"没有字的一大片"，标题价格贴在它下面；
+    // 所以图片不是独立内容，而是卡的骨架：找到图下方最近的那块文字，把图的矩形并进去。
+    for (int p = 0; p < g_scPicN; p++) {
+        double px0 = g_scPicX[p], py0 = g_scPicY[p];
+        double px1 = px0 + g_scPicW[p], py1 = py0 + g_scPicH[p];
+        int best = -1;
+        double bestDy = 1e9;
+        for (int b = 0; b < g_scN; b++) {
+            SBSceneBlk *B = &g_scBlk[b];
+            if (B->frozen) continue;
+            double lo = B->x0 > px0 ? B->x0 : px0;
+            double hi = B->x1 < px1 ? B->x1 : px1;
+            if (hi - lo < g_scPicW[p] * 0.4) continue;                 // 水平上得是同一列
+            double dy = B->y0 - py1;
+            if (dy < -25.0 || dy > 110.0) continue;                    // 文字得在图正下方（或压在图的底边）
+            // 图本身太高（整屏大图/长图）就不是卡片图，不挂
+            if (g_scPicH[p] > 220.0) continue;
+            if (dy < bestDy) { bestDy = dy; best = b; }
+        }
+        if (best >= 0) {
+            SBSceneBlk *B = &g_scBlk[best];
+            if (py0 < B->y0) B->y0 = py0;
+            if (py1 > B->y1) B->y1 = py1;
+            if (px0 < B->x0) B->x0 = px0;
+            if (px1 > B->x1) B->x1 = px1;
+            B->hasPic = 1;
+        } else if (g_scPicW[p] >= 120.0 && g_scPicH[p] >= 90.0 && g_scN < SC_BLK) {
+            // 附近一个字的都没有：这就是一个纯图片位（banner、图标墙），单独成块
+            int dup = 0;
+            for (int b = 0; b < g_scN; b++) {
+                SBSceneBlk *B = &g_scBlk[b];
+                double lo = B->x0 > px0 ? B->x0 : px0;
+                double hi = B->x1 < px1 ? B->x1 : px1;
+                if (hi - lo > 0 && B->y0 <= py1 && B->y1 >= py0) { dup = 1; break; }
+            }
+            if (!dup) {
+                int b = g_scN++;
+                SBSceneBlk *B = &g_scBlk[b];
+                B->x0 = px0; B->x1 = px1; B->y0 = py0; B->y1 = py1;
+                B->title = B->price = -1;
+                B->tapN = 0; B->frozen = 0; B->hasPic = 1;
+                B->priceT[0] = 0;
+                snprintf(B->role, sizeof B->role, "图片");
+            }
+        }
+    }
+    // 挂完图片重排一次角色（新生成的图片块也要有角色）
+    // ⑦ 重叠去重：挂完图会出现「大卡 + 卡内文字」两块（14:12 blk3 585..689 / blk4 595..643 就是同一个商品）
+    for (int i = 0; i < g_scN; i++) {
+        for (int j = i + 1; j < g_scN; ) {
+            SBSceneBlk *A = &g_scBlk[i], *B = &g_scBlk[j];
+            double ix0 = A->x0 > B->x0 ? A->x0 : B->x0;
+            double ix1 = A->x1 < B->x1 ? A->x1 : B->x1;
+            double iy0 = A->y0 > B->y0 ? A->y0 : B->y0;
+            double iy1 = A->y1 < B->y1 ? A->y1 : B->y1;
+            double ia = (ix1 - ix0) * (iy1 - iy0);
+            double sa = (A->x1 - A->x0) * (A->y1 - A->y0);
+            double sbv = (B->x1 - B->x0) * (B->y1 - B->y0);
+            double sm = sa < sbv ? sa : sbv;
+            if (ia > 0 && sm > 0 && ia / sm >= 0.6) {
+                if (B->x0 < A->x0) A->x0 = B->x0;
+                if (B->x1 > A->x1) A->x1 = B->x1;
+                if (B->y0 < A->y0) A->y0 = B->y0;
+                if (B->y1 > A->y1) A->y1 = B->y1;
+                if (A->title < 0) A->title = B->title;
+                else if (B->title >= 0 && sbScW(g_pddTxt[B->title]) > sbScW(g_pddTxt[A->title])) A->title = B->title;
+                if (A->price < 0) { A->price = B->price; snprintf(A->priceT, sizeof A->priceT, "%s", B->priceT); }
+                for (int k = 0; k < B->tapN && A->tapN < 4; k++) A->tap[A->tapN++] = B->tap[k];
+                A->hasPic |= B->hasPic;
+                A->frozen &= B->frozen;
+                for (int m = j; m + 1 < g_scN; m++) g_scBlk[m] = g_scBlk[m + 1];
+                g_scN--;
+            } else j++;
+        }
+    }
+    for (int b = 0; b < g_scN; b++) sbScRoleOf(b);
+    // 按 y 重排块顺序，y 相同的按 x
+    for (int i = 1; i < g_scN; i++) {
+        SBSceneBlk v = g_scBlk[i];
+        int j = i - 1;
+        while (j >= 0 && (g_scBlk[j].y0 > v.y0 ||
+               (g_scBlk[j].y0 == v.y0 && g_scBlk[j].x0 > v.x0))) {
+            g_scBlk[j + 1] = g_scBlk[j]; j--;
+        }
+        g_scBlk[j + 1] = v;
+    }
+    return g_scN;
+}
+
+// 念一屏：块数 + 前几块的标题/价格 + 能点几处
+static void sbSceneSpeak(id conn, int gen) {
+    char say[520];
+    int used = 0, cards = 0;
+    used += snprintf(say + used, sizeof say - used, "这屏切成%d块。", g_scN);
+    for (int b = 0; b < g_scN && used < (int)sizeof say - 160; b++) {
+        SBSceneBlk *B = &g_scBlk[b];
+        if (strcmp(B->role, "卡片") && strcmp(B->role, "按钮行") && strcmp(B->role, "底栏")) continue;
+        if (cards >= 3) break;
+        cards++;
+        used += snprintf(say + used, sizeof say - used, "第%d块是%s，", b + 1, B->role);
+        if (B->title >= 0) used += snprintf(say + used, sizeof say - used, "%.40s，", g_pddTxt[B->title]);
+        if (B->priceT[0])  used += snprintf(say + used, sizeof say - used, "%s元，", B->priceT);
+        if (B->tapN > 0)   used += snprintf(say + used, sizeof say - used, "能点%d处，", B->tapN);
+    }
+    if (!cards) used += snprintf(say + used, sizeof say - used, "没认出卡片，可能还在加载。");
+    if (g_scBtnN > 0)
+        used += snprintf(say + used, sizeof say - used, "下面有个红色按钮，在%d。", (int)g_scBtnY[0]);
+    sbPddSay(conn, say, gen);
+}
+
+static void sbSceneRun(id conn, int gen) {
+    static char js[16384];
+    SBLogCrit("SCAN enter");
+    // 04:44 实测：uikit 那条在主线程忙时会 2.5 秒超时，再回落到 window-surface 已经超过 3 秒，
+    // ocr_screen 直接判「没出图」。屏幕清单这条走默认抓图源，不用 uikit。
+    int ok = SBRunTool("ocr_screen", "{\"max\":70}", 0, js, (int)sizeof js);
+    SBLogCrit("SCAN ocr ok=%d len=%d", ok, ok ? (int)strlen(js) : -1);
+    if (!ok) { sbPddSay(conn, "截屏没取到，再说一次。", gen); return; }
+    sbPddSplit(js);
+    int nb = sbSceneBuild();
+    SBLogCrit("SCAN blocks=%d items=%d page=#%06X btn=%d pic=%d",
+              nb, g_pddCnt, g_pddPageBg, g_scBtnN, g_scPicN);
+    for (int b = 0; b < nb; b++) {
+        SBSceneBlk *B = &g_scBlk[b];
+        SBLogSync("SCAN blk%d %s y=%.0f..%.0f x=%.0f..%.0f title=<%.36s> price=<%s> tap=%d",
+                  b + 1, B->role, B->y0, B->y1, B->x0, B->x1,
+                  B->title >= 0 ? g_pddTxt[B->title] : "", B->priceT, B->tapN);
+        for (int k = 0; k < B->tapN; k++) {
+            int i = B->tap[k];
+            SBLogSync("SCAN   tap%d <%.20s> at %.0f,%.0f bg=#%06X sat=%d uni=%d",
+                      k + 1, g_pddTxt[i], g_pddIx[i] + g_pddIw[i] * 0.5, g_pddIy[i],
+                      g_pddBg[i], g_pddSat[i], g_pddUni[i]);
+        }
+    }
+    for (int i = 0; i < g_scBtnN; i++)
+        SBLogSync("SCAN btn%d 红块 at %.0f,%.0f size=%.0fx%.0f",
+                  i + 1, g_scBtnX[i], g_scBtnY[i], g_scBtnW[i], g_scBtnH[i]);
+    sbSceneSpeak(conn, gen);
+}
+
+static int sbSceneTry(const char *s, id conn) {
+    if (!s || !*s || !conn) return 0;
+    const char *t = SBStripWake(s);
+    if (!t || !*t) t = s;
+    if (!(strstr(t, "这屏") || strstr(t, "屏幕上") || strstr(t, "读屏") ||
+          strstr(t, "看看屏幕") || strstr(t, "屏幕清单") || strstr(t, "念一下屏") ||
+          strstr(t, "这页"))) {
+        // 04:44 实测 ASR 把「这屏」听成「这瓶」，同音字直接放行：
+        // 短句里带「有什么」+ 屏/瓶/页/平，就当是问这屏。
+        if (!(strstr(t, "有什么") && strlen(t) <= 20 &&
+              (strstr(t, "屏") || strstr(t, "瓶") || strstr(t, "页") || strstr(t, "平"))))
+            return 0;
+    }
+    SBLogCrit("SCAN ask <%s>", t);
+    snprintf(g_scEcho, sizeof g_scEcho, "%s", t);
+    SBAISetPending(YES);
+    SBNReviveSet(20);
+    SBListenKeepClear();
+    int gen = SBGenNow();
+    SBMsgC(conn, "retain");
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        sbSceneRun(conn, gen);
+        SBMsgC(conn, "release");
+    });
+    return 1;
+}
+
 static void SBOnText(id text, id conn) {
 #if SB_STAGE >= 2
     SBProbeOnce();
@@ -2095,6 +3669,9 @@ static void SBOnText(id text, id conn) {
     const char *t = text ? (const char *)SBMsgC(text, "UTF8String") : NULL;
     SBLog("TEXT len=%lu", t ? (unsigned long)strlen(t) : 0UL);
     if (t) SBLogSync("TEXT q=<%s>", t);
+    // 04:3x：新的一句进来 = 用户又想聊了，安静期立即解除。
+    // 放在所有路由之前，退下/停下那几句自己会把安静期重新设上。
+    if (t && *t) SBQuietClear();
     if (t && *t) {
         char pyb[192];
         SBPySeq(t, pyb, (int)sizeof pyb);
@@ -2106,6 +3683,18 @@ static void SBOnText(id text, id conn) {
 #endif
 #if SB_STAGE >= 1
     if (!t || !*t) return;
+    // 1.8.208：保活聆听期间收到纯语气词 —— 不是用户要说的那句话，是端点检测的残渣。
+    // 丢掉它、不进入任务流程，重新拉起聆听，最多连丢 2 次（防止死循环）。
+    // 只在我们自己激活的那段（SBListenKeepActive）生效，手动"嘿Siri"不受影响。
+    if (SBListenKeepActive() && sbIsFillerText(t)) {
+        if (g_fillerN < 2) {
+            g_fillerN++;
+            SBLogSync("LISTEN filler drop #%d q=<%s>", g_fillerN, t);
+            SBSiriActivate();
+            return;
+        }
+        SBLogSync("LISTEN filler giveup q=<%s>", t);
+    }
     // 1.8.106：显式「用AI执行…」—— 强制只走云端，本地规则与系统原生一律让路
     int forceAI = 0;
     {
@@ -2138,6 +3727,17 @@ static void SBOnText(id text, id conn) {
         }
         if (gest) return;
     }
+    // 1.8.199：日期/星期/时间 → 本地算 + AVSpeech 一声（零额度、零幻觉）
+    if (!forceAI && sbClockTry(t, conn)) return;
+    // 12-11 04:4x：通用屏幕模型 —— 「这屏有什么 / 看看屏幕 / 屏幕清单」
+    if (!forceAI && sbSceneTry(t, conn)) return;
+    // 2026-12-11：微信发消息 → 放行原生，不接管、不请求云端
+    if (!forceAI && sbPddPickTry(t, conn)) return;   // 候选在等 → 本地选第几个
+    if (!forceAI && sbPddActTry(t, conn)) return;    // 详情页 → 购买 / 收藏 / 提交 / 地址
+    if (!forceAI && sbPddTry(t, conn)) return;
+    if (!forceAI && sbWeChatPass(t)) { SBLogSync("WX pass-native <%s>", t); SBCoolClear(); return; }
+    // 天气/新闻这类要外部数据 → 放行原生
+    if (!forceAI && sbWeatherPass(t)) { SBCoolClear(); return; }
     // 1.8.104：接续任务里的「搜索X」在本 App 内直通，避免被判成"搜索某个 App"跳 App Store
     if (!forceAI && sbContSearchTry(t)) return;
     // 1.8.60：每句新话先弃掉上一轮（作废在途答案 / 取消网络 / 放行回执 / 清 busy），
@@ -2452,7 +4052,7 @@ static int sbProbeRequested(void) {
 // 注意：崩溃时刻任何锁都可能正被当前线程持有（日志写队列的锁尤其），
 // 所以这里绝不能走 SBLogSync，只能裸 open/write。
 static void sbUncaughtHandler(NSException *e) {
-    char buf[8192];
+    char buf[16384];
     int n = 0;
     struct timeval tv;
     gettimeofday(&tv, NULL);
@@ -2641,4 +4241,46 @@ static void SBBoot(void) {
     pthread_t scth;
     if (pthread_create(&scth, NULL, SBShortcutLoadThreadMain, NULL) == 0) pthread_detach(scth);
     else SBLogSync("SC preload thread fail");
+}
+
+// ============ 1.8.196：Siri 自动唤醒 ============
+// 背景：任务在后台跑的时候，Siri 已经被系统挂起（用户切走了应用，那一轮 Siri 会话就结束了）。
+// AI 这时候要追问"买哪种剪刀"，人听不到、也点不到球，只能手动点两下把 Siri 叫回来。
+//
+// 这里走 SpringBoard 内的 SiriActivationService —— 它有 +service 单例，和一组 activationRequestFromXxx
+// 入口（button / voiceTrigger / spotlight / continuity / breadcrumb / bluetoothKeyboard ...）。
+// 真机实测：activationRequestFromVoiceTrigger 等于"嘿 Siri"被触发，Siri 起来并直接进入聆听，
+// 用户开口就能答；调用耗时 6ms，SpringBoard 不崩。
+//
+// 只负责"发起激活"，不等 Siri 真的画出来——那是 UI 层的事。调用方若要确认，用 SBPageSig 比前后画面。
+// 仍遵守铁律：只用 objc_getClass / sel_registerName，不出现任何编译期 ObjC 常量。
+static char g_siriState[96] = "idle";
+
+const char *SBSiriState(void) { return g_siriState; }
+
+int SBSiriActivate(void) {
+    Class c = objc_getClass("SiriActivationService");
+    if (!c) {
+        snprintf(g_siriState, sizeof g_siriState, "no SiriActivationService");
+        SBLogSync("SIRI activate: class missing");
+        return 0;
+    }
+    SEL sSvc = sel_registerName("service");
+    id svc = ((id (*)(id, SEL))objc_msgSend)((id)c, sSvc);
+    if (!svc) {
+        snprintf(g_siriState, sizeof g_siriState, "service nil");
+        SBLogSync("SIRI activate: service nil");
+        return 0;
+    }
+    SEL sRsp = sel_registerName("respondsToSelector:");
+    SEL sAct = sel_registerName("activationRequestFromVoiceTrigger");
+    if (!((BOOL (*)(id, SEL, SEL))objc_msgSend)(svc, sRsp, sAct)) {
+        snprintf(g_siriState, sizeof g_siriState, "no voiceTrigger selector");
+        SBLogSync("SIRI activate: voiceTrigger selector missing");
+        return 0;
+    }
+    ((id (*)(id, SEL))objc_msgSend)(svc, sAct);
+    snprintf(g_siriState, sizeof g_siriState, "voiceTrigger sent");
+    SBLogSync("SIRI activate voiceTrigger ok");
+    return 1;
 }

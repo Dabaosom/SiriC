@@ -8,8 +8,10 @@
 //    2) SpringBoard 沙盒只能写 SB_HOME_DIR（/var/mobile/Library/SiriBridge），
 //       命令文件和采样结果都放在那里。
 //
-//  指纹口径：4x4 分区，每格 RGB 各 3 位，共 48 个十六进制字符。
-//  差异口径：48 个字符逐位绝对差求和 / 满量程 336，得 0..100。
+//  指纹口径：4x4 分区，每格内部 8x8 采样，输出 R/G/B 各 1 位 + 亮度方差档 1 位 = 64 个十六进制字符。
+//    （1.8.192 只有 RGB 三位共 48 字符，白底页面每格均值都接近 255，指纹退化成全 7、翻页判不出来，
+//      1.8.193 起加方差维。实测：同一页重复采样差异 0.22%，翻一屏差异 35%，信噪比够用。）
+//  差异口径：逐位绝对差求和 / 满量程（n*7），得 0..100。
 //    0..2   两次采样基本一致（静止画面）
 //    3..10  轻微变化（时钟跳秒、状态栏刷新）
 //    >15    页面明显换了
@@ -21,6 +23,9 @@
 #include <unistd.h>
 #include <time.h>
 #include <pthread.h>
+#include <sys/types.h>
+#include <sys/sysctl.h>
+#include <sys/param.h>
 
 #define PG_CMD_FILE  SB_HOME_DIR "/screen.cmd"
 #define PG_SIG_FILE  SB_HOME_DIR "/sig.txt"
@@ -34,50 +39,57 @@ static long pgNowMs(void) {
     return ts.tv_sec * 1000L + ts.tv_nsec / 1000000L;
 }
 
-// 前台 bundleId。不调 SBHidFront：SBHid.m 不在 Makefile 的编译单元里，引它会链接失败。
-// 这里按同一套私有 API 自己取，且只用 sel_registerName —— 本 dylib 内禁止编译期 ObjC 常量。
+// 前台 bundleId。
+//
+// 1.8.193 及以前这里走 SBApplicationController.frontmostApplication —— 实测该类根本没有这个方法
+// （1.9.0 在设备上列过方法表：59 个方法里没有 frontmostApplication，SBWorkspace 也没有），
+// 所以 respondsToSelector 永远返回 NO，SBPageFront 恒为 "(unknown)"，open_app 的条件等待等于空转。
+//
+// 现在的走法（全部在 iOS 17 真机上验证过）：
+//   1) UIApplication.sharedApplication 上确实有 _hasForegroundAppWithPID:（SpringBoard 专用）
+//   2) SBApplicationController 上有 applicationWithPid:
+//   3) SBApplication 自己没有 pid（父类直接是 NSObject），所以 pid 从 sysctl 进程表里来
+// 三者一拼就是：遍历进程 → 谁被 SB 认作前台 → applicationWithPid: → bundleIdentifier。
+// 仍只使用 sel_registerName，不引入任何编译期 ObjC 常量。
 static const char *pgFrontRaw(void) {
     static char out[128];
     out[0] = 0;
-    Class ac = objc_getClass("SBApplicationController");
-    Class ws = objc_getClass("SBWorkspace");
-    SEL rs = sel_registerName("respondsToSelector:");
-    id inst = nil, app = nil;
 
-    if (ac) {
-        SEL sh = sel_registerName("sharedInstance");
-        if (((BOOL (*)(id, SEL, SEL))objc_msgSend)((id)ac, rs, sh))
-            inst = ((id (*)(id, SEL))objc_msgSend)((id)ac, sh);
-    }
-    if (inst) {
-        SEL fm = sel_registerName("frontmostApplication");
-        if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(inst, rs, fm))
-            app = ((id (*)(id, SEL))objc_msgSend)(inst, fm);
-    }
-    if (!app && ws) {
-        SEL mw = sel_registerName("mainWorkspace");
-        if (((BOOL (*)(id, SEL, SEL))objc_msgSend)((id)ws, rs, mw)) {
-            id w = ((id (*)(id, SEL))objc_msgSend)((id)ws, mw);
-            if (w) {
-                SEL fm = sel_registerName("frontmostApplication");
-                if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(w, rs, fm))
-                    app = ((id (*)(id, SEL))objc_msgSend)(w, fm);
-            }
-        }
-    }
-    if (!app) return out;
+    id sb = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("UIApplication"),
+                                            sel_registerName("sharedApplication"));
+    id ac = ((id (*)(id, SEL))objc_msgSend)((id)objc_getClass("SBApplicationController"),
+                                            sel_registerName("sharedInstance"));
+    if (!sb || !ac) return out;
 
-    SEL bi = sel_registerName("bundleIdentifier");
-    if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(app, rs, bi)) {
-        id s = ((id (*)(id, SEL))objc_msgSend)(app, bi);
-        if (s) {
-            SEL u8 = sel_registerName("UTF8String");
-            if (((BOOL (*)(id, SEL, SEL))objc_msgSend)(s, rs, u8)) {
-                const char *c = ((const char *(*)(id, SEL))objc_msgSend)(s, u8);
-                if (c) snprintf(out, sizeof out, "%s", c);
-            }
-        }
+    SEL rs  = sel_registerName("respondsToSelector:");
+    SEL hfg = sel_registerName("_hasForegroundAppWithPID:");
+    SEL awp = sel_registerName("applicationWithPid:");
+    if (!((BOOL (*)(id, SEL, SEL))objc_msgSend)(sb, rs, hfg)) return out;
+    if (!((BOOL (*)(id, SEL, SEL))objc_msgSend)(ac, rs, awp)) return out;
+
+    int mib[4] = { CTL_KERN, KERN_PROC, KERN_PROC_ALL, 0 };
+    size_t sz = 0;
+    if (sysctl(mib, 4, NULL, &sz, NULL, 0) != 0 || sz == 0) return out;
+    sz += sizeof(struct kinfo_proc) * 8;           // 进程表在两次调用之间会变长
+    struct kinfo_proc *kp = (struct kinfo_proc *)malloc(sz);
+    if (!kp) return out;
+    if (sysctl(mib, 4, kp, &sz, NULL, 0) != 0) { free(kp); return out; }
+
+    int n = (int)(sz / sizeof(struct kinfo_proc));
+    for (int i = 0; i < n; i++) {
+        int pid = kp[i].kp_proc.p_pid;
+        if (pid <= 0) continue;
+        if (!((BOOL (*)(id, SEL, int))objc_msgSend)(sb, hfg, pid)) continue;
+        id app = ((id (*)(id, SEL, int))objc_msgSend)(ac, awp, pid);
+        if (!app) continue;                         // 前台是 SpringBoard 自己（桌面）时这里为空
+        id bid = ((id (*)(id, SEL))objc_msgSend)(app, sel_registerName("bundleIdentifier"));
+        if (!bid) continue;
+        SEL u8 = sel_registerName("UTF8String");
+        if (!((BOOL (*)(id, SEL, SEL))objc_msgSend)(bid, rs, u8)) continue;
+        const char *c = ((const char *(*)(id, SEL))objc_msgSend)(bid, u8);
+        if (c && *c) { snprintf(out, sizeof out, "%s", c); break; }
     }
+    free(kp);
     return out;
 }
 

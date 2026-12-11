@@ -10,6 +10,10 @@
 #include <pthread.h>
 #include <time.h>
 #include <unistd.h>
+#include <sys/socket.h>
+#include <sys/un.h>
+#include <sys/time.h>
+#include <stdarg.h>
 
 // 1.8.146：30 -> 50。实测「点一杯奶茶」在美团首页找入口就烧掉 20 步，
 // 下单流程本身还要 12 步以上，30 步必然走到一半断掉。50 步按每步 2 秒算约 100 秒。
@@ -110,6 +114,36 @@ static const char *agReadStr(const char *p, char *out, int sz) {
     return p;
 }
 
+// 2026-12-11：args 可能是转义字符串，也可能直接是 JSON 对象，两种都要能读。
+// agReadStr 只认引号开头，遇到 '{' 直接返回空 —— 工具拿到空参数就「说已完成但没点」。
+// 这里按花括号配平把整个对象原样读出来，SBRunTool 要的正是这段 JSON 文本。
+static const char *agReadObj(const char *p, char *out, int sz) {
+    if (!p || *p != '{') { if (out && sz) out[0] = 0; return p; }
+    int depth = 0, u = 0;
+    while (*p) {
+        if (*p == '"') {                       // 字符串整体跳过，避免里面的 {} 干扰配平
+            if (u < sz - 1) out[u++] = *p++;
+            while (*p && *p != '"') {
+                if (*p == '\\' && p[1]) { if (u < sz - 1) out[u++] = *p++; }
+                if (*p && u < sz - 1) out[u++] = *p++;
+            }
+            if (*p == '"') { if (u < sz - 1) out[u++] = *p++; }
+            continue;
+        }
+        if (*p == '{') {
+            depth++;
+        } else if (*p == '}') {
+            depth--;
+            if (u < sz - 1) out[u++] = *p++;
+            if (depth == 0) break;
+            continue;
+        }
+        if (u < sz - 1) out[u++] = *p++;
+    }
+    if (out && sz > 0) out[u < sz ? u : sz - 1] = 0;
+    return p;
+}
+
 // 解析 SBAdParse 的输出：{"content":"..","calls":[{"id":..,"name":..,"args":..}]}
 static int agScan(const char *parsed, char *content, int cSz,
                   char ids[][96], char names[][48], char args[][1024], int max) {
@@ -131,7 +165,9 @@ static int agScan(const char *parsed, char *content, int cSz,
         if (!q3) break;
         agReadStr(q + 5, ids[n], 96);
         agReadStr(q2 + 7, names[n], 48);
-        cp = agReadStr(q3 + 7, args[n], 1024);
+        // args 可能是转义字符串（云端）也可能是 JSON 对象（本地），两种都要能读
+        if (q3[7] == '{') cp = agReadObj(q3 + 7, args[n], 1024);
+        else              cp = agReadStr(q3 + 7, args[n], 1024);
         SBLogSync("AGENT call#%d %s args=%s", n, names[n], args[n]);
         n++;
     }
@@ -208,6 +244,8 @@ static const char *kAgSys =
     "不要凭空猜一个 App 就动手。"
     "回复是要被语音朗读的，不要用星号、井号、代码块之类的 markdown 记号。";
 
+static const char *kAgWeek[] = { "日", "一", "二", "三", "四", "五", "六" };
+
 static void *agThread(void *p) {
     SBAgJob *j = (SBAgJob *)p;
     if (!j) return NULL;
@@ -236,8 +274,20 @@ static void *agThread(void *p) {
     char prefix[SB_AG_MSG_CAP];
     prefix[0] = 0;
     {
-        char sysEsc[2400], usrEsc[1024], tmp[3600];
-        agEscape(kAgSys, sysEsc, (int)sizeof sysEsc);
+        char sysBuf[4096], sysEsc[4600], usrEsc[1024], tmp[6000];
+        {
+            time_t tt = time(NULL);
+            struct tm tmv;
+            localtime_r(&tt, &tmv);
+            char tb[220];
+            snprintf(tb, sizeof tb,
+                     "现在是 %d年%d月%d日 星期%s %02d:%02d，这是设备当前真实时间。"
+                     "凡是问日期、几号、星期几、现在几点，一律以它为准，绝对不要凭记忆或猜测。",
+                     tmv.tm_year + 1900, tmv.tm_mon + 1, tmv.tm_mday,
+                     kAgWeek[tmv.tm_wday % 7], tmv.tm_hour, tmv.tm_min);
+            snprintf(sysBuf, sizeof sysBuf, "%s%s", kAgSys, tb);
+        }
+        agEscape(sysBuf, sysEsc, (int)sizeof sysEsc);
         agEscape(j->text, usrEsc, (int)sizeof usrEsc);
         snprintf(tmp, sizeof tmp, "{\"role\":\"system\",\"content\":\"%s\"}", sysEsc);
         agAppend(prefix, (int)sizeof prefix, tmp);
@@ -283,7 +333,11 @@ static void *agThread(void *p) {
             SBAdModel(), elems, tools, SBAdMaxTok());
 
         char resp[SB_AG_RESP_CAP];
-        int rc = SBAdPostRaw(body, 25.0, resp, (int)sizeof resp);
+        char parsed[16384];
+        parsed[0] = 0;
+        int rc = 0;
+
+        rc = SBAdPostRaw(body, 25.0, resp, (int)sizeof resp);
         if (rc != 0) {
             SBLogSync("AGENT post fail rc=%d step=%d", rc, step);
             SBAgTaskSet(taskId, SB_AG_FAILED, "model unreachable");
@@ -291,7 +345,6 @@ static void *agThread(void *p) {
             break;
         }
 
-        char parsed[16384];
         SBAdParse(resp, parsed, (int)sizeof parsed);
 
         // 1.8.144：这一轮已经发出去并计费了，不管内容处理成什么样都要先记账

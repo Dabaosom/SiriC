@@ -23,6 +23,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
+#include <sys/stat.h>
+#include <time.h>
 #include <unistd.h>
 #include <dlfcn.h>
 #include <pthread.h>
@@ -32,12 +35,24 @@
 #import <objc/runtime.h>
 #include <mach-o/dyld.h>
 #include <sys/sysctl.h>
+#include <dispatch/dispatch.h>
+#include <errno.h>
+#include <mach/mach_time.h>
+#include <semaphore.h>
 
 #define AX_CMD_FILE  SB_HOME_DIR "/ax.cmd"
-#define AX_OUT_FILE  SB_HOME_DIR "/ax_out.json"
-#define AX_HIT_FILE  SB_HOME_DIR "/ax_hit.json"
-#define AX_ACT_FILE  SB_HOME_DIR "/ax_act.json"
-#define AX_LAUNCH_FILE SB_HOME_DIR "/ax_launch.json"
+// RootHide 的 SpringBoard 对 /var/mobile/Library 一律 ENOENT（实测 errno=2），
+// 命令通道与所有结果 JSON 一律走日志所在容器目录 —— 那里已被证明可读写。
+#define AX_DIR_FB    "/var/mobile/Documents/SiriBridge/io"
+#define AX_CMD_FALLBACK AX_DIR_FB "/ax.cmd"
+#define AX_OUT_FILE  AX_DIR_FB "/ax_out.json"
+#define AX_OCR_FILE  AX_DIR_FB "/ax_ocr.json"
+#define AX_SEE_FILE  AX_DIR_FB "/ax_see.json"
+#define AX_PANEL_FILE AX_DIR_FB "/ax_panel.json"
+#define AX_TRACE_FILE AX_DIR_FB "/ax_trace.log"
+#define AX_HIT_FILE  AX_DIR_FB "/ax_hit.json"
+#define AX_ACT_FILE  AX_DIR_FB "/ax_act.json"
+#define AX_LAUNCH_FILE AX_DIR_FB "/ax_launch.json"
 #define AX_WHERE_FILE  SB_HOME_DIR "/ax_where.json"
 #define AX_FLOW_CMD    SB_HOME_DIR "/flow.cmd"
 #define AX_FLOW_FILE   SB_HOME_DIR "/ax_flow.json"
@@ -50,7 +65,15 @@ typedef const struct __AXUIElement *AXEl;
 
 typedef AXEl (*AXCreateAppPidFn)(int pid);
 typedef int  (*AXCopyAttrFn)(AXEl, CFStringRef, CFTypeRef *);
-typedef int  (*AXHitTestFn)(AXEl, float, float, AXEl *);
+// 1.8.120：iOS 上 AXUIElementCopyElementAtPosition 的 ABI 与 macOS 不同 ——
+// 出参在第二个位置（x1），浮点坐标走 d0/d1；按 macOS 的 (app,x,y,&out) 传会拿到 -25215。
+typedef int  (*AXHitTestFn)(AXEl, AXEl *, float, float);
+typedef int  (*AXHitTestCtxFn)(AXEl, unsigned, AXEl *, int, float, float);
+typedef int  (*AXHitTestDispFn)(AXEl, unsigned, AXEl *, int, float, float);
+typedef void (*AXPrimeDisplayFn)(void);
+typedef void (*AXVOConfirmFn)(int);
+typedef int  (*AXVOConfirmedFn)(void);
+typedef int  (*AXIsAssocFn)(int);
 typedef int  (*AXSetTimeoutFn)(AXEl, float);
 typedef int  (*AXPerformActionFn)(AXEl, CFStringRef);
 typedef int  (*AXAddAssocFn)(int, int, int);
@@ -81,6 +104,15 @@ static AXSysCreateFn           g_axSysCreate = NULL;
 static AXGetPidFn              g_axGetPid = NULL;
 static AXCopyNamesFn           g_axCopyNames = NULL;
 static AXSetAttrFn             g_axSetAttr = NULL;   // 1.8.102：往输入框写文字
+static AXHitTestCtxFn          g_axHitCtx = NULL;
+static AXHitTestDispFn         g_axHitDisp = NULL;
+static AXPrimeDisplayFn        g_axPrimeDisp = NULL;   // _AXDevicePrimeDisplayManager
+static AXVOConfirmFn           g_axVOConfirm = NULL;   // _AXSVoiceOverTouchSetUsageConfirmed
+static AXVOConfirmedFn         g_axVOConfirmed = NULL; // _AXSVoiceOverTouchUsageConfirmed
+static AXIsAssocFn             g_axIsAssoc = NULL;     // _AXIsPidAssociated
+static id                      g_axUIClient = nil;     // AXUIClient(VoiceOver)
+static id                      g_axUIDelegate = nil;
+static int                     g_axPrimed = 0;         // 已 prime + 已注册 AX 服务
 static void                   *g_axHandle = NULL;
 static int                     g_axTargetPid = 0;   // ap 命令手工指定目标进程
 static int                     g_axSkipFrontCheck = 0;  // actf 强制跳过"是否在屏幕上"的预检
@@ -277,17 +309,141 @@ static int axResolve(void) {
     g_axSetAttr = (AXSetAttrFn)dlsym(RTLD_DEFAULT, "AXUIElementSetAttributeValue");
     if (!g_axSetAttr && h) g_axSetAttr = (AXSetAttrFn)dlsym(h, "AXUIElementSetAttributeValue");
 
+    // 1.8.120：ios-mcp 用到的补充符号
+    g_axHitCtx = (AXHitTestCtxFn)dlsym(RTLD_DEFAULT, "AXUIElementCopyElementUsingContextIdAtPosition");
+    if (!g_axHitCtx && h) g_axHitCtx = (AXHitTestCtxFn)dlsym(h, "AXUIElementCopyElementUsingContextIdAtPosition");
+    g_axHitDisp = (AXHitTestDispFn)dlsym(RTLD_DEFAULT, "AXUIElementCopyElementUsingDisplayIdAtPosition");
+    if (!g_axHitDisp && h) g_axHitDisp = (AXHitTestDispFn)dlsym(h, "AXUIElementCopyElementUsingDisplayIdAtPosition");
+    g_axPrimeDisp = (AXPrimeDisplayFn)dlsym(RTLD_DEFAULT, "_AXDevicePrimeDisplayManager");
+    if (!g_axPrimeDisp) {
+        void *p = axDlsymAcrossImages("_AXDevicePrimeDisplayManager", NULL, 0);
+        if (p) g_axPrimeDisp = (AXPrimeDisplayFn)p;
+    }
+    g_axVOConfirm = (AXVOConfirmFn)dlsym(RTLD_DEFAULT, "_AXSVoiceOverTouchSetUsageConfirmed");
+    if (!g_axVOConfirm) g_axVOConfirm = (AXVOConfirmFn)dlsym(RTLD_DEFAULT, "__AXSVoiceOverTouchSetUsageConfirmed");
+    if (!g_axVOConfirm && h) g_axVOConfirm = (AXVOConfirmFn)dlsym(h, "_AXSVoiceOverTouchSetUsageConfirmed");
+    g_axVOConfirmed = (AXVOConfirmedFn)dlsym(RTLD_DEFAULT, "_AXSVoiceOverTouchUsageConfirmed");
+    if (!g_axVOConfirmed) g_axVOConfirmed = (AXVOConfirmedFn)dlsym(RTLD_DEFAULT, "__AXSVoiceOverTouchUsageConfirmed");
+    if (!g_axVOConfirmed && h) g_axVOConfirmed = (AXVOConfirmedFn)dlsym(h, "_AXSVoiceOverTouchUsageConfirmed");
+    g_axIsAssoc = (AXIsAssocFn)dlsym(RTLD_DEFAULT, "_AXIsPidAssociated");
+    if (!g_axIsAssoc && h) g_axIsAssoc = (AXIsAssocFn)dlsym(h, "_AXIsPidAssociated");
+
     SBLogSync("AX sym create=%d copy=%d hit=%d timeout=%d setEn=%d en=%d client=%d over=%d assoc=%d front=%d h=%d",
               g_axCreateApp ? 1 : 0, g_axCopyAttr ? 1 : 0, g_axHitTest ? 1 : 0,
               g_axTimeout ? 1 : 0, g_axSetEnabled ? 1 : 0, g_axEnabled ? 1 : 0,
               g_axSetClient ? 1 : 0, g_axOverrideType ? 1 : 0, g_axAddAssoc ? 1 : 0,
               g_axFrontPid ? 1 : 0, h ? 1 : 0);
+    SBLogSync("AX sym2 hitctx=%d hitdisp=%d prime=%d vo=%d voset=%d isassoc=%d",
+              g_axHitCtx ? 1 : 0, g_axHitDisp ? 1 : 0, g_axPrimeDisp ? 1 : 0,
+              g_axVOConfirmed ? 1 : 0, g_axVOConfirm ? 1 : 0, g_axIsAssoc ? 1 : 0);
     return 1;
 }
 
-// 激活运行时 + 设请求方（只做一次；失败也继续，最多是查询全空）
+// ------------------------------------------------------------------ 激活 AX 服务（1.8.120）
+// 只设 _AXSApplicationAccessibilitySetEnabled(YES) 不够：AXRuntime 的服务没起来，
+// 后续所有跨进程调用都返回私有错误码。ios-mcp 的做法是：
+//   1) _AXDevicePrimeDisplayManager()
+//   2) _AXSApplicationAccessibilitySetEnabled(YES) + _AXSVoiceOverTouchSetUsageConfirmed(YES)
+//   3) dlopen AccessibilityUI.framework，建 AXUIClient(VOTAXUIClientIdentifier / VoiceOver)，
+//      挂 delegate，再发 25{register} / 8{} / 7{enabled:0} 三条异步消息
+// RootHide 下 ObjC 字面量 fixup 不生效，全部走 objc_getClass + SBStr/SBDict2。
+
+static void axVOWillActivate(id self, SEL _cmd, id client, id msg) {
+    (void)self; (void)_cmd; (void)client;
+    SBLogSync("AXUI init cls=%s", msg ? object_getClassName(msg) : "-");
+}
+
+static id axVOProcessMessage(id self, SEL _cmd, id client, id msg, id ident, id *err) {
+    (void)self; (void)_cmd; (void)client; (void)msg; (void)ident;
+    if (err) *err = nil;
+    return nil;
+}
+
+static Class axVODelegateClass(void) {
+    static Class cls = Nil;
+    if (cls) return cls;
+    Class base = objc_getClass("NSObject");
+    if (!base) return Nil;
+    cls = objc_allocateClassPair(base, "SBAXVoiceOverDelegate", 0);
+    if (!cls) return Nil;
+    class_addMethod(cls,
+        sel_registerName("userInterfaceClient:willActivateUserInterfaceServiceWithInitializationMessage:"),
+        (IMP)axVOWillActivate, "v@:@@");
+    class_addMethod(cls,
+        sel_registerName("userInterfaceClient:processMessageFromServer:withIdentifier:error:"),
+        (IMP)axVOProcessMessage, "@@:@@@^@");
+    objc_registerClassPair(cls);
+    return cls;
+}
+
+static id axNumBool(int b) {
+    static Class c;
+    if (!c) c = objc_getClass("NSNumber");
+    return ((id (*)(id, SEL, BOOL))objc_msgSend)((id)c, sel_registerName("numberWithBool:"), b ? YES : NO);
+}
+
+static void axSendMsg(id client, id msg, unsigned ident) {
+    if (!client || !msg) return;
+    SEL s = sel_registerName("sendAsynchronousMessage:withIdentifier:targetAccessQueue:completion:");
+    if (![client respondsToSelector:s]) { SBLogSync("AXUI no-send"); return; }
+    ((void (*)(id, SEL, id, unsigned, id, id))objc_msgSend)(client, s, msg, ident, nil, nil);
+}
+
+// 主线程执行
+static void axPrimeAndBootstrap(void) {
+    axResolve();
+
+    int enBefore = g_axEnabled ? (g_axEnabled() ? 1 : 0) : -1;
+    int voBefore = g_axVOConfirmed ? (g_axVOConfirmed() ? 1 : 0) : -1;
+    if (g_axPrimeDisp) g_axPrimeDisp();
+    if (g_axSetEnabled) g_axSetEnabled(1);
+    if (g_axVOConfirm) g_axVOConfirm(1);
+    int enAfter = g_axEnabled ? (g_axEnabled() ? 1 : 0) : -1;
+    int voAfter = g_axVOConfirmed ? (g_axVOConfirmed() ? 1 : 0) : -1;
+    SBLogSync("AX prime en=%d->%d vo=%d->%d prime=%d", enBefore, enAfter, voBefore, voAfter, g_axPrimeDisp ? 1 : 0);
+
+    static void *uiHandle = NULL;
+    if (!uiHandle) {
+        uiHandle = dlopen("/System/Library/PrivateFrameworks/AccessibilityUI.framework/AccessibilityUI",
+                          RTLD_NOW | RTLD_GLOBAL);
+    }
+    Class cc = objc_getClass("AXUIClient");
+    if (!cc) { SBLogSync("AXUI class nil h=%d", uiHandle ? 1 : 0); return; }
+
+    Class dc = axVODelegateClass();
+    if (!g_axUIDelegate && dc)
+        g_axUIDelegate = ((id (*)(id, SEL))objc_msgSend)((id)dc, sel_registerName("new"));
+    if (!g_axUIClient) {
+        id alloc = ((id (*)(id, SEL))objc_msgSend)((id)cc, sel_registerName("alloc"));
+        g_axUIClient = ((id (*)(id, SEL, id, id))objc_msgSend)(alloc,
+            sel_registerName("initWithIdentifier:serviceBundleName:"),
+            SBStr("VOTAXUIClientIdentifier"), SBStr("VoiceOver"));
+        SBLogSync("AXUI client=%p", g_axUIClient);
+    }
+    if (!g_axUIClient) return;
+    if (g_axUIDelegate) {
+        SEL sd = sel_registerName("setDelegate:");
+        if ([g_axUIClient respondsToSelector:sd])
+            ((void (*)(id, SEL, id))objc_msgSend)(g_axUIClient, sd, g_axUIDelegate);
+    }
+    axSendMsg(g_axUIClient, SBDict2(axNumBool(1), SBStr("register"), nil, nil), 25);
+    axSendMsg(g_axUIClient, SBDict2(nil, nil, nil, nil), 8);
+    axSendMsg(g_axUIClient, SBDict2(axNumBool(0), SBStr("enabled"), nil, nil), 7);
+    SBLogSync("AXUI registered");
+
+    g_axPrimed = 1;
+}
+
+static void axPrimeAsync(void) {
+    if (g_axPrimed) return;
+    dispatch_async(dispatch_get_main_queue(), ^{ axPrimeAndBootstrap(); });
+}
+
+// 激活运行时 + 设请求方
 static void axActivate(void) {
     axResolve();
+    if (g_axSetClient) g_axSetClient(2);        // 1.8.120：每次进入都重设请求方
+    if (!g_axPrimed) axPrimeAsync();
     if (g_axClientSet) return;
 
     if (g_axSetEnabled) {
@@ -315,7 +471,58 @@ typedef struct {
     char bundle[128];
 } AXFront;
 
-static int axFrontApp(AXFront *out) {
+// 1.8.121：SBApplication 不响应 "pid"，必须先探测再发消息
+static char g_frontBundle[160];
+
+static int axPidOfAppObject(id obj) {
+    if (!obj) return 0;
+    const char *sels[5] = {"pid", "processIdentifier", "_pid", "processId", NULL};
+    for (int i = 0; sels[i]; i++) {
+        SEL s = sel_registerName(sels[i]);
+        if (![obj respondsToSelector:s]) continue;
+        int p = 0;
+        @try { p = ((int (*)(id, SEL))objc_msgSend)(obj, s); }
+        @catch (NSException *e) { (void)e; p = 0; }
+        if (p > 0) return p;
+    }
+    // SBApplication → processState → pid（iOS 17 上 pid 就在这层）
+    const char *wrap[3] = {"processState", "_processState", "sbProcessState"};
+    for (int i = 0; i < 3; i++) {
+        SEL ws = sel_registerName(wrap[i]);
+        if (![obj respondsToSelector:ws]) continue;
+        id st = NULL;
+        @try { st = ((id (*)(id, SEL))objc_msgSend)(obj, ws); }
+        @catch (NSException *e) { (void)e; st = NULL; }
+        if (!st) continue;
+        int p = axPidOfAppObject(st);
+        if (p > 0) return p;
+    }
+    return 0;
+}
+
+// 诊断：列出对象（含父类）里方法名含子串的选择子
+static void axLogSelSub(id obj, const char *sub) {
+    if (!obj || !sub) return;
+    Class cls = object_getClass(obj);
+    for (int depth = 0; cls && depth < 5; depth++, cls = class_getSuperclass(cls)) {
+        unsigned int n = 0;
+        Method *ms = class_copyMethodList(cls, &n);
+        for (unsigned int i = 0; i < n; i++) {
+            const char *sn = sel_getName(method_getName(ms[i]));
+            if (sn && strstr(sn, sub)) SBLogSync("AXSEL %s.%s", class_getName(cls), sn);
+        }
+        if (ms) free(ms);
+    }
+}
+
+// 1.8.123：三条前台路径按实测结果重排
+//   - AXFrontBoardFocusedAppPID：iOS 17 上调用链里有未解析 stub，实测 brk #0x1 直接 SIGTRAP → 安全模式，永久弃用
+//   - 系统级 AXFocusedApplication：实测 `sw` 命令 4 秒不返回，会卡死调用线程，永久弃用
+//   - _accessibilityFrontMostApplication：可用，但它返回 SBApplication，先取 bundleIdentifier，
+//     再用 sysctl 进程表把 bundle/进程名换成 pid（axPidByQuery 已验证可用）
+static int axPidByQuery(const char *q, char *commOut, size_t cap);
+
+static int axFrontAppRaw(AXFront *out) {
     if (!out) return -1;
     out->pid = 0;
     out->bundle[0] = 0;
@@ -328,54 +535,112 @@ static int axFrontApp(AXFront *out) {
         return 0;
     }
 
-    // 1) 系统级元素的「聚焦 App」属性（AX 活性正常时最可靠）
-    if (g_axSysCreate && g_axGetPid && g_axCopyAttr) {
-        AXEl sw = NULL;
-        @try { sw = g_axSysCreate(); } @catch (NSException *e) { (void)e; sw = NULL; }
-        if (sw) {
-            CFTypeRef fa = axAttrValue(sw, "AXFocusedApplication");
-            if (fa) {
-                int pid = 0;
-                @try { g_axGetPid((AXEl)fa, &pid); } @catch (NSException *e) { (void)e; pid = 0; }
-                CFRelease(fa);
-                if (pid > 0) {
-                    out->pid = pid;
-                    SBLogSync("AX front via systemwide pid=%d", pid);
-                    return 0;
-                }
-            }
-            CFRelease(sw);
-        }
-    }
-
-    // 2) SpringBoard 私有：_accessibilityFrontMostApplication
+    // 1) SpringBoard 私有：_accessibilityFrontMostApplication → bundle → pid
     Class sbCls = objc_getClass("SpringBoard");
     if (sbCls) {
-        id sb = ((id (*)(id, SEL))objc_msgSend)((id)sbCls, sel_registerName("sharedApplication"));
-        if (sb) {
+        id sb = NULL;
+        @try { sb = ((id (*)(id, SEL))objc_msgSend)((id)sbCls, sel_registerName("sharedApplication")); }
+        @catch (NSException *e) { (void)e; sb = NULL; }
+        SEL fmSel = sel_registerName("_accessibilityFrontMostApplication");
+        if (sb && [sb respondsToSelector:fmSel]) {
             id fm = NULL;
-            @try {
-                fm = ((id (*)(id, SEL))objc_msgSend)(sb, sel_registerName("_accessibilityFrontMostApplication"));
-            } @catch (NSException *e) { (void)e; fm = NULL; }
+            @try { fm = ((id (*)(id, SEL))objc_msgSend)(sb, fmSel); }
+            @catch (NSException *e) { (void)e; fm = NULL; }
             if (fm) {
-                int pid = ((int (*)(id, SEL))objc_msgSend)(fm, sel_registerName("pid"));
+                SEL bsel = sel_registerName("bundleIdentifier");
+                id bid = NULL;
+                if ([fm respondsToSelector:bsel]) {
+                    @try { bid = ((id (*)(id, SEL))objc_msgSend)(fm, bsel); }
+                    @catch (NSException *e) { (void)e; bid = NULL; }
+                }
+                if (bid && CFGetTypeID((CFTypeRef)bid) == CFStringGetTypeID())
+                    axCFStrTo(out->bundle, sizeof(out->bundle), (CFStringRef)bid);
+
+                int pid = axPidOfAppObject(fm);
+                if (pid <= 0 && out->bundle[0]) pid = axPidByQuery(out->bundle, NULL, 0);
                 if (pid > 0) {
                     out->pid = pid;
-                    id bid = ((id (*)(id, SEL))objc_msgSend)(fm, sel_registerName("bundleIdentifier"));
-                    axCFStrTo(out->bundle, sizeof(out->bundle), (CFStringRef)bid);
-                    if (out->bundle[0]) return 0;
+                    SBLogSync("AX front via sbapp pid=%d cls=%s bundle=%s",
+                              pid, object_getClassName(fm), out->bundle);
+                    return 0;
                 }
+                SBLogSync("AX front sbapp 有对象但拿不到 pid cls=%s bundle=%s",
+                          object_getClassName(fm), out->bundle);
+                axLogSelSub(fm, "pid");
+                axLogSelSub(fm, "rocess");
+                axLogSelSub(fm, "State");
             }
         }
     }
 
-    // 3) AXFrontBoardFocusedAppPID
-    if (out->pid <= 0 && g_axFrontPid) {
-        int pid = g_axFrontPid();
-        if (pid > 0) out->pid = pid;
+    // 2) 事件流里记录的前台 bundle（见 axSetupFrontNotifications）
+    if (g_frontBundle[0]) {
+        int pid = axPidByQuery(g_frontBundle, NULL, 0);
+        if (pid > 0) {
+            out->pid = pid;
+            snprintf(out->bundle, sizeof(out->bundle), "%s", g_frontBundle);
+            SBLogSync("AX front via eventbundle pid=%d bundle=%s", pid, out->bundle);
+            return 0;
+        }
     }
 
-    if (out->pid <= 0) return -1;
+    return -1;
+}
+
+// 1.8.122：前台解析可能卡死在 AX IPC 里（systemwide 查询），一旦卡住整条 ax 线程
+// 就永久挂起，命令文件也不会被消费。放到独立线程 + 1.2s 看门狗，卡了直接放弃。
+static pthread_mutex_t g_axFrontMu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_axFrontCv = PTHREAD_COND_INITIALIZER;
+static int             g_axFrontDone = 0;
+
+static void *axFrontWorker(void *arg) {
+    AXFront *o = (AXFront *)arg;
+    axFrontAppRaw(o);
+    pthread_mutex_lock(&g_axFrontMu);
+    g_axFrontDone = 1;
+    pthread_cond_signal(&g_axFrontCv);
+    pthread_mutex_unlock(&g_axFrontMu);
+    return NULL;
+}
+
+static int axFrontApp(AXFront *out) {
+    AXFront *tmp = (AXFront *)calloc(1, sizeof(AXFront));
+    if (!tmp) return -1;
+
+    pthread_mutex_lock(&g_axFrontMu);
+    g_axFrontDone = 0;
+    pthread_mutex_unlock(&g_axFrontMu);
+
+    pthread_t t;
+    if (pthread_create(&t, NULL, axFrontWorker, tmp) != 0) { free(tmp); return -1; }
+    pthread_detach(t);
+
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += 1;
+    ts.tv_nsec += 200 * 1000000L;
+    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec += 1; ts.tv_nsec -= 1000000000L; }
+
+    pthread_mutex_lock(&g_axFrontMu);
+    int timedout = 0;
+    while (!g_axFrontDone) {
+        if (pthread_cond_timedwait(&g_axFrontCv, &g_axFrontMu, &ts) != 0) { timedout = 1; break; }
+    }
+    pthread_mutex_unlock(&g_axFrontMu);
+
+    if (timedout || !g_axFrontDone) {
+        SBLogSync("AX front TIMEOUT（IPC 卡死，已放弃本次解析）");
+        return -1;   // tmp 故意不释放：worker 可能还在写
+    }
+    memcpy(out, tmp, sizeof(AXFront));
+    free(tmp);
+    if (out->pid > 0) return 0;
+
+    // 1.8.139：停在桌面时 _accessibilityFrontMostApplication 返回 nil（没有前台 App），
+    // 但桌面本身就是 SpringBoard 自己的界面，用自身 pid 兜底，命令才不会整条失效。
+    out->pid = (int)getpid();
+    snprintf(out->bundle, sizeof(out->bundle), "com.apple.springboard");
+    SBLogSync("AX front fallback self pid=%d", out->pid);
     return 0;
 }
 
@@ -384,6 +649,7 @@ static int axFrontApp(AXFront *out) {
 static AXEl axAppElement(int pid) {
     axActivate();
     if (pid <= 0) return NULL;
+    if (g_axSetClient) g_axSetClient(2);        // 1.8.120：建元素前重设请求方
 
     // 建元素前先把默认消息超时压下来（系统级元素上设，影响后续 IPC 等待）
     if (g_axSysCreate && g_axTimeout) {
@@ -402,11 +668,18 @@ static AXEl axAppElement(int pid) {
     }
     if (!el) return NULL;
 
-    // 双向关联（拿不到返回值就看日志）
+    // 1.8.120：双向 + displayType 1/0 两轮（ios-mcp 的做法），先查已有再补
     if (g_axAddAssoc) {
-        int r1 = g_axAddAssoc((int)getpid(), pid, 1);
-        int r2 = g_axAddAssoc(pid, (int)getpid(), 1);
-        SBLogSync("AX assoc self→%d=%d %d→self=%d", pid, r1, pid, r2);
+        int local = (int)getpid();
+        int ra = g_axIsAssoc ? (g_axIsAssoc(pid) ? 1 : 0) : -1;
+        int la = g_axIsAssoc ? (g_axIsAssoc(local) ? 1 : 0) : -1;
+        if (ra != 1) g_axAddAssoc(local, pid, 1);
+        if (la != 1) g_axAddAssoc(pid, local, 1);
+        if (ra != 1) g_axAddAssoc(local, pid, 0);
+        if (la != 1) g_axAddAssoc(pid, local, 0);
+        int ra2 = g_axIsAssoc ? (g_axIsAssoc(pid) ? 1 : 0) : -1;
+        int la2 = g_axIsAssoc ? (g_axIsAssoc(local) ? 1 : 0) : -1;
+        SBLogSync("AX assoc self→%d=%d→%d %d→self=%d→%d", pid, ra, ra2, pid, la, la2);
     }
     if (g_axTimeout) g_axTimeout(el, 0.25f);
     return el;
@@ -474,69 +747,98 @@ static CFStringRef axKeyFromSymbol(const char *symName, int *isNumeric) {
 static void axInfoOf(AXEl el, AXElInfo *info) {
     if (!info) return;
     memset(info, 0, sizeof(*info));
+    info->enabled = -1;
     if (!el) return;
 
-    CFTypeRef r = axAttrValue(el, "AXRole");
-    axAnyTo(info->role, sizeof(info->role), r);
-    if (r) CFRelease(r);
-
-    CFTypeRef sr = axAttrValue(el, "AXSubrole");
-    axAnyTo(info->subrole, sizeof(info->subrole), sr);
-    if (sr) CFRelease(sr);
-
-    CFTypeRef l = axAttrValue(el, "AXLabel");
-    axAnyTo(info->label, sizeof(info->label), l);
-    if (l) CFRelease(l);
-
-    CFTypeRef t = axAttrValue(el, "AXTitle");
-    axAnyTo(info->title, sizeof(info->title), t);
-    if (t) CFRelease(t);
-
-    CFTypeRef idn = axAttrValue(el, "AXIdentifier");
-    axAnyTo(info->ident, sizeof(info->ident), idn);
-    if (idn) CFRelease(idn);
-
-    CFTypeRef v = axAttrValue(el, "AXValue");
-    axAnyTo(info->value, sizeof(info->value), v);
-    if (v) CFRelease(v);
-
-    CFTypeRef en = axAttrValue(el, "AXEnabled");
-    if (en) {
-        info->enabled = (CFGetTypeID(en) == CFBooleanGetTypeID())
-                      ? (CFBooleanGetValue((CFBooleanRef)en) ? 1 : 0)
-                      : -1;
-        CFRelease(en);
-    } else {
-        info->enabled = -1;
+    // 1.8.126：这套私有 AX 只认数字 ID（属性名一律返回 -25212 不支持）。
+    // 实测映射：2009=文本/label，2077=角色名（如"群组"），2041=traits 串，3015=子元素数组
+    const int labelIds[3] = { 2009, 2001, 2006 };
+    for (int i = 0; i < 3 && !info->label[0]; i++) {
+        CFTypeRef v = axCopy(el, (CFStringRef)(uintptr_t)labelIds[i]);
+        if (v) { axAnyTo(info->label, sizeof(info->label), v); CFRelease(v); }
     }
 
-    CGPoint p = CGPointZero;
-    CGSize s = CGSizeZero;
-    CFTypeRef pos = axAttrValue(el, "AXPosition");
-    if (pos) {
-        axValueGet(pos, 1, &p);
-        CFRelease(pos);
-    }
-    CFTypeRef sz = axAttrValue(el, "AXSize");
-    if (sz) {
-        axValueGet(sz, 2, &s);
-        CFRelease(sz);
-    }
-    if (s.width > 0 || s.height > 0) {
-        info->x = p.x; info->y = p.y; info->w = s.width; info->h = s.height;
-        info->hasFrame = 1;
+    const int roleIds[2] = { 2077, 2000 };
+    for (int i = 0; i < 2 && !info->role[0]; i++) {
+        CFTypeRef v = axCopy(el, (CFStringRef)(uintptr_t)roleIds[i]);
+        if (v) { axAnyTo(info->role, sizeof(info->role), v); CFRelease(v); }
     }
 
-    info->ok = (info->role[0] || info->label[0] || info->value[0] || info->ident[0]) ? 1 : 0;
+    CFTypeRef tr = axCopy(el, (CFStringRef)(uintptr_t)2041);
+    if (tr) { axAnyTo(info->value, sizeof(info->value), tr); CFRelease(tr); }
+
+    CFTypeRef ch = axCopy(el, (CFStringRef)(uintptr_t)3015);
+    if (ch) {
+        if (CFGetTypeID(ch) == CFArrayGetTypeID())
+            snprintf(info->title, sizeof(info->title), "kids=%ld", (long)CFArrayGetCount((CFArrayRef)ch));
+        CFRelease(ch);
+    }
+
+    info->ok = (info->role[0] || info->label[0]) ? 1 : 0;
+}
+
+// 1.8.138：命中测试会在切换 App / 页面跳转后整体失效，统一返回 -25202（关联掉了）。
+// 这里做一次自愈：重解析前台 → 重建 app 元素（内部会补双向关联）→ 重试。
+static AXFront g_lastFront;
+static int g_healTried = 0;
+
+static AXEl axHealApp(void) {
+    axActivate();
+    AXFront f = { 0, "" };
+    if (axFrontApp(&f) != 0 || f.pid <= 0) {
+        SBLogSync("AX heal no-front");
+        return NULL;
+    }
+    g_lastFront = f;
+    AXEl a = axAppElement(f.pid);
+    SBLogSync("AX heal pid=%d bundle=%s app=%p", f.pid, f.bundle, a);
+    return a;
 }
 
 // 点查：app 元素的坐标是"屏幕点、左上原点"，与 SBTouch 同一套
 static AXEl axHitAt(AXEl app, double x, double y) {
-    if (!app || !g_axHitTest) return NULL;
+    if (!app) return NULL;
+    if (g_axSetClient) g_axSetClient(2);
     AXEl out = NULL;
-    @try {
-        g_axHitTest(app, (float)x, (float)y, &out);
-    } @catch (NSException *e) { (void)e; out = NULL; }
+    int rc = -9999;
+    if (g_axHitTest) {
+        @try { rc = g_axHitTest(app, &out, (float)x, (float)y); }
+        @catch (NSException *e) { (void)e; out = NULL; }
+    }
+    // 1.8.120：兜底走 displayId 变体
+    if (!out && g_axHitDisp) {
+        unsigned disp = 0;
+        Class dc = objc_getClass("CADisplay");
+        if (dc) {
+            id d = ((id (*)(id, SEL))objc_msgSend)((id)dc, sel_registerName("mainDisplay"));
+            SEL dis = sel_registerName("displayId");
+            if (d && [d respondsToSelector:dis])
+                disp = ((unsigned (*)(id, SEL))objc_msgSend)(d, dis);
+        }
+        if (disp) {
+            int rc2 = g_axHitDisp(app, disp, &out, 0, (float)x, (float)y);
+            SBLogSync("AX hitdisp d=%u rc=%d el=%p", disp, rc2, out);
+        }
+    }
+    // 1.8.138：失败即自愈重试一次（每次连续失败只自愈一次，避免拖慢整屏扫描）
+    if (!out && !g_healTried) {
+        g_healTried = 1;
+        AXEl a2 = axHealApp();
+        if (a2 && g_axHitTest) {
+            AXEl out2 = NULL;
+            int rc3 = -9999;
+            @try { rc3 = g_axHitTest(a2, &out2, (float)x, (float)y); }
+            @catch (NSException *e) { (void)e; out2 = NULL; }
+            if (out2) {
+                SBLogSync("AX hit healed rc=%d el=%p at %.0f,%.0f", rc3, out2, x, y);
+                out = out2;
+            } else {
+                SBLogSync("AX hit heal-fail rc=%d at %.0f,%.0f", rc3, x, y);
+            }
+        }
+    }
+    SBLogSync("AX hit %.0f,%.0f rc=%d el=%p", x, y, rc, out);
+    if (out) g_healTried = 0;
     return out;
 }
 
@@ -816,14 +1118,625 @@ static void axSymProbe(void) {
 }
 
 // 文案：2001 是 label；为空时回落 2006（value/placeholder，如搜索框的"搜索"）
+// 1.8.120：kAXXCAttribute* 符号兜底。符号值可能是数字（那走 3015/2001 那套 ID），
+// 只有确实是属性名时才当 CFString key 用。
+static CFStringRef axXCAttrKey(const char *sym, const char *plain) {
+    static char cachedSym[8][48];
+    static CFStringRef cachedVal[8];
+    static int cachedN = 0;
+
+    for (int i = 0; i < cachedN; i++)
+        if (strcmp(cachedSym[i], sym) == 0) return cachedVal[i];
+    if (cachedN >= 8) return NULL;
+
+    CFStringRef out = NULL;
+    CFStringRef *p = (CFStringRef *)dlsym(RTLD_DEFAULT, sym);
+    if (!p && g_axHandle) p = (CFStringRef *)dlsym(g_axHandle, sym);
+    if (p && *p && CFGetTypeID(*p) == CFStringGetTypeID()) {
+        int numeric = CFStringGetIntValue(*p) > 0;
+        if (!numeric) out = (CFStringRef)CFRetain(*p);
+    }
+    if (!out) out = axStr(plain);
+    if (out) {
+        strncpy(cachedSym[cachedN], sym, sizeof(cachedSym[0]) - 1);
+        cachedSym[cachedN][sizeof(cachedSym[0]) - 1] = 0;
+        cachedVal[cachedN] = out;
+        cachedN++;
+    }
+    return out;
+}
+
+// 子元素数组：先试数字 ID（现有实测路径），再试 kAXXCAttributeChildren / AXChildren
+static CFTypeRef axCopyChildrenAny(AXEl el) {
+    if (!el || !g_axCopyAttr) return NULL;
+    const int ids[2] = {3015, 3022};
+    for (int i = 0; i < 2; i++) {
+        CFTypeRef v = NULL;
+        g_axCopyAttr(el, (CFStringRef)(uintptr_t)ids[i], &v);
+        if (v && CFGetTypeID(v) == CFArrayGetTypeID()) {
+            if (CFArrayGetCount((CFArrayRef)v) > 0) return v;
+        }
+        if (v) CFRelease(v);
+    }
+    const char *syms[2] = {"kAXXCAttributeChildren", NULL};
+    const char *plain[2] = {"AXChildren", NULL};
+    for (int i = 0; i < 2; i++) {
+        CFStringRef k = i == 0 ? axXCAttrKey(syms[0], plain[0]) : axStr(plain[0]);
+        if (!k) continue;
+        CFTypeRef v = NULL;
+        g_axCopyAttr(el, k, &v);
+        CFRelease(k);
+        if (v && CFGetTypeID(v) == CFArrayGetTypeID() && CFArrayGetCount((CFArrayRef)v) > 0) return v;
+        if (v) CFRelease(v);
+    }
+    return NULL;
+}
+
 static void axLabelOf(AXEl el, char *out, size_t cap) {
     if (!out || cap == 0) return;
     out[0] = 0;
-    CFTypeRef v = axCopy(el, (CFStringRef)(uintptr_t)2001);
-    if (v) { axAnyTo(out, cap, v); CFRelease(v); }
-    if (out[0]) return;
-    v = axCopy(el, (CFStringRef)(uintptr_t)2006);
-    if (v) { axAnyTo(out, cap, v); CFRelease(v); }
+    // 1.8.133：2009 是"容器范围播报"（第1行至第14行），不是元素名。
+    // 真名在 2001，2071 是标题，2085 是"名字, 状态"的完整播报。
+    const int ids[4] = { 2001, 2071, 2085, 2009 };
+    for (int i = 0; i < 4 && !out[0]; i++) {
+        CFTypeRef v = axCopy(el, (CFStringRef)(uintptr_t)ids[i]);
+        if (v) { axAnyTo(out, cap, v); CFRelease(v); }
+    }
+    if (out[0] && (!strncmp(out, "第", 3) && strstr(out, "共"))) out[0] = 0;
+    if (out[0] && strstr(out, "(null)")) out[0] = 0;
+}
+
+// 1.8.124：命中已经成功（rc=0 拿到元素），但属性读取还是空的。
+// 这条命令把常用属性键逐个试一遍，看名字风格和数字 ID 风格哪一套在这个系统上有效。
+static void axKeysAt(int hasPoint, double x, double y) {
+    axActivate();
+    AXFront fr = { 0, "" };
+    axFrontApp(&fr);
+    AXEl app = fr.pid > 0 ? axAppElement(fr.pid) : NULL;
+    if (!app) { SBLogSync("AXK no-app pid=%d", fr.pid); return; }
+
+    AXEl target = app;
+    AXEl hit = hasPoint ? axHitAt(app, x, y) : NULL;
+    if (hit) target = hit;
+    int tpid = 0;
+    if (g_axGetPid) @try { g_axGetPid(target, &tpid); } @catch (NSException *e) { (void)e; }
+    SBLogSync("AXK target=%s tpid=%d appPid=%d", hit ? "hit" : "app", tpid, fr.pid);
+
+    const char *names[14] = {
+        "AXRole", "AXSubrole", "AXRoleDescription", "AXLabel", "AXValue", "AXTitle",
+        "AXIdentifier", "AXFrame", "AXTraits", "AXIsVisible", "AXElementType",
+        "AXChildren", "AXDescription", "AXValueType"
+    };
+    for (int i = 0; i < 14; i++) {
+        CFStringRef k = axStr(names[i]);
+        if (!k) continue;
+        CFTypeRef v = NULL;
+        int rc = g_axCopyAttr ? g_axCopyAttr(target, k, &v) : -999;
+        CFRelease(k);
+        char b[110];
+        b[0] = 0;
+        if (v) { axAnyTo(b, sizeof(b), v); CFRelease(v); }
+        SBLogSync("AXK name %s rc=%d v=%s", names[i], rc, b[0] ? b : "(nil)");
+    }
+
+    const int ids[9] = { 2001, 2006, 2007, 2021, 2041, 2057, 3011, 3015, 3022 };
+    for (int i = 0; i < 9; i++) {
+        CFTypeRef v = NULL;
+        int rc = g_axCopyAttr ? g_axCopyAttr(target, (CFStringRef)(uintptr_t)ids[i], &v) : -999;
+        char b[110];
+        b[0] = 0;
+        if (v) { axAnyTo(b, sizeof(b), v); CFRelease(v); }
+        SBLogSync("AXK id %d rc=%d v=%s", ids[i], rc, b[0] ? b : "(nil)");
+    }
+}
+
+// 1.8.129：递归走 3015 子节点树 —— 命中列表只能拿到容器（播报"第1行至第14行"），
+// 真正的条目名只有在子节点上。顺带把每个节点的 frame 候选键试一遍。
+static int g_treeNodes = 0;
+
+static CFTypeRef axCopyKids(AXEl el, int *which) {
+    const int ids[2] = { 3015, 3022 };
+    for (int i = 0; i < 2; i++) {
+        CFTypeRef v = axCopy(el, (CFStringRef)(uintptr_t)ids[i]);
+        if (v && CFGetTypeID(v) == CFArrayGetTypeID() && CFArrayGetCount((CFArrayRef)v) > 0) {
+            if (which) *which = ids[i];
+            return v;
+        }
+        if (v) CFRelease(v);
+    }
+    return NULL;
+}
+
+static void axTreeWalk(AXEl el, int depth, int maxDepth, const char *path, int *count, FILE *jf) {
+    if (!el || depth > maxDepth || *count >= 140) return;
+
+    char lbl[200];
+    axLabelOf(el, lbl, sizeof(lbl));
+    char tr[80];
+    tr[0] = 0;
+    CFTypeRef tv = axCopy(el, (CFStringRef)(uintptr_t)2041);
+    if (tv) { axAnyTo(tr, sizeof(tr), tv); CFRelease(tv); }
+
+    int which = 0;
+    CFTypeRef kids = axCopyKids(el, &which);
+    long n = kids ? (long)CFArrayGetCount((CFArrayRef)kids) : 0;
+
+    if (lbl[0] || n > 0) {
+        SBLogSync("AXT d=%d p=%s kids=%ld '%s' t=%s", depth, path, n, lbl, tr);
+        (*count)++;
+        if (jf) {
+            char jl[300];
+            axEsc(jl, sizeof(jl), lbl);
+            fprintf(jf, "%s{\"d\":%d,\"path\":\"%s\",\"label\":\"%s\",\"kids\":%ld}",
+                    *count > 1 ? "," : "", depth, path, jl, n);
+        }
+    }
+
+    if (kids) {
+        for (long i = 0; i < n && *count < 140; i++) {
+            AXEl kid = (AXEl)CFArrayGetValueAtIndex((CFArrayRef)kids, i);
+            if (!kid) continue;
+            char kp[160];
+            snprintf(kp, sizeof(kp), "%s.%ld", path, i);
+            axTreeWalk(kid, depth + 1, maxDepth, kp, count, jf);
+        }
+        CFRelease(kids);
+    }
+}
+
+static void axTree(int maxDepth) {
+    if (maxDepth < 1) maxDepth = 1;
+    if (maxDepth > 6) maxDepth = 6;
+    axActivate();
+    AXFront fr = { 0, "" };
+    if (axFrontApp(&fr) != 0) { SBLogSync("AXT no-front"); return; }
+    AXEl app = axAppElement(fr.pid);
+    if (!app) { SBLogSync("AXT no-app pid=%d", fr.pid); return; }
+
+    FILE *jf = fopen(AX_OUT_FILE, "w");
+    if (jf) fprintf(jf, "{\"ok\":1,\"mode\":\"tree\",\"pid\":%d,\"bundle\":\"%s\",\"nodes\":[",
+                    fr.pid, fr.bundle);
+
+    int count = 0;
+    SBLogSync("AXT start depth=%d pid=%d bundle=%s", maxDepth, fr.pid, fr.bundle);
+    axTreeWalk(app, 0, maxDepth, "0", &count, jf);
+    if (jf) { fprintf(jf, "],\"count\":%d}\n", count); fflush(jf); fclose(jf); }
+    SBLogSync("AXT done nodes=%d", count);
+}
+
+// 1.8.129：frame 到底在哪个键 / 有没有 GetFrame 之类符号
+static void axFrameProbe(void) {
+    const char *syms[8] = {
+        "AXUIElementGetFrame", "_AXUIElementGetFrame", "AXUIElementCopyFrame",
+        "_AXUIElementCopyFrame", "AXUIElementGetBounds", "_AXUIElementGetBounds",
+        "AXUIElementCopyFrameValue", "_AXUIElementCopyScreenFrame"
+    };
+    for (int i = 0; i < 8; i++) {
+        void *p = dlsym(RTLD_DEFAULT, syms[i]);
+        if (!p && g_axHandle) p = dlsym(g_axHandle, syms[i]);
+        SBLogSync("AXFP sym %s %s", syms[i], p ? "FOUND" : "MISS");
+    }
+
+    axActivate();
+    AXFront fr = { 0, "" };
+    if (axFrontApp(&fr) != 0) { SBLogSync("AXFP no-front"); return; }
+    AXEl app = axAppElement(fr.pid);
+    if (!app) { SBLogSync("AXFP no-app"); return; }
+    AXEl el = axHitAt(app, 215, 466);
+    if (!el) { SBLogSync("AXFP no-el"); return; }
+
+    const int ids[10] = { 2003, 2005, 2007, 2027, 2028, 2050, 2057, 2062, 2063, 2064 };
+    for (int i = 0; i < 10; i++) {
+        CFTypeRef v = axCopy(el, (CFStringRef)(uintptr_t)ids[i]);
+        if (!v) { SBLogSync("AXFP id=%d nil", ids[i]); continue; }
+        CFTypeID t = CFGetTypeID(v);
+        char b[96];
+        b[0] = 0;
+        axAnyTo(b, sizeof(b), v);
+        CGRect r = CGRectZero;
+        int got = axRectGet(v, &r);
+        SBLogSync("AXFP id=%d type=%lu rect=%d(%g,%g,%g,%g) v=%s",
+                  ids[i], (unsigned long)t, got, r.origin.x, r.origin.y, r.size.width, r.size.height, b);
+        CFRelease(v);
+    }
+}
+
+static int axFrameOf(AXEl el, CGRect *out);
+
+// 1.8.132：行元素上到底哪个 ID 是"行名"。横扫 1990..2130，只打非空字符串。
+static void axStrScan(double x, double y) {
+    axActivate();
+    AXFront fr = { 0, "" };
+    if (axFrontApp(&fr) != 0) { SBLogSync("AXS no-front"); return; }
+    AXEl app = axAppElement(fr.pid);
+    if (!app) { SBLogSync("AXS no-app"); return; }
+    AXEl el = axHitAt(app, x, y);
+    if (!el) { SBLogSync("AXS no-el"); return; }
+    CGRect r = CGRectZero;
+    axFrameOf(el, &r);
+    SBLogSync("AXS hit %.0f,%.0f,%.0f,%.0f", r.origin.x, r.origin.y, r.size.width, r.size.height);
+
+    for (int i = 1990; i <= 2130; i++) {
+        CFTypeRef v = axCopy(el, (CFStringRef)(uintptr_t)i);
+        if (!v) continue;
+        CFTypeID t = CFGetTypeID(v);
+        char b[220];
+        b[0] = 0;
+        axAnyTo(b, sizeof(b), v);
+        int isStr = (t == CFStringGetTypeID());
+        if (isStr || (b[0] && strcmp(b, "0"))) SBLogSync("AXS %d type=%lu '%s'", i, (unsigned long)t, b);
+        CFRelease(v);
+    }
+    SBLogSync("AXS done");
+}
+
+
+// 1.8.131：子树到底能不能走。命中一行后，先把 3000..3060 里所有返回数组的键列出来，
+// 再对 3015 / 3022 的每个子节点打 label+frame —— 有不同 frame 就说明子树是真的。
+static void axKidsProbe(double x, double y) {
+    axActivate();
+    AXFront fr = { 0, "" };
+    if (axFrontApp(&fr) != 0) { SBLogSync("AXK2 no-front"); return; }
+    AXEl app = axAppElement(fr.pid);
+    if (!app) { SBLogSync("AXK2 no-app"); return; }
+    AXEl el = axHitAt(app, x, y);
+    if (!el) { SBLogSync("AXK2 no-el"); return; }
+
+    CGRect pr = CGRectZero;
+    int hp = axFrameOf(el, &pr);
+    char pl[200];
+    axLabelOf(el, pl, sizeof(pl));
+    SBLogSync("AXK2 hit r=%d %.0f,%.0f,%.0f,%.0f '%s'", hp, pr.origin.x, pr.origin.y,
+              pr.size.width, pr.size.height, pl);
+
+    for (int i = 3000; i <= 3060; i++) {
+        CFTypeRef v = axCopy(el, (CFStringRef)(uintptr_t)i);
+        if (!v) continue;
+        CFTypeID t = CFGetTypeID(v);
+        if (t == CFArrayGetTypeID()) {
+            long n = (long)CFArrayGetCount((CFArrayRef)v);
+            SBLogSync("AXK2 arr id=%d count=%ld", i, n);
+            for (long k = 0; k < n && k < 6; k++) {
+                AXEl kid = (AXEl)CFArrayGetValueAtIndex((CFArrayRef)v, k);
+                if (!kid) continue;
+                CGRect kr = CGRectZero;
+                int hk = axFrameOf(kid, &kr);
+                char kl[160];
+                axLabelOf(kid, kl, sizeof(kl));
+                SBLogSync("AXK2  id=%d[%ld] r=%d %.0f,%.0f,%.0f,%.0f '%s'", i, k, hk,
+                          kr.origin.x, kr.origin.y, kr.size.width, kr.size.height, kl);
+            }
+        } else {
+            char b[80];
+            b[0] = 0;
+            axAnyTo(b, sizeof(b), v);
+            SBLogSync("AXK2 oth id=%d type=%lu v=%s", i, (unsigned long)t, b);
+        }
+        CFRelease(v);
+    }
+    SBLogSync("AXK2 done");
+}
+
+// 1.8.130：元素 frame 真实可拿。2057 与 2003 都是 AXValue(kAXValueTypeCGRect, typeid 209)，
+// axRectGet 能把 (x,y,w,h) 解出来。命中点 (215,466) 返回 (20,438,390,44)，正是设置页某一行。
+static int axFrameOf(AXEl el, CGRect *out) {
+    if (!el || !out) return 0;
+    const int ids[3] = { 2057, 2003, 2005 };
+    for (int i = 0; i < 3; i++) {
+        CFTypeRef v = axCopy(el, (CFStringRef)(uintptr_t)ids[i]);
+        if (!v) continue;
+        CGRect r = CGRectZero;
+        int ok = axRectGet(v, &r);
+        CFRelease(v);
+        if (ok && r.size.width > 0.5 && r.size.height > 0.5) { *out = r; return 1; }
+    }
+    return 0;
+}
+
+// 1.8.130：屏幕语义扫描。纵向逐行命中，每次拿到"元素 frame + 文案"，
+// 按 frame 去重 —— 这就是 位置→文案 的真实模型，替代写死坐标。
+static void axRowScan(double step) {
+    if (step < 8) step = 8;
+    if (step > 60) step = 60;
+    axActivate();
+    AXFront fr = { 0, "" };
+    if (axFrontApp(&fr) != 0) { SBLogSync("AXR no-front"); return; }
+    AXEl app = axAppElement(fr.pid);
+    if (!app) { SBLogSync("AXR no-app pid=%d", fr.pid); return; }
+
+    double W = 390, H = 844;
+    Class sc = objc_getClass("UIScreen");
+    if (sc) {
+        id s = ((id (*)(id, SEL))objc_msgSend)((id)sc, sel_registerName("mainScreen"));
+        SEL bnd = sel_registerName("bounds");
+        if (s && [s respondsToSelector:bnd]) {
+            CGRect b = ((CGRect (*)(id, SEL))objc_msgSend)(s, bnd);
+            if (b.size.width > 10) { W = b.size.width; H = b.size.height; }
+        }
+    }
+    double x = W * 0.5;
+
+    FILE *jf = fopen(AX_OUT_FILE, "w");
+    if (jf) fprintf(jf, "{\"ok\":1,\"mode\":\"rows\",\"pid\":%d,\"items\":[", fr.pid);
+
+    char seen[80][48];
+    int nseen = 0, nout = 0;
+    SBLogSync("AXR start x=%.0f H=%.0f step=%.0f", x, H, step);
+    for (double y = 60; y < H - 40; y += step) {
+        AXEl el = axHitAt(app, x, y);
+        if (!el) continue;
+        char lbl[200];
+        axLabelOf(el, lbl, sizeof(lbl));
+        CGRect r = CGRectZero;
+        int has = axFrameOf(el, &r);
+        char key[48];
+        if (has) snprintf(key, sizeof(key), "%.0f_%.0f_%.0f_%.0f", r.origin.x, r.origin.y, r.size.width, r.size.height);
+        else snprintf(key, sizeof(key), "nofr_%.0f", y);
+        int dup = 0;
+        for (int i = 0; i < nseen; i++) if (!strcmp(seen[i], key)) { dup = 1; break; }
+        if (dup) continue;
+        if (nseen < 80) snprintf(seen[nseen++], sizeof(seen[nseen]), "%s", key);
+        if (!lbl[0] && !has) continue;
+        nout++;
+        SBLogSync("AXR y=%.0f r=%.0f,%.0f,%.0f,%.0f '%s'",
+                  y, r.origin.x, r.origin.y, r.size.width, r.size.height, lbl);
+        if (jf) {
+            char jl[300];
+            axEsc(jl, sizeof(jl), lbl);
+            fprintf(jf, "%s{\"y\":%.0f,\"rect\":[%.1f,%.1f,%.1f,%.1f],\"label\":\"%s\"}",
+                    nout > 1 ? "," : "", y, r.origin.x, r.origin.y, r.size.width, r.size.height, jl);
+        }
+    }
+    if (jf) { fprintf(jf, "],\"count\":%d}\n", nout); fflush(jf); fclose(jf); }
+    SBLogSync("AXR done items=%d", nout);
+}
+
+// 1.8.135：通用屏幕模型。中线单列会漏掉横向并排的元素（图标行、双列商品、底栏 tab），
+// 改成多列采样，按 frame 去重后按 (y, x) 排序 —— 这就是"屏幕上有哪些东西、在哪"。
+typedef struct { double x, y, w, h; char label[200]; } AXItem;
+
+static AXEl axTargetApp(int *outPid, char *bundleOut, size_t bcap);
+
+static void axSemScan(double step) {
+    if (step < 10) step = 10;
+    if (step > 40) step = 40;
+    axActivate();
+    int tpid = 0;
+    char tb[160] = { 0 };
+    AXEl app = axTargetApp(&tpid, tb, sizeof(tb));
+    if (!app) { SBLogSync("AXM no-app"); return; }
+
+    double W = 390, H = 844;
+    Class sc = objc_getClass("UIScreen");
+    if (sc) {
+        id s = ((id (*)(id, SEL))objc_msgSend)((id)sc, sel_registerName("mainScreen"));
+        SEL bnd = sel_registerName("bounds");
+        if (s && [s respondsToSelector:bnd]) {
+            CGRect b = ((CGRect (*)(id, SEL))objc_msgSend)(s, bnd);
+            if (b.size.width > 10) { W = b.size.width; H = b.size.height; }
+        }
+    }
+
+    static AXItem items[140];
+    int n = 0;
+    double cols[5];
+    cols[0] = W * 0.07; cols[1] = W * 0.27; cols[2] = W * 0.5; cols[3] = W * 0.73; cols[4] = W * 0.93;
+
+    SBLogSync("AXM start W=%.0f H=%.0f step=%.0f", W, H, step);
+    for (int c = 0; c < 5; c++) {
+        for (double y = 55; y < H - 30; y += step) {
+            AXEl el = axHitAt(app, cols[c], y);
+            if (!el) continue;
+            char lbl[200];
+            axLabelOf(el, lbl, sizeof(lbl));
+            if (!lbl[0]) continue;
+            CGRect r = CGRectZero;
+            if (!axFrameOf(el, &r)) continue;
+            if (r.size.width < 2 || r.size.height < 2) continue;
+
+            int dup = 0;
+            for (int i = 0; i < n; i++) {
+                if (fabs(items[i].x - r.origin.x) < 1.5 && fabs(items[i].y - r.origin.y) < 1.5 &&
+                    fabs(items[i].w - r.size.width) < 1.5 && fabs(items[i].h - r.size.height) < 1.5) { dup = 1; break; }
+            }
+            if (dup) continue;
+            if (n >= 140) break;
+            items[n].x = r.origin.x; items[n].y = r.origin.y;
+            items[n].w = r.size.width; items[n].h = r.size.height;
+            snprintf(items[n].label, sizeof(items[n].label), "%s", lbl);
+            n++;
+        }
+    }
+
+    // 按 y 再 x 排序，读起来跟屏幕顺序一致
+    for (int i = 1; i < n; i++) {
+        AXItem k = items[i];
+        int j = i - 1;
+        while (j >= 0 && (items[j].y > k.y + 4 || (fabs(items[j].y - k.y) <= 4 && items[j].x > k.x))) {
+            items[j + 1] = items[j];
+            j--;
+        }
+        items[j + 1] = k;
+    }
+
+    FILE *jf = fopen(AX_OUT_FILE, "w");
+    if (jf) fprintf(jf, "{\"ok\":1,\"mode\":\"sem\",\"pid\":%d,\"bundle\":\"%s\",\"w\":%.0f,\"h\":%.0f,\"items\":[",
+                    tpid, tb, W, H);
+    int out = 0;
+    for (int i = 0; i < n; i++) {
+        SBLogSync("AXM %.0f,%.0f,%.0f,%.0f '%s'", items[i].x, items[i].y, items[i].w, items[i].h, items[i].label);
+        out++;
+        if (jf) {
+            char jl[300];
+            axEsc(jl, sizeof(jl), items[i].label);
+            fprintf(jf, "%s{\"rect\":[%.1f,%.1f,%.1f,%.1f],\"label\":\"%s\"}",
+                    out > 1 ? "," : "", items[i].x, items[i].y, items[i].w, items[i].h, jl);
+        }
+    }
+    if (jf) { fprintf(jf, "],\"count\":%d}\n", out); fflush(jf); fclose(jf); }
+    SBLogSync("AXM done items=%d", out);
+}
+
+// 1.8.139：前台解析在桌面/系统界面下会返回 nil，不能把整条链路绑死在"前台"上。
+// 优先用 openapp 记录下来的目标 pid，拿不到再回落到前台解析。
+static AXEl axTargetApp(int *outPid, char *bundleOut, size_t bcap) {
+    if (g_axTargetPid > 0) {
+        AXEl a = axAppElement(g_axTargetPid);
+        if (a) {
+            if (outPid) *outPid = g_axTargetPid;
+            if (bundleOut && bcap) snprintf(bundleOut, bcap, "target:%d", g_axTargetPid);
+            return a;
+        }
+    }
+    AXFront fr = { 0, "" };
+    if (axFrontApp(&fr) != 0) return NULL;
+    AXEl a = axAppElement(fr.pid);
+    if (a) {
+        if (outPid) *outPid = fr.pid;
+        if (bundleOut && bcap) snprintf(bundleOut, bcap, "%s", fr.bundle);
+    }
+    return a;
+}
+
+// 1.8.136：把"多列采样 + frame 去重"抽出来，供 sem 与按文案查找共用。
+static int axCollectItems(AXItem *items, int cap, double step, double *outW, double *outH) {
+    if (step < 10) step = 10;
+    if (step > 40) step = 40;
+    axActivate();
+    int tpid = 0;
+    AXEl app = axTargetApp(&tpid, NULL, 0);
+    if (!app) { SBLogSync("AXC no-app"); return 0; }
+
+    double W = 390, H = 844;
+    Class sc = objc_getClass("UIScreen");
+    if (sc) {
+        id s = ((id (*)(id, SEL))objc_msgSend)((id)sc, sel_registerName("mainScreen"));
+        SEL bnd = sel_registerName("bounds");
+        if (s && [s respondsToSelector:bnd]) {
+            CGRect b = ((CGRect (*)(id, SEL))objc_msgSend)(s, bnd);
+            if (b.size.width > 10) { W = b.size.width; H = b.size.height; }
+        }
+    }
+    if (outW) *outW = W;
+    if (outH) *outH = H;
+
+    int n = 0;
+    double cols[5];
+    cols[0] = W * 0.07; cols[1] = W * 0.27; cols[2] = W * 0.5; cols[3] = W * 0.73; cols[4] = W * 0.93;
+
+    for (int c = 0; c < 5 && n < cap; c++) {
+        for (double y = 55; y < H - 30 && n < cap; y += step) {
+            AXEl el = axHitAt(app, cols[c], y);
+            if (!el) continue;
+            char lbl[200];
+            axLabelOf(el, lbl, sizeof(lbl));
+            if (!lbl[0]) continue;
+            CGRect r = CGRectZero;
+            if (!axFrameOf(el, &r)) continue;
+            if (r.size.width < 2 || r.size.height < 2) continue;
+
+            int dup = 0;
+            for (int i = 0; i < n; i++) {
+                if (fabs(items[i].x - r.origin.x) < 1.5 && fabs(items[i].y - r.origin.y) < 1.5 &&
+                    fabs(items[i].w - r.size.width) < 1.5 && fabs(items[i].h - r.size.height) < 1.5) { dup = 1; break; }
+            }
+            if (dup) continue;
+            items[n].x = r.origin.x; items[n].y = r.origin.y;
+            items[n].w = r.size.width; items[n].h = r.size.height;
+            snprintf(items[n].label, sizeof(items[n].label), "%s", lbl);
+            n++;
+        }
+    }
+    return n;
+}
+
+// 1.8.125：数字 ID 才是这套私有 AX 的真实属性键（名字风格全返回 -25212 不支持）。
+// 这条命令暴力扫一段 ID，只打印 rc==0 且拿到值的，用来把映射表定下来。
+static void axIdScan(int hasPoint, double x, double y, int from, int to) {
+    axActivate();
+    AXFront fr = { 0, "" };
+    axFrontApp(&fr);
+    AXEl app = fr.pid > 0 ? axAppElement(fr.pid) : NULL;
+    if (!app) { SBLogSync("AXI no-app"); return; }
+    AXEl target = app;
+    AXEl hit = hasPoint ? axHitAt(app, x, y) : NULL;
+    if (hit) target = hit;
+
+    SBLogSync("AXI scan %d..%d target=%s", from, to, hit ? "hit" : "app");
+    for (int i = from; i <= to; i++) {
+        CFTypeRef v = NULL;
+        int rc = g_axCopyAttr ? g_axCopyAttr(target, (CFStringRef)(uintptr_t)i, &v) : -999;
+        if (rc != 0 || !v) { if (v) CFRelease(v); continue; }
+        char b[120];
+        b[0] = 0;
+        axAnyTo(b, sizeof(b), v);
+        CFTypeID t = CFGetTypeID(v);
+        SBLogSync("AXI %d type=%lu v=%s", i, (unsigned long)t, b);
+        CFRelease(v);
+    }
+    SBLogSync("AXI scan done");
+}
+
+// 1.8.128：整屏"哪里是什么"。
+// 元素自己的 frame 拿不到（2057/2007 返回 nil），但命中测试可用，于是把屏幕打成网格，
+// 逐格问"这一点上是什么"，得到 坐标 → 文案 的映射。这就是通用规则需要的东西。
+static void axGridScan(int cols, int rows, const char *q, int doTap) {
+    if (cols < 2) cols = 2;
+    if (cols > 12) cols = 12;
+    if (rows < 2) rows = 2;
+    if (rows > 24) rows = 24;
+
+    axActivate();
+    AXFront fr = { 0, "" };
+    if (axFrontApp(&fr) != 0) { SBLogSync("AXG no-front"); return; }
+    AXEl app = axAppElement(fr.pid);
+    if (!app) { SBLogSync("AXG no-app pid=%d", fr.pid); return; }
+
+    SBLogSync("AXG start %dx%d pid=%d bundle=%s q=%s", cols, rows, fr.pid, fr.bundle, q ? q : "-");
+
+    FILE *jf = fopen(AX_OUT_FILE, "w");
+    if (jf) fprintf(jf, "{\"ok\":1,\"mode\":\"grid\",\"pid\":%d,\"bundle\":\"%s\",\"cells\":[",
+                    fr.pid, fr.bundle);
+
+    int total = 0, hits = 0, taps = 0;
+    for (int r = 0; r < rows; r++) {
+        for (int c = 0; c < cols; c++) {
+            double x = (c + 0.5) * 430.0 / cols;
+            double y = (r + 0.5) * 932.0 / rows;
+
+            AXEl el = axHitAt(app, x, y);
+            if (!el) continue;
+            char lbl[200];
+            axLabelOf(el, lbl, sizeof(lbl));
+            if (!lbl[0]) continue;
+            hits++;
+
+            char tr[96];
+            tr[0] = 0;
+            CFTypeRef tv = axCopy(el, (CFStringRef)(uintptr_t)2041);
+            if (tv) { axAnyTo(tr, sizeof(tr), tv); CFRelease(tv); }
+
+            SBLogSync("AXG %.0f,%.0f '%s' t=%s", x, y, lbl, tr);
+
+            if (jf) {
+                char jl[300];
+                axEsc(jl, sizeof(jl), lbl);
+                fprintf(jf, "%s{\"x\":%.0f,\"y\":%.0f,\"label\":\"%s\"}",
+                        total ? "," : "", x, y, jl);
+            }
+            total++;
+
+            if (doTap && q && q[0] && strstr(lbl, q)) {
+                int rc = SBTouchTap(x, y);
+                SBLogSync("AXG TAP '%.60s' at %.0f,%.0f rc=%d", lbl, x, y, rc);
+                taps++;
+                if (taps >= 1) goto done;
+            }
+        }
+    }
+done:
+    if (jf) { fprintf(jf, "],\"count\":%d}\n", total); fflush(jf); fclose(jf); }
+    SBLogSync("AXG done cells=%d hits=%d taps=%d", cols * rows, hits, taps);
 }
 
 // 树：元素文案 2001(+2006 回落)、几何 2057/2007、traits 2041；同时写 ax_out.json
@@ -841,10 +1754,17 @@ static void axDumpTree(void) {
     }
 
     int total = 0;
-    for (int pass = 0; pass < 2; pass++) {
-        int id = pass == 0 ? 3015 : 3022;
+    for (int pass = 0; pass < 3; pass++) {
+        if (pass == 2 && total > 0) break;          // 1.8.120：前两遍有结果就不走符号兜底
+        int id = pass == 0 ? 3015 : (pass == 1 ? 3022 : -1);
         CFTypeRef arr = NULL;
-        int rc = g_axCopyAttr ? g_axCopyAttr(app, (CFStringRef)(uintptr_t)id, &arr) : -999;
+        int rc = -999;
+        if (pass == 2) {
+            arr = axCopyChildrenAny(app);
+            rc = arr ? 0 : -1;
+        } else if (g_axCopyAttr) {
+            rc = g_axCopyAttr(app, (CFStringRef)(uintptr_t)id, &arr);
+        }
         long n = (arr && CFGetTypeID(arr) == CFArrayGetTypeID()) ? (long)CFArrayGetCount((CFArrayRef)arr) : -1;
         SBLogSync("AXD pass=%d id=%d rc=%d n=%ld", pass, id, rc, n);
         if (n <= 0) { if (arr) CFRelease(arr); continue; }
@@ -865,12 +1785,10 @@ static void axDumpTree(void) {
             CFTypeRef cp = axCopy(el, (CFStringRef)(uintptr_t)2007);
             if (cp) { axPointGet(cp, &ctr); CFRelease(cp); }
 
-            // 1.8.62：逐条 dump 日志会把执行拖住（美团首页那次打了 500+ 行）。
-            // 只留前 4 条做样本，其余靠 AXD done 汇总，完整数据仍在 ax_out.json 里。
-            if (total < 4) {
-                SBLogSync("AXL p=%d i=%ld label='%s' traits='%s' frame=%g,%g,%g,%g center=%g,%g",
-                          pass, i, lbl, tr, rc2.origin.x, rc2.origin.y, rc2.size.width, rc2.size.height,
-                          ctr.x, ctr.y);
+            // 1.8.127：元素只有几十个，全部打出来 —— 这就是"屏幕内容地图"
+            if (lbl[0] || total < 60) {
+                SBLogSync("AXL p=%d i=%ld label='%s' traits='%s'",
+                          pass, i, lbl, tr);
             }
 
             if (jf) {
@@ -954,44 +1872,40 @@ static void axScrollDump(int pages) {
     SBLogSync("AXS done pages=%d total=%d", pages, total);
 }
 
-// 按文案找元素（prefix/substr 匹配），可顺带点击中心点
+// 1.8.137：按文案找元素。走多列采集（底栏 tab、双列商品都能覆盖），
+// 匹配优先级：完全相等 > 以它开头 > 包含；同级别取面积最小的那个（最具体）。
 static int axFindLabel(const char *needle, int doTap) {
     if (!needle || !*needle) { SBLogSync("AXF empty"); return 0; }
-    axActivate();
-    AXFront fr = { 0, "" };
-    axFrontApp(&fr);
-    AXEl app = fr.pid > 0 ? axAppElement(fr.pid) : NULL;
-    if (!app) { SBLogSync("AXF no-app"); return 0; }
+    static AXItem its[140];
+    int n = axCollectItems(its, 140, 18, NULL, NULL);
+    if (n <= 0) { SBLogSync("AXF no-items"); return 0; }
 
-    int hits = 0;
-    int tapped = 0;
-    for (int pass = 0; pass < 2 && !tapped; pass++) {
-        int id = pass == 0 ? 3015 : 3022;
-        CFTypeRef arr = axCopy(app, (CFStringRef)(uintptr_t)id);
-        long n = (arr && CFGetTypeID(arr) == CFArrayGetTypeID()) ? (long)CFArrayGetCount((CFArrayRef)arr) : -1;
-        if (n <= 0 || !arr) { if (arr) CFRelease(arr); continue; }
-
-        for (long i = 0; i < n && hits < 8 && !tapped; i++) {
-            AXEl el = (AXEl)CFArrayGetValueAtIndex((CFArrayRef)arr, i);
-            if (!el) continue;
-            char lbl[200]; axLabelOf(el, lbl, sizeof(lbl));
-            if (!strstr(lbl, needle)) continue;
-
-            CGPoint ctr = CGPointZero;
-            CFTypeRef cp = axCopy(el, (CFStringRef)(uintptr_t)2007);
-            if (cp) { axPointGet(cp, &ctr); CFRelease(cp); }
-
-            SBLogSync("AXF hit p=%d i=%ld label='%s' center=%g,%g", pass, i, lbl, ctr.x, ctr.y);
-            hits++;
-            if (doTap && ctr.x > 0 && ctr.y > 0) {
-                int r = SBTouchTap(ctr.x, ctr.y);
-                SBLogSync("AXF tap %.0f,%.0f r=%d", ctr.x, ctr.y, r);
-                tapped = 1;
-            }
+    int best = -1, bestScore = 0, hits = 0;
+    for (int i = 0; i < n; i++) {
+        if (!strstr(its[i].label, needle)) continue;
+        hits++;
+        int score = 0;
+        if (!strcmp(its[i].label, needle)) score = 3;
+        else if (!strncmp(its[i].label, needle, strlen(needle))) score = 2;
+        else score = 1;
+        double area = its[i].w * its[i].h;
+        double bestArea = best >= 0 ? its[best].w * its[best].h : 0;
+        if (best < 0 || score > bestScore || (score == bestScore && area < bestArea)) {
+            best = i;
+            bestScore = score;
         }
-        CFRelease(arr);
     }
-    SBLogSync("AXF done hits=%d", hits);
+    if (best < 0) { SBLogSync("AXF miss '%s' scanned=%d", needle, n); return 0; }
+
+    double tx = its[best].x + its[best].w * 0.5;
+    double ty = its[best].y + its[best].h * 0.5;
+    SBLogSync("AXF hit '%s' s=%d r=%.0f,%.0f,%.0f,%.0f tap=%.0f,%.0f (of %d)",
+              its[best].label, bestScore, its[best].x, its[best].y, its[best].w, its[best].h, tx, ty, hits);
+    if (doTap) {
+        int rr = SBTouchTap(tx, ty);
+        SBLogSync("AXF tap r=%d", rr);
+    }
+    SBLogSync("AXF done hits=%d tapped=%d", hits, doTap ? 1 : 0);
     return hits;
 }
 
@@ -1285,15 +2199,22 @@ static void axCountProbe(void) {
 }
 
 // ---------- 前台判定：事件流（不查状态） ----------
-static char g_frontBundle[160];
+// g_frontBundle 已在文件前部声明（axFrontAppRaw 要用）
 static int  g_frontPid;
 
 static void axNoteBundle(id note, const char *why) {
     if (!note) return;
-    id obj = ((id (*)(id, SEL))objc_msgSend)(note, sel_registerName("object"));
+    id obj = NULL;
+    @try { obj = ((id (*)(id, SEL))objc_msgSend)(note, sel_registerName("object")); }
+    @catch (NSException *e) { (void)e; obj = NULL; }
     if (!obj) { SBLogSync("AXN3 %s no-object", why); return; }
-    id bundle = ((id (*)(id, SEL))objc_msgSend)(obj, sel_registerName("bundleIdentifier"));
+    SEL bsel = sel_registerName("bundleIdentifier");
+    if (![obj respondsToSelector:bsel]) { SBLogSync("AXN3 %s no-bidsel cls=%s", why, object_getClassName(obj)); return; }
+    id bundle = NULL;
+    @try { bundle = ((id (*)(id, SEL))objc_msgSend)(obj, bsel); }
+    @catch (NSException *e) { (void)e; bundle = NULL; }
     if (!bundle) { SBLogSync("AXN3 %s no-bundle", why); return; }
+    if (CFGetTypeID((CFTypeRef)bundle) != CFStringGetTypeID()) { SBLogSync("AXN3 %s not-string", why); return; }
     char b[160]; b[0] = 0;
     axCFStrTo(b, sizeof(b), (__bridge CFStringRef)bundle);
     snprintf(g_frontBundle, sizeof(g_frontBundle), "%s", b);
@@ -1610,7 +2531,7 @@ static void axHitPid(float x, float y) {
 
     AXEl el = NULL;
     int rc = -999;
-    @try { rc = g_axHitTest(sw, x, y, &el); }
+    @try { rc = g_axHitTest(sw, &el, x, y); }
     @catch (NSException *e) { (void)e; rc = -999; }
     SBLogSync("AXH hit xy=%.0f,%.0f rc=%d el=%p", x, y, rc, el);
 
@@ -2413,7 +3334,7 @@ static int axHitProbePid(float x, float y, int *outPid) {
 
     AXEl el = NULL;
     int rc = -999;
-    @try { rc = g_axHitTest(sw, x, y, &el); } @catch (NSException *e) { (void)e; rc = -999; }
+    @try { rc = g_axHitTest(sw, &el, x, y); } @catch (NSException *e) { (void)e; rc = -999; }
     if (rc == 0 && el) {
         int pid = 0;
         if (g_axGetPid) { @try { g_axGetPid(el, &pid); } @catch (NSException *e) { (void)e; pid = 0; } }
@@ -2675,6 +3596,10 @@ static void axState(void) {
     SBLogSync("AX state active=%d client=%d queries=%d hits=%d fails=%d front=%d/%s thread=%d",
               g_axActive, g_axClientSet, g_axQueries, g_axHits, g_axFails,
               fr.pid, fr.bundle, g_axThreadUp);
+    SBLogSync("AX state2 primed=%d uiClient=%p delegate=%p prime=%d vo=%d/%d hitctx=%d hitdisp=%d",
+              g_axPrimed, g_axUIClient, g_axUIDelegate, g_axPrimeDisp ? 1 : 0,
+              g_axVOConfirmed ? (g_axVOConfirmed() ? 1 : 0) : -1,
+              g_axVOConfirm ? 1 : 0, g_axHitCtx ? 1 : 0, g_axHitDisp ? 1 : 0);
 }
 
 // objcs：只读枚举 objc 运行时（类名/选择子子串），用于在 dyld 缓存里找候选接口
@@ -2801,12 +3726,855 @@ static void axGoHome2(void) {
     }
 }
 
+// 1.8.140：设备自己"看"屏幕 —— 截图 + 本地 Vision OCR，全程不上云（agent=0）。
+// AX 会给出视觉上看不到的坐标（视频页的 tab 栏、被弹窗遮住的元素），必须有一路"眼见为实"。
+static void axOcrNow(void) {
+    double W = 430, H = 932;
+    Class sc = objc_getClass("UIScreen");
+    if (sc) {
+        id s = ((id (*)(id, SEL))objc_msgSend)((id)sc, sel_registerName("mainScreen"));
+        SEL bnd = sel_registerName("bounds");
+        if (s && [s respondsToSelector:bnd]) {
+            CGRect b = ((CGRect (*)(id, SEL))objc_msgSend)(s, bnd);
+            if (b.size.width > 10) { W = b.size.width; H = b.size.height; }
+        }
+    }
+    int rc = SBScreenShotNow(0, 0, 0);
+    SBLogSync("AXOCR shot rc=%d pt=%.0fx%.0f", rc, W, H);
+    if (rc != 0) return;
+
+    static char jb[96000];
+    jb[0] = 0;
+    int ok = SBAVisionOCR(AX_DIR_FB "/shot.jpg", (int)W, (int)H, 160, jb, (int)sizeof(jb));
+    FILE *f = fopen(AX_OCR_FILE, "w");
+    if (f) { fputs(jb, f); fclose(f); }
+    SBLogSync("AXOCR done ok=%d len=%d", ok, (int)strlen(jb));
+}
+
+
+// ==================== 统一屏幕模型：AX ∩ OCR 交叉校验 ====================
+// 规则在这里写死，不再散落到各个命令里：
+//   both     两边都看到  → 视觉可见、可点；点 OCR 中心，但必须落在 AX 框内，否则退回 AX 框中心
+//   stale    只有 AX、且该框位置 OCR 有别的字 → AX 报的是旧状态/被遮住的元素，vis=0，禁止点
+//   axAlone  只有 AX、且该框位置 OCR 完全没有字 → 图标/图片按钮本来就没字，vis=1，可点，点 AX 框中心
+//   ocrOnly  只有 OCR → AX 读不到（自绘控件、弹层、视频层），vis=1，可点，点 OCR 中心
+// 配对判据：IoU≥0.20 且 文本相似≥0.50 ；或 文本相似≥0.90 且 中心距离<50pt
+// ========================================================================
+
+typedef struct {
+    char t[128];
+    char ot[96];             // 这个位置 OCR 读到的原文（含 AX 时另存，t 里可能是 AX 的长标题）
+    double rx, ry, rw, rh;   // 元素框
+    double tx, ty;           // 点哪里
+    int src;                 // 1=AX 2=OCR 3=both
+    int vis, tap;
+    char why[16];
+} UNode;
+
+static UNode g_unodes[220];
+static int  g_unodeN  = 0;
+static int  g_uAxN = 0, g_uOcrN = 0, g_uBothN = 0, g_uAOnlyN = 0, g_uOOnlyN = 0, g_uStaleN = 0;
+
+// 归一化按 UTF-8 码点走：全角→半角、去标点与空白、ASCII 小写。
+// （早先按字节减 0xFEE0 是错的，全角「＋」消不掉，会让相似度卡在阈值下面。）
+static int uPunct(unsigned cp) {
+    if (cp < 0x80) {
+        return strchr(":;,.!?()[]{}\"'/\\|-—_~`@#$%^&*+=", (int)cp) != NULL;
+    }
+    if (cp >= 0xFF01 && cp <= 0xFF5E) return 1;   // 全角标点整段丢弃（含＋（）【】等）
+    if (cp == 0x3000 || cp == 0x3001 || cp == 0x3002 || cp == 0x00B7 || cp == 0x2022) return 1;
+    if (cp == 0x2014 || cp == 0x2018 || cp == 0x2019 || cp == 0x201C || cp == 0x201D) return 1;
+    if (cp == 0x2026 || cp == 0x3010 || cp == 0x3011 || cp == 0x300A || cp == 0x300B) return 1;
+    if (cp == 0x300C || cp == 0x300D || cp == 0x3008 || cp == 0x3009 || cp == 0xFFE5) return 1;
+    return 0;
+}
+
+static void uNorm(const char *in, char *out, int outSz) {
+    int j = 0;
+    if (!in) { out[0] = 0; return; }
+    const unsigned char *p = (const unsigned char *)in;
+    while (*p && j < outSz - 5) {
+        unsigned cp = *p;
+        int len = 1;
+        if (cp >= 0xF0) { cp &= 0x07; len = 4; }
+        else if (cp >= 0xE0) { cp &= 0x0F; len = 3; }
+        else if (cp >= 0xC0) { cp &= 0x1F; len = 2; }
+        for (int k = 1; k < len; k++) {
+            if (!p[k]) { len = k; break; }
+            cp = (cp << 6) | (p[k] & 0x3F);
+        }
+        p += len;
+
+        if (cp == ' ' || cp == '\t' || cp == '\n' || cp == '\r') continue;
+        if (cp >= 0xFF01 && cp <= 0xFF5E) cp -= 0xFEE0;   // 全角 ASCII → 半角
+        if (uPunct(cp)) continue;
+        if (cp >= 'A' && cp <= 'Z') cp += 32;
+
+        if (cp < 0x80) { out[j++] = (char)cp; }
+        else if (cp < 0x800) { out[j++] = (char)(0xC0 | (cp >> 6)); out[j++] = (char)(0x80 | (cp & 0x3F)); }
+        else if (cp < 0x10000) {
+            out[j++] = (char)(0xE0 | (cp >> 12));
+            out[j++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            out[j++] = (char)(0x80 | (cp & 0x3F));
+        } else {
+            out[j++] = (char)(0xF0 | (cp >> 18));
+            out[j++] = (char)(0x80 | ((cp >> 12) & 0x3F));
+            out[j++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            out[j++] = (char)(0x80 | (cp & 0x3F));
+        }
+    }
+    out[j] = 0;
+}
+
+static double uSim(const char *a0, const char *b0) {
+    char a[200], b[200];
+    uNorm(a0, a, sizeof a);
+    uNorm(b0, b, sizeof b);
+    int la = (int)strlen(a), lb = (int)strlen(b);
+    if (!la || !lb) return 0;
+    if (!strcmp(a, b)) return 1.0;
+    if (strstr(a, b) || strstr(b, a)) return 0.8;
+    // 「12.12 新店开业…」这类：价格角标拼在标题前，整串包含不成立但主体是同一个。
+    // 去掉数字再比一次包含关系，命中给 0.75。
+    {
+        char a2[200], b2[200];
+        int i2 = 0, j2 = 0;
+        for (int i = 0; a[i] && i2 < 199; i++) if (a[i] < '0' || a[i] > '9') a2[i2++] = a[i];
+        a2[i2] = 0;
+        for (int i = 0; b[i] && j2 < 199; i++) if (b[i] < '0' || b[i] > '9') b2[j2++] = b[i];
+        b2[j2] = 0;
+        if (i2 >= 2 && j2 >= 2 && (strstr(a2, b2) || strstr(b2, a2))) return 0.75;
+    }
+    int cnt[256];
+    memset(cnt, 0, sizeof cnt);
+    for (int i = 0; i < la; i++) cnt[(unsigned char)a[i]]++;
+    int hit = 0;
+    for (int i = 0; i < lb; i++) {
+        unsigned char ch = (unsigned char)b[i];
+        if (cnt[ch] > 0) { cnt[ch]--; hit++; }
+    }
+    int mx = la > lb ? la : lb;
+    return mx ? 0.55 * (double)hit / (double)mx : 0;
+}
+
+static double uIoU(double ax, double ay, double aw, double ah,
+                   double bx, double by, double bw, double bh) {
+    double x0 = ax > bx ? ax : bx, y0 = ay > by ? ay : by;
+    double x1 = (ax + aw) < (bx + bw) ? (ax + aw) : (bx + bw);
+    double y1 = (ay + ah) < (by + bh) ? (ay + ah) : (by + bh);
+    if (x1 <= x0 || y1 <= y0) return 0;
+    double inter = (x1 - x0) * (y1 - y0);
+    double uni = aw * ah + bw * bh - inter;
+    return uni > 0 ? inter / uni : 0;
+}
+
+// 交集占 a 自己的面积比：判断"这块地方其实盖着别的字"
+static double uCover(double ax, double ay, double aw, double ah,
+                     double bx, double by, double bw, double bh) {
+    double x0 = ax > bx ? ax : bx, y0 = ay > by ? ay : by;
+    double x1 = (ax + aw) < (bx + bw) ? (ax + aw) : (bx + bw);
+    double y1 = (ay + ah) < (by + bh) ? (ay + ah) : (by + bh);
+    if (x1 <= x0 || y1 <= y0) return 0;
+    double area = aw * ah;
+    if (area <= 0) return 0;
+    return ((x1 - x0) * (y1 - y0)) / area;
+}
+
+// ---- 帧身份：每次判定都必须绑在"某一帧"上，否则你根本不知道看的是哪张 ----
+// 以前只看文件内容，结果拉到的是上一次留下的旧图还当成现在（OCR 乱码那次就是这么误判的）。
+// 现在截图后立刻把 (seq, mtime, size) 记下来，任何下游读数前先核对文件是不是还是这一帧。
+static long g_frameSeq = 0;
+static unsigned long long g_lastSig = 0;    // 最近一次建模用的那一帧的像素指纹
+
+// 页面模型缓存：像素指纹一样就直接复用，省掉 OCR + 十几秒的 AX 扫描
+static UNode g_cacheNodes[220];
+static int  g_cacheN = 0;
+static unsigned long long g_cacheSig = 0;
+static long long g_cacheMs = 0;
+static int  g_cacheOK = 0;
+static int  g_cacheAx = 0, g_cacheOcr = 0, g_cacheBoth = 0, g_cacheAOnly = 0, g_cacheOOnly = 0, g_cacheStale = 0;
+static long long g_frameMs = 0;      // 该帧文件 mtime（毫秒）
+static long g_frameSize = 0;
+static char g_frameTs[32] = "-";
+static int g_frameOK = 0;
+
+static long long axFileMs(const char *path, long *outSize) {
+    struct stat st;
+    if (stat(path, &st) != 0) { if (outSize) *outSize = -1; return -1; }
+    if (outSize) *outSize = (long)st.st_size;
+    return (long long)st.st_mtimespec.tv_sec * 1000LL + (long long)st.st_mtimespec.tv_nsec / 1000000LL;
+}
+
+static int axGrabFrame(void) {
+    g_frameOK = 0;
+    if (SBScreenShotNow(0, 0, 0) != 0) { SBLogSync("AXFRAME shot fail"); return 0; }
+    long size = -1;
+    long long ms = axFileMs(AX_DIR_FB "/shot.jpg", &size);
+    if (ms < 0 || size <= 0) { SBLogSync("AXFRAME stat fail"); return 0; }
+    g_frameSeq++;
+    g_frameMs = ms;
+    g_frameSize = size;
+    time_t tt = (time_t)(ms / 1000);
+    struct tm tmv;
+    localtime_r(&tt, &tmv);
+    snprintf(g_frameTs, sizeof g_frameTs, "%02d:%02d:%02d.%03d",
+             tmv.tm_hour, tmv.tm_min, tmv.tm_sec, (int)(ms % 1000));
+    g_frameOK = 1;
+    return 1;
+}
+
+// 核对：文件还是不是我登记的那一帧（被别的命令重写/没写成都会判 0）
+static int axFrameStillMine(void) {
+    if (!g_frameOK) return 0;
+    long size = -1;
+    long long ms = axFileMs(AX_DIR_FB "/shot.jpg", &size);
+    if (ms != g_frameMs || size != g_frameSize) return 0;
+    return 1;
+}
+
+static long long axFrameAgeMs(void) {
+    struct timeval tv;
+    gettimeofday(&tv, NULL);
+    long long now = (long long)tv.tv_sec * 1000LL + tv.tv_usec / 1000;
+    if (g_frameMs <= 0) return -1;
+    return now - g_frameMs;
+}
+
+// 动作追踪：一行一条，出问题直接看 ax_trace.log，不用翻几千行日志
+static void axTrace(const char *line) {
+    FILE *f = fopen(AX_TRACE_FILE, "a");
+    if (!f) return;
+    fputs(line, f);
+    fputc('\n', f);
+    fclose(f);
+}
+
+// 建模型：一次截图 + 一次 OCR + 一次 AX 采样，三份数据配成一张表
+static void uBuild(double *outW, double *outH) {
+    g_unodeN = 0;
+    g_uAxN = g_uOcrN = g_uBothN = g_uAOnlyN = g_uOOnlyN = g_uStaleN = 0;
+
+    double W = 430, H = 932;
+    Class sc = objc_getClass("UIScreen");
+    if (sc) {
+        id s = ((id (*)(id, SEL))objc_msgSend)((id)sc, sel_registerName("mainScreen"));
+        SEL bnd = sel_registerName("bounds");
+        if (s && [s respondsToSelector:bnd]) {
+            CGRect b = ((CGRect (*)(id, SEL))objc_msgSend)(s, bnd);
+            if (b.size.width > 10) { W = b.size.width; H = b.size.height; }
+        }
+    }
+    if (outW) *outW = W;
+    if (outH) *outH = H;
+
+    // 视觉真值：先登记这一帧的身份，再让 OCR 读它
+    static char jb[96000];
+    jb[0] = 0;
+    if (axGrabFrame()) {
+        SBAVisionOCR(AX_DIR_FB "/shot.jpg", (int)W, (int)H, 160, jb, (int)sizeof(jb));
+    }
+    int fresh0 = axFrameStillMine();
+
+    // 页面没变（像素指纹一致）就不重扫：这一步把重复动作从 15s 降到 0.1s
+    unsigned long long sig = SBAVisionSig(AX_DIR_FB "/shot.jpg");
+    long long nowMs = axNowMs();
+    if (g_cacheOK && sig && sig == g_cacheSig && (nowMs - g_cacheMs) < 30000 && axFrameStillMine()) {
+        memcpy(g_unodes, g_cacheNodes, sizeof(UNode) * (size_t)g_cacheN);
+        g_unodeN = g_cacheN;
+        g_uAxN = g_cacheAx; g_uOcrN = g_cacheOcr; g_uBothN = g_cacheBoth;
+        g_uAOnlyN = g_cacheAOnly; g_uOOnlyN = g_cacheOOnly; g_uStaleN = g_cacheStale;
+        g_lastSig = sig;
+        SBLogSync("AXSEE cache-hit sig=%08llx age=%lldms nodes=%d ax=%d ocr=%d",
+                  sig, nowMs - g_cacheMs, g_cacheN, g_cacheAx, g_cacheOcr);
+        return;
+    }
+    static AVItem oc[120];
+    int no = SBAVisionLastItems(oc, 120);
+
+    // 像素指纹对动画/时钟太敏感，整页往往"看起来变了"其实没变。
+    // 用 OCR 当判据：同一批字、位置差得不多，就认为还是那一页，AX 那 15s 不重扫。
+    if (g_cacheOK && (nowMs - g_cacheMs) < 30000) {
+        int tot = 0, hit = 0;
+        double shift = 0;
+        for (int k = 0; k < g_cacheN; k++) {
+            UNode *c = &g_cacheNodes[k];
+            if (!(c->src & 2)) continue;   // 只拿有 OCR 文本的节点当锚
+            tot++;
+            int bi = -1;
+            double bs = 0;
+            const char *anchor = c->ot[0] ? c->ot : c->t;   // both 节点的 t 是 AX 长标题，比不得
+            for (int i = 0; i < no; i++) {
+                double s2 = uSim(anchor, oc[i].text);
+                if (s2 < 0.85) continue;
+                double dx = c->tx - oc[i].x, dy = c->ty - oc[i].y;
+                if (dx * dx + dy * dy > 625) continue;   // 25pt 内才算同一个字
+                if (s2 > bs) { bs = s2; bi = i; }
+            }
+            if (bi >= 0) {
+                hit++;
+                double dx = c->tx - oc[bi].x, dy = c->ty - oc[bi].y;
+                shift += (dx < 0 ? -dx : dx) + (dy < 0 ? -dy : dy);
+            }
+        }
+        double ratio = tot > 0 ? (double)hit / (double)tot : 0;
+        double avgShift = hit > 0 ? shift / (double)hit : 1e9;
+        if (tot >= 6 && ratio >= 0.80 && avgShift <= 10.0) {
+            memcpy(g_unodes, g_cacheNodes, sizeof(UNode) * (size_t)g_cacheN);
+            g_unodeN = g_cacheN;
+            g_uAxN = g_cacheAx; g_uOcrN = g_cacheOcr; g_uBothN = g_cacheBoth;
+            g_uAOnlyN = g_cacheAOnly; g_uOOnlyN = g_cacheOOnly; g_uStaleN = g_cacheStale;
+            g_lastSig = sig;
+            SBLogSync("AXSEE reuse=ocr sig=%08llx age=%lldms keep=%d/%d shift=%.1f nodes=%d ax=%d ocr=%d",
+                      sig, nowMs - g_cacheMs, hit, tot, avgShift, g_cacheN, g_cacheAx, g_cacheOcr);
+            return;
+        }
+        SBLogSync("AXSEE reuse-miss sig=%08llx age=%lldms keep=%d/%d shift=%.1f",
+                  sig, nowMs - g_cacheMs, hit, tot, avgShift);
+    }
+
+    // 语义
+    static AXItem ax[140];
+    int na = axCollectItems(ax, 140, 18, NULL, NULL);
+    g_uAxN = na;
+    g_uOcrN = no;
+
+    int fresh1 = axFrameStillMine();
+    SBLogSync("AXFRAME seq=%ld ts=%s fresh=%d/%d age=%lldms ocr=%d ax=%d",
+              g_frameSeq, g_frameTs, fresh0, fresh1, axFrameAgeMs(), no, na);
+
+    int usedOCR[120];
+    memset(usedOCR, 0, sizeof usedOCR);
+
+    for (int i = 0; i < na && g_unodeN < 220; i++) {
+        double ax0 = ax[i].x, ay0 = ax[i].y, aw = ax[i].w, ah = ax[i].h;
+        int best = -1;
+        double bestScore = 0, bestIou = 0, bestSim = 0;
+
+        for (int k = 0; k < no; k++) {
+            if (usedOCR[k]) continue;
+            double iou = uIoU(ax0, ay0, aw, ah, oc[k].x - oc[k].w * 0.5, oc[k].y - oc[k].h * 0.5,
+                              oc[k].w, oc[k].h);
+            double sim = uSim(ax[i].label, oc[k].text);
+            double dx = (ax0 + aw * 0.5) - oc[k].x, dy = (ay0 + ah * 0.5) - oc[k].y;
+            double dist = sqrt(dx * dx + dy * dy);
+            int okA = (iou >= 0.20 && sim >= 0.50);
+            int okB = (sim >= 0.90 && dist < 50);
+            if (!okA && !okB) continue;
+            double score = sim * 2.0 + iou + 1.0;
+            if (score > bestScore) { bestScore = score; best = k; bestIou = iou; bestSim = sim; }
+        }
+
+        UNode *n = &g_unodes[g_unodeN];
+        memset(n, 0, sizeof *n);
+        snprintf(n->t, sizeof n->t, "%s", ax[i].label);
+        n->rx = ax0; n->ry = ay0; n->rw = aw; n->rh = ah;
+
+        if (best >= 0) {
+            usedOCR[best] = 1;
+            double ox = oc[best].x - oc[best].w * 0.5, oy = oc[best].y - oc[best].h * 0.5;
+            n->src = 3;
+            n->vis = 1;
+            n->tap = 1;
+            snprintf(n->ot, sizeof n->ot, "%s", oc[best].text);
+            snprintf(n->why, sizeof n->why, "both");
+            n->tx = oc[best].x;
+            n->ty = oc[best].y;
+            if (n->tx < ax0 || n->tx > ax0 + aw || n->ty < ay0 || n->ty > ay0 + ah) {
+                n->tx = ax0 + aw * 0.5;
+                n->ty = ay0 + ah * 0.5;
+                snprintf(n->why, sizeof n->why, "bothShift");
+            }
+            g_uBothN++;
+        } else {
+            // 只有 AX：这块位置上 OCR 有没有别的字？
+            // 注意三种情况要分开：
+            //   cov≥0.15 且 文字对得上（sim≥0.45）→ partial：AX 是长标题、OCR 只读到其中一行，东西是可见的
+            //   cov≥0.15 且 文字对不上          → stale  ：屏幕上这里是别的内容，AX 报的是旧状态
+            //   cov<0.15 或 只盖到 1 个字符的符号 → axAlone：图标按钮本来就没字
+            double cov = 0, covSim = 0;
+            char ocTxt[96];
+            ocTxt[0] = 0;
+            for (int k = 0; k < no; k++) {
+                char nz[200];
+                uNorm(oc[k].text, nz, sizeof nz);
+                if (strlen(nz) < 2) continue;        // 「◎」「＋」这类符号不算"有字"
+                double c = uCover(ax0, ay0, aw, ah, oc[k].x - oc[k].w * 0.5, oc[k].y - oc[k].h * 0.5,
+                                  oc[k].w, oc[k].h);
+                // 只认"这块位置被别的文字占住了"：OCR 框中心要落在 AX 框内，且 OCR 框大半在 AX 框里
+                int inside = (oc[k].x >= ax0 && oc[k].x <= ax0 + aw && oc[k].y >= ay0 && oc[k].y <= ay0 + ah);
+                double back = uCover(oc[k].x - oc[k].w * 0.5, oc[k].y - oc[k].h * 0.5, oc[k].w, oc[k].h,
+                                     ax0, ay0, aw, ah);
+                if (!inside || back < 0.60) continue;
+                if (c < 0.15) continue;
+                double sm = uSim(ax[i].label, oc[k].text);
+                if (c > cov) { cov = c; covSim = sm; snprintf(ocTxt, sizeof ocTxt, "%s", oc[k].text); }
+                if (sm >= 0.45) { covSim = sm; }
+            }
+            n->tx = ax0 + aw * 0.5;
+            n->ty = ay0 + ah * 0.5;
+            if (cov >= 0.50 && covSim < 0.45) {
+                n->src = 1; n->vis = 0; n->tap = 0;
+                snprintf(n->why, sizeof n->why, "stale");
+                g_uStaleN++;
+                SBLogSync("AXSEEstale '%s' @%.0f,%.0f vs ocr '%s' cov=%.2f sim=%.2f", ax[i].label, ax0, ay0, ocTxt, cov, covSim);
+            } else if (cov >= 0.15) {
+                n->src = 1; n->vis = 1; n->tap = 1;
+                snprintf(n->why, sizeof n->why, "partial");
+                g_uAOnlyN++;
+            } else {
+                n->src = 1; n->vis = 1; n->tap = 1;
+                snprintf(n->why, sizeof n->why, "axAlone");
+                g_uAOnlyN++;
+            }
+        }
+        g_unodeN++;
+    }
+
+    for (int k = 0; k < no && g_unodeN < 220; k++) {
+        if (usedOCR[k]) continue;
+        if (oc[k].conf < 0.30f) continue;     // 没配对的低置信碎片不要，免得变成野节点
+        char nz2[200];
+        uNorm(oc[k].text, nz2, sizeof nz2);
+        if (strlen(nz2) < 2) continue;       // 单个符号不单独立节点
+        UNode *n = &g_unodes[g_unodeN];
+        memset(n, 0, sizeof *n);
+        snprintf(n->t, sizeof n->t, "%s", oc[k].text);
+        snprintf(n->ot, sizeof n->ot, "%s", oc[k].text);
+        n->rx = oc[k].x - oc[k].w * 0.5;
+        n->ry = oc[k].y - oc[k].h * 0.5;
+        n->rw = oc[k].w;
+        n->rh = oc[k].h;
+        n->tx = oc[k].x;
+        n->ty = oc[k].y;
+        n->src = 2; n->vis = 1; n->tap = 1;
+        snprintf(n->why, sizeof n->why, "ocrOnly");
+        g_uOOnlyN++;
+        g_unodeN++;
+    }
+
+    // 存一份给下一次用（只在帧仍然有效时）
+    g_lastSig = sig;
+    if (axFrameStillMine()) {
+        memcpy(g_cacheNodes, g_unodes, sizeof(UNode) * (size_t)g_unodeN);
+        g_cacheN = g_unodeN;
+        g_cacheSig = sig;
+        g_cacheMs = axNowMs();
+        g_cacheAx = g_uAxN; g_cacheOcr = g_uOcrN; g_cacheBoth = g_uBothN;
+        g_cacheAOnly = g_uAOnlyN; g_cacheOOnly = g_uOOnlyN; g_cacheStale = g_uStaleN;
+        g_cacheOK = 1;
+    } else {
+        g_cacheOK = 0;
+    }
+}
+
+static void uEsc(const char *s, char *o, int sz) {
+    int j = 0;
+    if (!s) { o[0] = 0; return; }
+    for (const unsigned char *p = (const unsigned char *)s; *p && j < sz - 8; p++) {
+        if (*p == 0x22 || *p == 0x5C) o[j++] = 0x5C;
+        if (*p < 0x20) { o[j++] = 0x20; continue; }
+        o[j++] = (char)*p;
+    }
+    o[j] = 0;
+}
+
+static int uGrade(const char *want, const char *have) {
+    char a[200], b[200];
+    uNorm(want, a, sizeof a);
+    uNorm(have, b, sizeof b);
+    if (!a[0] || !b[0]) return 0;
+    if (!strcmp(a, b)) return 3;
+    if (!strncmp(b, a, strlen(a))) return 2;
+    if (strstr(b, a)) return 1;
+    return 0;
+}
+
+
+static void axSee(void) {
+    double W = 430, H = 932;
+    uBuild(&W, &H);
+
+    static char buf[96000];
+    int used = 0;
+    used += snprintf(buf + used, sizeof buf - used,
+        "{\"ok\":1,\"seq\":%ld,\"ts\":\"%s\",\"ageMs\":%lld,\"fresh\":%d,\"sig\":\"%08llx\","
+        "\"w\":%.0f,\"h\":%.0f,\"ax\":%d,\"ocr\":%d,\"both\":%d,\"aOnly\":%d,\"oOnly\":%d,\"stale\":%d,\"nodes\":[",
+        g_frameSeq, g_frameTs, axFrameAgeMs(), axFrameStillMine(), g_lastSig,
+        W, H, g_uAxN, g_uOcrN, g_uBothN, g_uAOnlyN, g_uOOnlyN, g_uStaleN);
+    char esc[260];
+    for (int i = 0; i < g_unodeN; i++) {
+        UNode *n = &g_unodes[i];
+        esc[0] = 0;
+        uEsc(n->t, esc, (int)sizeof esc);
+        used += snprintf(buf + used, sizeof buf - used,
+            "%s{\"t\":\"%s\",\"r\":[%.0f,%.0f,%.0f,%.0f],\"tap\":[%.0f,%.0f],"
+            "\"src\":%d,\"vis\":%d,\"can\":%d,\"why\":\"%s\"}",
+            i ? "," : "", esc, n->rx, n->ry, n->rw, n->rh, n->tx, n->ty,
+            n->src, n->vis, n->tap, n->why);
+    }
+    used += snprintf(buf + used, sizeof buf - used, "]}");
+
+    FILE *f = fopen(AX_SEE_FILE, "w");
+    if (f) { fputs(buf, f); fclose(f); }
+    SBLogSync("AXSEE ax=%d ocr=%d both=%d aOnly=%d oOnly=%d stale=%d nodes=%d",
+              g_uAxN, g_uOcrN, g_uBothN, g_uAOnlyN, g_uOOnlyN, g_uStaleN, g_unodeN);
+}
+
+
+// ---- 快路径：OCR 定位 + 单点 AX 校验，不做全屏采样 ----
+// 常规"点某个文案"不需要整页模型：OCR 给坐标（约 1s），
+// 再在那一点做一次 AX 命中（约 50ms）确认框得住、拿到元素真框，然后点。
+// 只有快路径找不到目标时才退回 uBuild 的全量模型。
+static void uScreenSize(double *W, double *H) {
+    double w = 430, h = 932;
+    Class sc = objc_getClass("UIScreen");
+    if (sc) {
+        id s2 = ((id (*)(id, SEL))objc_msgSend)((id)sc, sel_registerName("mainScreen"));
+        SEL bnd = sel_registerName("bounds");
+        if (s2 && [s2 respondsToSelector:bnd]) {
+            CGRect b = ((CGRect (*)(id, SEL))objc_msgSend)(s2, bnd);
+            if (b.size.width > 10) { w = b.size.width; h = b.size.height; }
+        }
+    }
+    if (W) *W = w;
+    if (H) *H = h;
+}
+
+static int axTapFast(const char *want) {
+    long long t0 = axNowMs();
+    double W = 430, H = 932;
+    uScreenSize(&W, &H);
+
+    if (!axGrabFrame()) { SBLogSync("AXTF shot fail"); return 0; }
+    static char jb[96000];
+    jb[0] = 0;
+    SBAVisionOCR(AX_DIR_FB "/shot.jpg", (int)W, (int)H, 160, jb, (int)sizeof(jb));
+    if (!axFrameStillMine()) { SBLogSync("AXTF frame overwritten, abort"); return 0; }
+
+    static AVItem oc[120];
+    int no = SBAVisionLastItems(oc, 120);
+    if (no <= 0) { SBLogSync("AXTF no-ocr"); return 0; }
+
+    int best = -1, grade = 0;
+    double area = 1e12;
+    for (int i = 0; i < no; i++) {
+        if (oc[i].conf < 0.25f) continue;
+        int g = uGrade(want, oc[i].text);
+        if (g <= 0) continue;
+        double a = oc[i].w * oc[i].h;
+        if (g > grade || (g == grade && a < area)) { best = i; grade = g; area = a; }
+    }
+    if (best < 0) { SBLogSync("AXTF miss '%s' (ocr n=%d)", want, no); return 0; }
+
+    double tx = oc[best].x, ty = oc[best].y;
+    double rx = oc[best].x - oc[best].w * 0.5, ry = oc[best].y - oc[best].h * 0.5;
+    double rw = oc[best].w, rh = oc[best].h;
+
+    // 单点 AX 校验：命中且框得住，就改用元素真框中心（更稳）；否则用 OCR 坐标
+    int axOk = 0;
+    char lbl[200];
+    lbl[0] = 0;
+    @try {
+        int pid = 0;
+        AXEl app = axTargetApp(&pid, NULL, 0);
+        if (app) {
+            AXEl el = axHitAt(app, tx, ty);
+            if (el) {
+                CGRect r = CGRectZero;
+                if (axFrameOf(el, &r) && r.size.width > 2 && r.size.height > 2) {
+                    axLabelOf(el, lbl, sizeof lbl);
+                    if (tx >= r.origin.x - 2 && tx <= r.origin.x + r.size.width + 2 &&
+                        ty >= r.origin.y - 2 && ty <= r.origin.y + r.size.height + 2) {
+                        axOk = 1;
+                        rx = r.origin.x; ry = r.origin.y; rw = r.size.width; rh = r.size.height;
+                        tx = r.origin.x + r.size.width * 0.5;
+                        ty = r.origin.y + r.size.height * 0.5;
+                    }
+                }
+            }
+        }
+    } @catch (id e) {
+        SBLogSync("AXTF hit threw");
+    }
+
+    unsigned long long fp0 = SBAVisionSig(AX_DIR_FB "/shot.jpg");
+    char tsPre[32];
+    snprintf(tsPre, sizeof tsPre, "%s", g_frameTs);
+
+    int rc = SBTouchTap(tx, ty);
+    usleep(700000);
+
+    // 后置断言：重抓一帧比指纹，指纹没变说明这一下没生效
+    unsigned long long fp1 = fp0;
+    int changed = 0;
+    if (axGrabFrame()) {
+        fp1 = SBAVisionSig(AX_DIR_FB "/shot.jpg");
+        changed = (fp1 != fp0) ? 1 : 0;
+    }
+    long long cost = axNowMs() - t0;
+
+    SBLogSync("AXTF hit '%s' s=%d ax=%d lbl='%s' r=%.0f,%.0f,%.0f,%.0f tap=%.0f,%.0f rc=%d fp=%08llx->%08llx chg=%d cost=%lldms",
+              oc[best].text, grade, axOk, lbl, rx, ry, rw, rh, tx, ty, rc, fp0, fp1, changed, cost);
+
+    char line[512];
+    snprintf(line, sizeof line,
+        "%s tap2 '%s' fast=1 s=%d ax=%d r=%.0f,%.0f,%.0f,%.0f tap=%.0f,%.0f rc=%d fp=%08llx->%08llx chg=%d cost=%lldms",
+        tsPre, want, grade, axOk, rx, ry, rw, rh, tx, ty, rc, fp0, fp1, changed, cost);
+    axTrace(line);
+    return 1;
+}
+
+static void axTap2(const char *want) {
+    if (!want || !*want) { SBLogSync("AXT2 usage: tap2 <文本>"); return; }
+
+    // 先走快路径（OCR + 单点校验）；找不到目标才退回全量模型
+    if (axTapFast(want)) return;
+    SBLogSync("AXT2 fast miss -> 全量模型");
+
+    double W = 430, H = 932;
+    uBuild(&W, &H);
+
+    if (!axFrameStillMine()) {
+        SBLogSync("AXT2 abort: 帧已被覆盖 seq=%ld ts=%s（重跑一次）", g_frameSeq, g_frameTs);
+        return;
+    }
+    if (axFrameAgeMs() > 8000) {
+        SBLogSync("AXT2 abort: 帧太旧 age=%lldms ts=%s（重跑一次）", axFrameAgeMs(), g_frameTs);
+        return;
+    }
+
+    int best = -1, grade = 0;
+    double area = 1e12;
+    for (int i = 0; i < g_unodeN; i++) {
+        UNode *n = &g_unodes[i];
+        if (!n->vis || !n->tap) continue;
+        int g = uGrade(want, n->t);
+        if (g <= 0) continue;
+        double a = n->rw * n->rh;
+        if (g > grade || (g == grade && a < area)) { best = i; grade = g; area = a; }
+    }
+    if (best < 0) {
+        SBLogSync("AXT2 miss '%s' (可见可点里没匹配；先看 ax_see.json)", want);
+        return;
+    }
+    UNode *n = &g_unodes[best];
+    int rc = SBTouchTap(n->tx, n->ty);
+    SBLogSync("AXT2 hit '%s' s=%d src=%d why=%s r=%.0f,%.0f,%.0f,%.0f tap=%.0f,%.0f rc=%d",
+              n->t, grade, n->src, n->why, n->rx, n->ry, n->rw, n->rh, n->tx, n->ty, rc);
+    {
+        char line[512];
+        snprintf(line, sizeof line,
+            "%s tap2 '%s' fast=0 s=%d src=%d why=%s r=%.0f,%.0f,%.0f,%.0f tap=%.0f,%.0f rc=%d fp=%08llx",
+            g_frameTs, want, grade, n->src, n->why, n->rx, n->ry, n->rw, n->rh, n->tx, n->ty, rc, g_lastSig);
+        axTrace(line);
+    }
+}
+
+
+// ==================== 弹窗/浮层显式识别（附加能力，不动上面的判定）====================
+// 两路证据合并，任一成立即判有面板：
+//   ① 像素：中间一大块比四周亮 → 卡片式弹窗（"每日签到"这种）
+//   ② 结构：中心区域出现 ≥3 个 ocrOnly 节点、凑成宽≥50%屏、面积≥10%屏的一团
+//            → AX 对这块完全失明，典型是全屏浮层/视频层盖住
+// 输出 ax_panel.json：present / sig / r / in / out / close / auto
+static void axPanel(void) {
+    double W = 430, H = 932;
+    uBuild(&W, &H);                       // 顺带把 shot.jpg / OCR / AX 都准备好
+
+    int px = 0, py = 0, pw = 0, ph = 0, inl = 0, outl = 0;
+    int card = SBAVisionPanel(AX_DIR_FB "/shot.jpg", &px, &py, &pw, &ph, &inl, &outl);
+
+    // 结构信号：ocrOnly 在中心聚成一团
+    double cx0 = 1e9, cy0 = 1e9, cx1 = -1e9, cy1 = -1e9;
+    int cnt = 0;
+    for (int i = 0; i < g_unodeN; i++) {
+        UNode *nd = &g_unodes[i];
+        if (nd->src != 2) continue;
+        if (nd->ty < 90 || nd->ty > H - 40) continue;
+        cnt++;
+        if (nd->rx < cx0) cx0 = nd->rx;
+        if (nd->ry < cy0) cy0 = nd->ry;
+        if (nd->rx + nd->rw > cx1) cx1 = nd->rx + nd->rw;
+        if (nd->ry + nd->rh > cy1) cy1 = nd->ry + nd->rh;
+    }
+    // 结构信号要更严：面板必须"悬在中间"、四周留边，
+    // 而且这块地方 AX 基本读不到东西（这才是浮层遮挡，不是普通页面内容）。
+    int blind = 0;
+    if (cnt >= 4 && cx1 > cx0) {
+        double bw = cx1 - cx0, bh = cy1 - cy0;
+        int marginOK = (cx0 >= 15 && cx1 <= W - 15 && cy0 >= 40 && cy1 <= H - 30);
+        double area = bw * bh;
+        int axInside = 0;
+        for (int i = 0; i < g_unodeN; i++) {
+            UNode *nd = &g_unodes[i];
+            if (nd->src == 2) continue;
+            if (nd->tx >= cx0 && nd->tx <= cx1 && nd->ty >= cy0 && nd->ty <= cy1) axInside++;
+        }
+        if (marginOK && axInside <= 2 && bw >= 0.45 * W && area >= 0.08 * W * H && area <= 0.65 * W * H) blind = 1;
+        SBLogSync("AXPANEL blind-cand n=%d ax=%d margin=%d r=%.0f,%.0f,%.0f,%.0f",
+                  cnt, axInside, marginOK, cx0, cy0, bw, bh);
+    }
+
+    int present = (card || blind) ? 1 : 0;
+    double rx = 0, ry = 0, rw = 0, rh = 0;
+    const char *sig = "none";
+    if (card) { sig = blind ? "both" : "card"; rx = px; ry = py; rw = pw; rh = ph; }
+    else if (blind) { sig = "blind"; rx = cx0; ry = cy0; rw = cx1 - cx0; rh = cy1 - cy0; }
+
+    // 关闭按钮候选：面板右上角附近、文字长度 ≤3 的节点（× / 关闭 / 跳过 / 我知道了）
+    double clx = 0, cly = 0;
+    int autoPos = 1;
+    if (present) {
+        double tx = rx + rw, ty = ry;
+        double bestD = 1e9;
+        int bestRank = 9;
+        for (int i = 0; i < g_unodeN; i++) {
+            UNode *nd = &g_unodes[i];
+            char nz[200];
+            uNorm(nd->t, nz, sizeof nz);
+            size_t ln = strlen(nz);
+            if (ln < 1 || ln > 24) continue;
+            double dx = nd->tx - tx, dy = nd->ty - ty;
+            double d = sqrt(dx * dx + dy * dy);
+            if (d > 90) continue;
+            // 先认文案：关闭/跳过/知道了/取消/x，其次才按"离右上角最近"
+            int rank = 2;
+            if (strstr(nd->t, "关闭") || strstr(nd->t, "跳过") || strstr(nd->t, "知道了") ||
+                strstr(nd->t, "取消") || strstr(nd->t, "不了") || strstr(nd->t, "忽略")) rank = 0;
+            else if (ln <= 2) rank = 1;
+            if (rank < bestRank || (rank == bestRank && d < bestD)) {
+                bestRank = rank; bestD = d; clx = nd->tx; cly = nd->ty; autoPos = 0;
+            }
+        }
+        if (autoPos) { clx = rx + rw - 14; cly = ry + 8; }
+    }
+
+    static char buf[4096];
+    snprintf(buf, sizeof buf,
+        "{\"ok\":1,\"seq\":%ld,\"ts\":\"%s\",\"ageMs\":%lld,\"fresh\":%d,"
+        "\"present\":%d,\"sig\":\"%s\",\"r\":[%.0f,%.0f,%.0f,%.0f],"
+        "\"in\":%d,\"out\":%d,\"card\":%d,\"blind\":%d,\"oOnly\":%d,"
+        "\"close\":[%.0f,%.0f],\"auto\":%d}",
+        g_frameSeq, g_frameTs, axFrameAgeMs(), axFrameStillMine(),
+        present, sig, rx, ry, rw, rh, inl, outl, card, blind, cnt, clx, cly, autoPos);
+    FILE *f = fopen(AX_PANEL_FILE, "w");
+    if (f) { fputs(buf, f); fclose(f); }
+    SBLogSync("AXPANEL seq=%ld ts=%s age=%lldms present=%d sig=%s r=%.0f,%.0f,%.0f,%.0f in=%d out=%d close=%.0f,%.0f auto=%d",
+              g_frameSeq, g_frameTs, axFrameAgeMs(), present, sig, rx, ry, rw, rh,
+              inl, outl, clx, cly, autoPos);
+}
+
 static int axHandleLine(char *line) {
     char *op = line;
     while (*op == ' ' || *op == '\t') op++;
     if (!*op) return 0;
 
     if (!strcmp(op, "state") || !strcmp(op, "info")) { axState(); return 1; }
+
+    if (!strncmp(op, "tree", 4)) {
+        int td = 3;
+        sscanf(op + 4, "%d", &td);
+        axTree(td);
+        return 1;
+    }
+
+    if (!strncmp(op, "kids", 4)) {
+        double kx = 0, ky = 0;
+        if (sscanf(op + 4, "%lf %lf", &kx, &ky) == 2) axKidsProbe(kx, ky);
+        else SBLogSync("AXK2 usage: kids X Y");
+        return 1;
+    }
+
+    if (!strncmp(op, "swipe", 5)) {
+        double x1 = 0, y1 = 0, x2 = 0, y2 = 0, ms = 300;
+        int n = sscanf(op + 5, "%lf %lf %lf %lf %lf", &x1, &y1, &x2, &y2, &ms);
+        if (n < 4) { SBLogSync("AXSW usage: swipe x1 y1 x2 y2 [ms]"); return 1; }
+        int r = SBTouchSwipe(x1, y1, x2, y2, (int)ms);
+        SBLogSync("AXSW %.0f,%.0f -> %.0f,%.0f ms=%.0f rc=%d", x1, y1, x2, y2, ms, r);
+        return 1;
+    }
+
+    if (!strncmp(op, "strs", 4)) {
+        double sx = 0, sy = 0;
+        if (sscanf(op + 4, "%lf %lf", &sx, &sy) == 2) axStrScan(sx, sy);
+        return 1;
+    }
+
+    if (!strncmp(op, "see", 3)) { axSee(); return 1; }
+
+    if (!strncmp(op, "panel", 5)) { axPanel(); return 1; }
+
+    if (!strncmp(op, "tap2", 4)) {
+        char w2[160];
+        w2[0] = 0;
+        sscanf(op + 4, " %159[^\n]", w2);
+        axTap2(w2);
+        return 1;
+    }
+
+    if (!strncmp(op, "ocr", 3)) { axOcrNow(); return 1; }
+
+    if (!strncmp(op, "shot", 4)) {
+        int rc = SBScreenShotNow(0, 0, 0);
+        SBLogSync("AXSHOT rc=%d", rc);
+        return 1;
+    }
+
+    if (!strncmp(op, "sem", 3)) {
+        double st = 20;
+        sscanf(op + 3, "%lf", &st);
+        axSemScan(st);
+        return 1;
+    }
+
+    if (!strncmp(op, "rows", 4)) {
+        double st = 22;
+        sscanf(op + 4, "%lf", &st);
+        axRowScan(st);
+        return 1;
+    }
+
+    if (!strcmp(op, "frames")) { axFrameProbe(); return 1; }
+
+    if (!strncmp(op, "grid", 4)) {
+        int gc = 4, gr = 8;
+        sscanf(op + 4, "%d %d", &gc, &gr);
+        axGridScan(gc, gr, NULL, 0);
+        return 1;
+    }
+
+    if (!strncmp(op, "taptext ", 8)) {
+        const char *q = op + 8;
+        while (*q == ' ') q++;
+        axFindLabel(q, 1);
+        return 1;
+    }
+
+    if (!strncmp(op, "keys", 4)) {
+        double kx = 215.0, ky = 466.0;
+        sscanf(op + 4, "%lf %lf", &kx, &ky);
+        axKeysAt(1, kx, ky);
+        return 1;
+    }
+
+    if (!strncmp(op, "idscan", 6)) {
+        int from = 1990, to = 2110;
+        double sx = 215.0, sy = 466.0;
+        sscanf(op + 6, "%lf %lf %d %d", &sx, &sy, &from, &to);
+        if (from < 1) from = 1;
+        if (to > 4000 || to < from) to = from + 120;
+        axIdScan(1, sx, sy, from, to);
+        return 1;
+    }
+
+    // 1.8.120：手动重新 prime + 注册 AX 服务（改完代码先跑这一条）
+    if (!strcmp(op, "axboot")) {
+        axResolve();
+        g_axPrimed = 0;
+        dispatch_async(dispatch_get_main_queue(), ^{ axPrimeAndBootstrap(); });
+        SBLogSync("AX boot scheduled");
+        return 1;
+    }
 
     if (!strcmp(op, "home")) { axGoHome(); return 1; }
     if (!strcmp(op, "home2")) { axGoHome2(); return 1; }
@@ -2823,7 +4591,7 @@ static int axHandleLine(char *line) {
 
     if (!strcmp(op, "probe")) { axDlProbe(); return 1; }
 
-    if (!strcmp(op, "sw")) { axSystemWide(); return 1; }
+    if (!strcmp(op, "sw")) { SBLogSync("AXS sw disabled（systemwide 查询实测卡死调用线程）"); return 1; }
     if (!strcmp(op, "num")) { axNumericProbe(); return 1; }
     if (!strcmp(op, "sym")) { axSymProbe(); return 1; }
     if (!strcmp(op, "dump")) { axDumpTree(); return 1; }
@@ -2951,8 +4719,9 @@ static int axHandleLine(char *line) {
     }
 
     if (!strcmp(op, "frontpid")) {
-        // 禁用：AXFrontBoardFocusedAppPID 调用链内部有未解析 stub（brk #0x1 → SIGTRAP → 安全模式）
-        SBLogSync("AXF frontpid disabled (trap on iOS 17); use hitpid/frontguess");
+        AXFront fr = { 0, "" };
+        int rc = axFrontApp(&fr);
+        SBLogSync("AXF frontpid rc=%d pid=%d bundle=%s", rc, fr.pid, fr.bundle[0] ? fr.bundle : "(unknown)");
         return 1;
     }
 
@@ -3031,7 +4800,9 @@ static int axHandleLine(char *line) {
     }
 
     if (!strcmp(op, "front")) {
-        SBLogSync("AX front disabled (all front query paths dead on iOS 17); use hitpid/frontguess");
+        AXFront fr = { 0, "" };
+        int rc = axFrontApp(&fr);
+        SBLogSync("AX front rc=%d pid=%d bundle=%s", rc, fr.pid, fr.bundle[0] ? fr.bundle : "(unknown)");
         return 1;
     }
 
@@ -3089,6 +4860,98 @@ static void axPollOnce(void) {
     if (handled) unlink(AX_CMD_FILE);
 }
 
+// 1.8.122：ax 线程实测会在某个 AX 调用里永久卡住（日志停在 state2 之后再无输出，
+// ax.cmd 不再被消费）。改成：主线程轻量轮询 → 每条命令丢到独立线程执行，
+// 单条命令卡死也不会拖死命令通道。
+typedef struct { char *line; } AXCmdJob;
+static volatile int g_axBusy = 0;
+
+static void *axCmdJobThread(void *arg) {
+    AXCmdJob *j = (AXCmdJob *)arg;
+    SBLogSync("AX cmd start: %.40s", j->line);
+    axHandleLine(j->line);
+    SBLogSync("AX cmd done: %.40s", j->line);
+    free(j->line);
+    free(j);
+    g_axBusy = 0;
+    return NULL;
+}
+
+static void axPollOnceDetached(void) {
+    static int tick = 0;
+    static int fopenFail = 0;
+    tick++;
+    if (tick == 1) SBLogSync("AX poll first tick");
+    if ((tick % 20) == 0) SBLogSync("AX poll tick=%d fopenFail=%d busy=%d", tick, fopenFail, g_axBusy);
+    if (g_axBusy) return;
+
+    const char *cand[2] = { AX_CMD_FILE, AX_CMD_FALLBACK };
+    FILE *f = NULL;
+    const char *used = NULL;
+    for (int i = 0; i < 2 && !f; i++) {
+        f = fopen(cand[i], "r");
+        if (f) used = cand[i];
+    }
+    if (!f) {
+        if (fopenFail == 0) SBLogSync("AX poll fopen FAIL errno=%d (%s) 两条路径都打不开", errno, strerror(errno));
+        fopenFail++;
+        return;
+    }
+    if (fopenFail != -1) { SBLogSync("AX poll fopen OK via %s", used); fopenFail = -1; }
+
+    char buf[256];
+    char *copy = NULL;
+    while (fgets(buf, sizeof(buf), f)) {
+        char *p = strchr(buf, '\n');
+        if (p) *p = 0;
+        p = strchr(buf, '\r');
+        if (p) *p = 0;
+        char *s = buf;
+        while (*s == ' ' || *s == '\t') s++;
+        if (!*s) continue;
+        copy = strdup(s);
+        break;
+    }
+    fclose(f);
+
+    if (copy) {
+        AXCmdJob *j = (AXCmdJob *)calloc(1, sizeof(AXCmdJob));
+        if (!j) { free(copy); return; }
+        j->line = copy;
+        g_axBusy = 1;
+        pthread_t t;
+        if (pthread_create(&t, NULL, axCmdJobThread, j) == 0) pthread_detach(t);
+        else { g_axBusy = 0; free(copy); free(j); return; }
+    }
+    if (unlink(used) != 0) { FILE *c = fopen(used, "w"); if (c) fclose(c); }
+}
+
+static dispatch_source_t g_axTimer;
+static void axStartTimer(void) {
+    if (g_axTimer) return;
+    // 命令目录必须存在，否则整条通道静默失效。
+    // RootHide 每次重新越狱都会换 .jbroot 名字，以前写死的 App 容器路径
+    // 重启后会指到别处（日志"凭空消失"就是这么来的），所以固定到 /var/mobile/Documents 下。
+    mkdir("/var/mobile/Documents", 0755);
+    mkdir("/var/mobile/Documents/SiriBridge", 0755);
+    mkdir("/var/mobile/Documents/SiriBridge/io", 0755);
+    {
+        struct stat st;
+        int ok = (stat(AX_DIR_FB, &st) == 0 && S_ISDIR(st.st_mode)) ? 1 : 0;
+        SBLogSync("AX dir=%s ready=%d", AX_DIR_FB, ok);
+        if (!ok) { SBLogSync("AX dir missing -> 命令通道不启动"); return; }
+    }
+    g_axTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_main_queue());
+    if (!g_axTimer) { SBLogSync("AX timer create FAIL"); return; }
+    dispatch_source_set_timer(g_axTimer, dispatch_time(DISPATCH_TIME_NOW, 500 * NSEC_PER_MSEC),
+                              500 * NSEC_PER_MSEC, 200 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(g_axTimer, ^{
+        axPollOnceDetached();
+    });
+    dispatch_resume(g_axTimer);
+    SBLogSync("AX timer started");
+}
+
 static void *axThreadMain(void *arg) {
     (void)arg;
     axMarker("thread-enter");
@@ -3113,6 +4976,7 @@ void SBAxisBoot(void) {    axMarker("boot-enter");
         return;
     }
     g_axThreadUp = 1;
+    axStartTimer();
     axMarker("thread-spawned");
 }
 
